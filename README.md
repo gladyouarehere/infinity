@@ -49,6 +49,8 @@ Saves are serialized per file. Unrelated on-disk changes are preserved if the pr
 
 For `list` and recursive `grep`, `"truncated":true` means the result is incomplete: a limit was reached or part of the tree could not be inspected. An empty, truncated search does not establish that there are no matches.
 
+Run `./test` for every suite, including the live OpenRouter task (uses API credits). Its table sorts suites by elapsed time, including process startup. Run `./benchmark` for file-operation timings sorted by median latency. Both commands exit nonzero on failure.
+
 Run local checks without using your API key: `sbcl --script tests/run.lisp`.
 
 Commit and push every change: once a change works, commit it and push to `origin/main`. Do not leave uncommitted work behind.

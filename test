@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Run each Infinity test suite in its own process, including the live agent."""
+import subprocess
+import sys
+from pathlib import Path
+from time import monotonic
+
+root = Path(__file__).resolve().parent
+rows = []
+for path in sorted((root / "tests").glob("*.lisp")):
+    if path.stem == "run":
+        continue
+    args = [path] if path.stem == "live-file-agent" else [root / "tests/run.lisp", path.stem]
+    print(f"Running {path.stem}…", flush=True)
+    start = monotonic()
+    result = subprocess.run(["sbcl", "--script", *args], cwd=root,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    elapsed = monotonic() - start
+    if result.returncode:
+        print(result.stdout, flush=True)
+    checks = sum(line.startswith("PASS ") for line in result.stdout.splitlines())
+    rows.append((elapsed, path.stem, result.returncode, checks))
+
+print("\n| Suite              | Result | Passes | Elapsed s |")
+print("|--------------------|--------|--------|-----------|")
+for elapsed, name, code, checks in sorted(rows):
+    status = "FAIL" if code else "PASS"
+    print(f"| {name:<18} | {status:<6} | {checks:>6} | {elapsed:>9.3f} |")
+sys.exit(int(any(code for _, _, code, _ in rows)))
