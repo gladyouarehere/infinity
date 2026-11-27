@@ -20,7 +20,7 @@
     (progn
       (load (merge-pathnames "../src/load.lisp" *tests-directory*))
       (let ((suites '("file-pattern" "file-walk" "file-search" "file-edit" "file-tools"
-                      "json" "journal" "provider" "body" "http" "web")))
+                      "decision" "json" "journal" "provider" "body" "http" "web")))
         (dolist (name suites)
           (load (merge-pathnames (concatenate 'string name ".lisp") *tests-directory*)))
         (dolist (name (or (uiop:command-line-arguments) suites))

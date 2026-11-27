@@ -28,7 +28,7 @@
       (unless (zerop code) (error "Decision request failed (curl ~D)" code))
       (json-decode body))))
 
-(defun initial-file-lookup (key request)
+(defun initial-file-lookup (key request &optional (decide #'fetch-decision))
   (let* ((messages (gethash "messages" request))
          (prompt (gethash "content" (aref messages (1- (length messages)))))
          (terms (lookup-terms prompt))
@@ -42,7 +42,7 @@
          (start (get-internal-real-time)))
     (when (zerop (hash-table-count terms)) (return-from initial-file-lookup))
     (handler-case
-        (let* ((response (fetch-decision key (jobj "model" +decision-model+ "state" prompt "questions" questions)))
+        (let* ((response (funcall decide key (jobj "model" +decision-model+ "state" prompt "questions" questions)))
                (answers (gethash "answers" response))
                (route (gethash "choice" (gethash "route" answers)))
                (term (gethash "choice" (gethash "term" answers))))
