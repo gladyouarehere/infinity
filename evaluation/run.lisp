@@ -1,5 +1,6 @@
 (require :asdf)
 (load (merge-pathnames "../src/load.lisp" *load-truename*))
+(load (merge-pathnames "../evaluation/agent-settings.lisp" *load-truename*))
 
 (defun rule-lookup (request prompt)
   ;; Look for "<name> service" or "owns <name>" in a standalone user task.
@@ -37,9 +38,9 @@
               (write-line (json-encode event) trace)
               (finish-output trace))))
     (unwind-protect
-         (multiple-value-bind (key model) (openrouter-settings (merge-pathnames "../.env" root))
+         (let ((key (openrouter-settings (merge-pathnames "../.env" root))))
            (let* ((rule-first (equal "rule" (uiop:getenv "INFINITY_EVAL_CONTROL")))
-                  (event (accept-prompt session model prompt))
+                  (event (accept-prompt session +evaluation-agent-model+ prompt +evaluation-agent-effort+))
                   (result (run-model-step
                            session event
                            (lambda (request emit)
@@ -51,7 +52,7 @@
                                (setf (gethash "stream_options" request) (jobj "include_usage" :true))
                                (unwind-protect
                                     (handler-case
-                                        (openrouter-transport key request
+                                        (evaluation-agent-transport key request
                                           (lambda (kind value)
                                             (when (eq kind :text) (write-string value reply))
                                             (funcall emit kind value)))

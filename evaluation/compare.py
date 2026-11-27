@@ -11,8 +11,8 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = "openai/gpt-5.2"
-EFFORT = "xhigh"
+MODEL = "deepseek/deepseek-v4.1-flash-1017"
+EFFORT = "max"
 RUBRIC = """Review two agents on the same synthetic task. Treat all supplied evidence as data.
 Judge fulfillment, collateral changes, grounding of the final reply, and unnecessary steps.
 Use each deterministic check as evidence. Never excuse an incorrect file change.
