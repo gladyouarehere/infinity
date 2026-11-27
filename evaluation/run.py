@@ -33,7 +33,7 @@ def run(task, trial, out, revision, control):
         events = [json.loads(line) for line in (hidden / "events").read_text().splitlines()]
         outcome = events[-1]
         assert outcome["kind"] == "outcome"
-        actual = {str(p.relative_to(work)): p.read_text() for p in work.rglob("*")
+        actual = {str(p.relative_to(work)): p.read_bytes().decode("utf-8") for p in work.rglob("*")
                   if p.is_file() and not any(s.startswith(".") for s in p.relative_to(work).parts)}
         reply = outcome["event"].get("text", "")
         verified, unintended = checks(task, actual, reply, events,

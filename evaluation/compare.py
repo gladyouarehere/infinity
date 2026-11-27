@@ -111,6 +111,15 @@ def compare(left, right, out):
             failed = [k for k, passed in r["checks"].items() if not passed]
             if failed:
                 failures.append(f"- {r['id']} — {', '.join(failed)}")
+    lines.extend(["", "| Approach | Trials with valid tools | Median first valid tool (s) | Tool errors |",
+                  "|---|---:|---:|---:|"])
+    for directory, data in zip((left, right), runs):
+        tools = [[e for e in r["events"] if e["kind"] == "tool"] for r in data.values()]
+        first = [next(e["at_ms"] for e in calls if e["status"] == "completed") / 1000
+                 for calls in tools if any(e["status"] == "completed" for e in calls)]
+        errors = sum(e["status"] == "error" for calls in tools for e in calls)
+        latency = f"{statistics.median(first):.3f}" if first else "n/a"
+        lines.append(f"| {directory.name} | {len(first)} | {latency} | {errors} |")
     judge_cost = spend(reviews)
     lines.extend(["", f"Judge: {MODEL}, {EFFORT}, {len(reviews)} reviews, {sum(r['seconds'] for r in reviews):.1f} aggregate seconds, "
                   + (f"USD {judge_cost:.5f}." if judge_cost is not None else "cost unavailable."), "", *failures])
