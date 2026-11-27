@@ -46,7 +46,7 @@
                              (when rule-first
                                (setf rule-first nil)
                                (rule-lookup request prompt))
-                             (let ((begin (get-internal-real-time)) (*provider-usage* :null)
+                             (let ((*observed-provider-start* (get-internal-real-time)) (*provider-usage* :null)
                                    (reply (make-string-output-stream)) (failure :null))
                                (setf (gethash "stream_options" request) (jobj "include_usage" :true))
                                (unwind-protect
@@ -58,7 +58,7 @@
                                       (error (e) (setf failure (princ-to-string e)) (error e)))
                                  (evaluation-event "model" "model" (gethash "model" request)
                                    "reasoning" (gethash "reasoning" request :null)
-                                   "ms" (elapsed-ms begin) "reply" (get-output-stream-string reply)
+                                   "ms" (elapsed-ms *observed-provider-start*) "reply" (get-output-stream-string reply)
                                    "usage" *provider-usage* "error" failure))))
                            (constantly nil))))
              (evaluation-event "outcome" "event" result "ms" (elapsed-ms start))))
