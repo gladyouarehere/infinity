@@ -80,3 +80,7 @@ Initial warm-cache baseline in milliseconds on the development machine:
 | Apply edit | 0.287 | 0.296 |
 
 For regression checks, run the command on both revisions on the same machine and filesystem under similar load. Repeat runs to see whether a difference persists.
+
+## Live agent file task
+
+Run `sbcl --script tests/live-file-agent.lisp` to exercise the configured OpenRouter model and the normal Infinity agent loop. This opt-in test uses API credits. It creates two synthetic service configs in a temporary workspace and asks the agent to find billing, update its retry count, and report the changed path. The test compares both complete files with their expected contents and checks the final reply. It exits with a failure if the provider fails or the task is incomplete. A successful run prints elapsed time including model calls.
