@@ -48,6 +48,7 @@
 (defvar *worker-cancellation* nil)
 (defvar *evaluation-observer* nil)
 (defvar *provider-usage* nil)
+(defvar *observed-provider-start* nil)
 
 (defun evaluation-event (kind &rest fields)
   (when *evaluation-observer*
@@ -216,6 +217,7 @@ The owning transport reaps each child in its own cleanup."
 (defun provider-transport (url key request emit &key (protocol "=https")
                                                    (connect-timeout 10) (max-time 120))
   "Run one curl request, owned by the worker that called it, and reap the child."
+  (when *evaluation-observer* (setf *observed-provider-start* (get-internal-real-time)))
   (let* ((token *worker-cancellation*)
          (process
            (handler-case

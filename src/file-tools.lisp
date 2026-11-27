@@ -77,13 +77,20 @@
             (unless (or ordinary (zerop (length pending))) (funcall emit-text pending))
             (let ((text (get-output-stream-string reply)))
               (multiple-value-bind (call op) (misplaced-file-call text)
-                (unless call (return))
+                (unless call
+                  (when (and *evaluation-observer* (search +file-tool-prefix+ text))
+                    (evaluation-event "protocol" "attempt" text "status" "treated-as-text"))
+                  (return))
                 ;; Accept whitespace around a call or a narrated lookup. Keep writes standalone.
                 (if (or (string= call (string-left-trim '(#\Space #\Tab #\Newline #\Return) text))
                         (member op '("list" "grep") :test #'equal))
                     (progn (setf pending +file-tool-prefix+) (write-string call control))
                     (write-string text control)))))
-          (when (>= calls 12) (error "File tool call limit reached"))
+          (when (>= calls 12)
+            (when *evaluation-observer*
+              (evaluation-event "tool" "attempt" (get-output-stream-string control) "ms" 0
+                                "status" "error" "result" (jobj "error" "File tool call limit reached")))
+            (error "File tool call limit reached"))
           (when (and *worker-cancellation* (worker-cancelled-p *worker-cancellation*)) (worker-cancelled-fail))
           (let* ((start (get-internal-real-time))
                  (call (get-output-stream-string control))
