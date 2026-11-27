@@ -51,6 +51,8 @@ For `list` and recursive `grep`, `"truncated":true` means the result is incomple
 
 Run local checks without using your API key: `sbcl --script tests/run.lisp`.
 
+Commit and push every change: once a change works, commit it and push to `origin/main`. Do not leave uncommitted work behind.
+
 ## Build documents
 
 | Document | What to build from it |
