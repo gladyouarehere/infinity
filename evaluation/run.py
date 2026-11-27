@@ -3,6 +3,7 @@
 import argparse
 import difflib
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,9 +11,11 @@ from tasks import TASKS, checks
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def run(task, trial, out, revision):
+def run(task, trial, out, revision, control):
     prompt, before, updates, _ = TASKS[task]
     trace_id = f"{revision[:10]}-{task}-{trial}"
+    if control:
+        trace_id += "-rule"
     dest = out / f"{trace_id}.json"
     if dest.exists():
         return
@@ -25,7 +28,8 @@ def run(task, trial, out, revision):
         hidden = work / ".infinity"
         hidden.mkdir()
         (hidden / "prompt").write_text(prompt)
-        subprocess.run(["sbcl", "--script", ROOT / "evaluation/run.lisp"], cwd=work, check=True)
+        subprocess.run(["sbcl", "--script", ROOT / "evaluation/run.lisp"], cwd=work, check=True,
+                       env=os.environ | {"INFINITY_EVAL_CONTROL": control or ""})
         events = [json.loads(line) for line in (hidden / "events").read_text().splitlines()]
         outcome = events[-1]
         assert outcome["kind"] == "outcome"
@@ -49,6 +53,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--control", choices=["rule"], help="Evaluation-only named-service grep control")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
@@ -56,4 +61,4 @@ if __name__ == "__main__":
     args.out.mkdir(parents=True, exist_ok=True)
     for trial in range(1, args.trials + 1):
         for task in TASKS:
-            run(task, trial, args.out, revision)
+            run(task, trial, args.out, revision, args.control)
