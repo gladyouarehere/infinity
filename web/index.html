@@ -52,22 +52,41 @@
   #previous, #next { grid-column: 2; justify-self: end; }
   #previous { grid-row: 1; } #next { grid-row: 3; }
   #bottom { position: absolute; top: 100%; left: 50%; margin-top: .5rem; transform: translateX(-50%); background: color-mix(in srgb, Canvas 78%, transparent); backdrop-filter: blur(6px); box-shadow: 0 2px 8px #0002; }
-  .message-user:focus-visible { outline: 2px solid CanvasText; }
-  .message-user { scroll-margin-top: calc(var(--topbar-h, 4rem) + .5rem); }
-  .message-user.input-current { background: color-mix(in srgb, CanvasText 20%, Canvas); box-shadow: inset 0 0 0 2px CanvasText; }
-  #status { color: var(--muted); }
-  #timeline { display: grid; gap: 1rem; list-style: none; margin: 1rem 0 0; padding: 0; }
-  #timeline li { min-width: 0; }
-  .message-user {
-    justify-self: end;
+  .message-user { position: relative; scroll-margin-top: calc(var(--topbar-h, 4rem) + .5rem); }
+  /* The row spans the column so the whole line is a hover target; the bubble
+     is its text element. */
+  .message-user .message-text {
+    position: relative;
     box-sizing: border-box;
+    width: fit-content;
     max-width: min(85%, 38rem);
+    margin-inline-start: auto;
     padding: .5rem .75rem;
     border-radius: .75rem;
     background: var(--tint);
   }
-  .message-reply { padding-block: .4rem; }
-  .message-header { float: right; display: flex; align-items: center; margin-left: .4rem; }
+  .message-user:focus-visible .message-text { outline: 2px solid CanvasText; }
+  .message-user.input-current .message-text { background: color-mix(in srgb, CanvasText 20%, Canvas); box-shadow: inset 0 0 0 2px CanvasText; }
+  #status { color: var(--muted); }
+  #timeline { --row-gap: 1rem; display: grid; gap: var(--row-gap); list-style: none; margin: 1rem 0 0; padding: 0; }
+  #timeline li { min-width: 0; }
+  /* Cover the grid gap with each row's hit area, so the Copy button doesn't
+     flicker off while the pointer crosses the space between messages. The
+     bands sit outside the content, leaving text selection untouched. */
+  #timeline > li::before,
+  #timeline > li::after { content: ""; position: absolute; left: 0; right: 0; height: calc(var(--row-gap) / 2); }
+  #timeline > li::before { bottom: 100%; }
+  #timeline > li::after { top: 100%; }
+  .message-reply { position: relative; padding-block: .4rem; }
+  .message-header { position: absolute; display: flex; align-items: center; }
+  .message-user .message-header {
+    position: absolute;
+    right: 100%;
+    top: 50%;
+    transform: translateY(-50%);
+    /* Padding, not margin: the strip stays inside the row's hover area. */
+    padding-right: .5rem;
+  }
   .message-label { color: var(--muted); font-size: .8rem; font-weight: 600; }
   .message-copy {
     display: inline-flex;
@@ -505,6 +524,7 @@
     markdown.utils.escapeHtml(renderer.renderInlineAsText(tokens[index].children, options, env));
 
   const replies = new Map();
+  const replyItems = new Set();
   const markdownUpdates = new Map();
   const copyStatus = document.getElementById('copy-status');
   let pending = [];
@@ -534,6 +554,32 @@
     return button;
   }
 
+  // Anchor a reply's copy button to the right edge of its first text line,
+  // so it reads as part of the output instead of the input box above.
+  function placeReplyHeader(row) {
+    const { header, body, item } = row;
+    const clamp = item.clientWidth - header.offsetWidth;
+    let left = clamp;
+    let top = 0;
+    const range = document.createRange();
+    const rects = [];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.data.trim()) continue;
+      range.selectNode(node);
+      for (const rect of range.getClientRects()) rects.push(rect);
+    }
+    const minTop = rects.length ? Math.min(...rects.map(rect => rect.top)) : null;
+    if (minTop !== null) {
+      const itemRect = item.getBoundingClientRect();
+      const right = Math.max(...rects.filter(rect => rect.top <= minTop + 1).map(rect => rect.right));
+      left = Math.min(right - itemRect.left + 6, clamp);
+      top = minTop - itemRect.top;
+    }
+    header.style.left = `${Math.max(0, left)}px`;
+    header.style.top = `${Math.max(0, top)}px`;
+  }
+
   function render(event) {
     const name = event.event;
     const prompt = name === 'prompt.accepted';
@@ -549,12 +595,16 @@
       label.className = 'message-label';
       const body = document.createElement('div');
       body.className = 'message-text';
-      row = { label, body, source: '' };
       const header = document.createElement('div');
       header.className = 'message-header';
+      // Prompts keep the header inside their bubble, so row.body is the text span.
+      const text = prompt ? document.createElement('span') : body;
+      row = { label, body: text, source: '', header, item };
       header.append(label, copyButton(row, prompt ? 'prompt' : 'reply'));
-      item.append(header, body);
+      if (prompt) { body.append(header, text); item.append(body); }
+      else item.append(header, body);
       timeline.append(item);
+      if (!prompt) replyItems.add(row);
     }
     const author = event.task_id?.startsWith('subagent-') ? `Subagent ${event.task_id.slice(9)}` : '';
     const state = terminal
@@ -600,6 +650,8 @@
       body.innerHTML = markdown.render(source);
       markdownUpdates.delete(body);
     }
+    for (const row of replyItems)
+      if (row.source.length !== row.posLen) { row.posLen = row.source.length; placeReplyHeader(row); }
     if (follow) page.scrollTop = page.scrollHeight;
     updateNavigation();
     // Streaming re-renders bodies, which destroys marks; rebuild them.
@@ -734,6 +786,12 @@
     } catch { /* The server can be between processes during a Lisp reload. */ }
     setTimeout(watchSite, 1500);
   }
+  let resizeTimer;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { for (const row of replyItems) placeReplyHeader(row); }, 120);
+  }, { passive: true });
+
   window.addEventListener('load', () => {
     watchSite();
     connect();
