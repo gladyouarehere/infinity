@@ -348,7 +348,8 @@
          (context (list "task_id" task "turn_id" turn "message_id" (concatenate 'string turn "-reply")
                         "revision" *body-revision* "model" model "reasoning" (gethash "reasoning" prompt :null))))
     (handler-case
-        (let* ((request (build-request session prompt))
+        (let* ((*initial-lookup-p* t)
+               (request (build-request session prompt))
                (reply (stream-model-reply session transport request context display-chunk)))
           (multiple-value-bind (tasks policy) (delegation-tasks reply)
             (if tasks

@@ -264,6 +264,3 @@ The owning transport reaps each child in its own cleanup."
         (ignore-errors (sb-ext:process-kill process 9)))
       (sb-ext:process-wait process)
       (sb-ext:process-close process))))
-
-(defun openrouter-transport (key request emit)
-  (provider-transport "https://openrouter.ai/api/v1/chat/completions" key request emit))
