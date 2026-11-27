@@ -1,0 +1,62 @@
+# Infinity
+
+Infinity is a local coding agent whose running Common Lisp program can rewrite itself. A builder can ask for a change in the browser, inspect the edits that made it happen, and use the new behavior in the same conversation. The editor, command dispatcher, model-request builder, and agent loop are all part of the editable program.
+
+## First milestone
+
+Boot one SBCL process and open its web UI. Give it a task, then ask it to improve its line editor while the task is running. Have it use the improved editor to change the next request it sends to the model. See the exact source changes and the first call under each revision. Refresh the browser, then cold-boot SBCL and verify that the conversation and the working changes survive both.
+
+## Run Infinity
+
+Install SBCL, curl, inotify-tools and util-linux. Put your OpenRouter key in the project-root `.env`:
+
+```dotenv
+OPENROUTER_API_KEY=your-key-here
+# Optional: OPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1017
+```
+
+Exported variables take precedence. Keep `.env` private; the server reads it and sends the key only to OpenRouter. The default model is [DeepSeek V4.1 Flash 1017](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017).
+
+```sh
+./start.sh
+```
+
+The terminal and browser at `http://127.0.0.1:8080/` share one conversation. Enter sends; Shift+Enter inserts a newline in the browser. `INFINITY_PORT` changes the port. Ctrl-D or `./stop.sh` exits; running `./start.sh` again replaces the running instance from this checkout. If an older offline process still owns the port, stop it from its original terminal.
+
+`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. Editing `boot.lisp` or `src/*.lisp` restarts the backend after accepted prompts finish, without opening another tab. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again.
+
+The pinned **Tools** tab groups capabilities by category and shows which agents can use them. The arrows above and below the composer jump between your submitted prompts without changing your draft. Scroll up to reveal the separate jump-to-bottom arrow.
+
+Open **Model** or **Reasoning**, then choose **Orchestrator** for the main reply or **Subagents** for delegated work. Delegation adds up to three parallel, self-contained assignments and one synthesis request. Each child sees its assignment and can search, preview and apply requested file edits, but cannot delegate.
+
+The default is to collect all independent findings. Only interchangeable alternatives should race: the first successful response is not proof of correctness. The supervisor observes completions as they arrive, cancels unnecessary local requests, and hands the orchestrator reports in assignment order. The timeline shows whether a child has started, begun responding, finished, failed or been cancelled. These are observed states, not completion estimates. Stopping a local request does not guarantee that the provider stops billing immediately.
+
+Prompts, completed conversation history **and requested file results** are sent to OpenRouter. Run in a trusted workspace: the tools exclude hidden paths (including `.env`) and symlinks, but visible files may still contain secrets. Do not run against a tree being modified by untrusted processes. The local transcript is saved in `.infinity/`; old offline transcripts are not sent to OpenRouter. Revision activation is not implemented.
+
+### Native Lisp file tools
+
+Ask in plain language, e.g. “find Lisp files under src” or “preview replacing foo with bar in src/example.lisp.” Agents call these tools by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model; up to 12 calls per response loop. No shell, external search program or Lisp `eval` is involved.
+
+```text
+[[file]]{"op":"list","path":"src","pattern":"\\.lisp$","recursive":true}
+[[file]]{"op":"grep","path":"src","pattern":"^\\(defun ","recursive":true}
+[[file]]{"op":"edit","path":"src/example.lisp","pattern":"foo","replacement":"bar"}
+```
+
+`list` matches basenames; `grep` matches individual lines. Omit `pattern` to list all visible entries. Paths are relative to the running workspace. `edit` previews a global, line-wise regex substitution with literal replacement text. To save, the same agent repeats its latest preview with `"apply":true`.
+
+Saves are serialized per file. Unrelated on-disk changes are preserved if the previewed targets still match unambiguously. A conflict leaves the file untouched: inspect it and preview the revised edit before applying. Saves use atomic rename, but an external editor that ignores the lock can still race the final check and rename.
+
+For `list` and recursive `grep`, `"truncated":true` means the result is incomplete: a limit was reached or part of the tree could not be inspected. An empty, truncated search does not establish that there are no matches.
+
+Run local checks without using your API key: `sbcl --script tests/run.lisp`.
+
+## Build documents
+
+| Document | What to build from it |
+| --- | --- |
+| [LISP-CORE.md](LISP-CORE.md) | Bootstrap, live replacement of the agent body, command contracts, session ownership and recovery |
+| [OPENROUTER.md](OPENROUTER.md) | Local configuration, streaming model calls, tool results and provider errors |
+| [WEB-UI.md](WEB-UI.md) | Browser interaction, HTTP endpoints, event format, capability inspector and command history |
+| [BUILD.md](BUILD.md) | Implementation order, intended launch commands, offline checks and live demonstration |
+
