@@ -62,3 +62,21 @@ Commit and push every change: once a change works, commit it and push to `origin
 | [WEB-UI.md](WEB-UI.md) | Browser interaction, HTTP endpoints, event format, capability inspector and command history |
 | [BUILD.md](BUILD.md) | Implementation order, intended launch commands, offline checks and live demonstration |
 
+
+## File tool performance
+
+Run `sbcl --script benchmarks/file-tools.lisp` from the project root. The benchmark creates a temporary tree of 32 files across four directories, with 256 lines per file. Each grep finds a marker on the last line of each searched file. The edit changes one line and alternates its value between writes.
+
+The table reports median and 95th-percentile wall time across 20 calls after three warmups per operation. Timing includes local dispatch and result JSON encoding. Fixture creation, result checks, model requests, and the prerequisite preview for each apply are outside the timing window.
+
+Initial warm-cache baseline in milliseconds on the development machine:
+
+| Operation | Median | p95 |
+| --- | ---: | ---: |
+| Recursive list | 0.035 | 0.040 |
+| Single-file grep | 0.066 | 0.073 |
+| Recursive grep | 2.186 | 3.758 |
+| Edit preview | 0.206 | 0.208 |
+| Apply edit | 0.287 | 0.296 |
+
+For regression checks, run the command on both revisions on the same machine and filesystem under similar load. Repeat runs to see whether a difference persists.
