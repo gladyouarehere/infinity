@@ -86,3 +86,9 @@ For regression checks, run the command on both revisions on the same machine and
 ## Live agent file task
 
 Run `sbcl --script tests/live-file-agent.lisp` to exercise the configured OpenRouter model and the normal Infinity agent loop. This opt-in test uses API credits. It creates two synthetic service configs in a temporary workspace and asks the agent to find billing, update its retry count, and report the changed path. The test compares both complete files with their expected contents and checks the final reply. It exits with a failure if the provider fails or the task is incomplete. A successful run prints elapsed time including model calls.
+
+## Compare agent quality
+
+On each clean revision run `python3 evaluation/run.py .evaluations/BRANCH` with a distinct output directory. The default is three trials of five synthetic tasks. Each trace records the commit, prompt, initial and expected files, actual diff, reply, independent checks and timestamped agent activity. The runner resumes completed trials. Raw traces stay local under the ignored output directory.
+
+Run `python3 evaluation/compare.py .evaluations/main .evaluations/decision-model .evaluations/reviews` for two blinded GPT-5.2 reviews of every pair at xhigh reasoning, in opposite orders. All three commands use the configured OpenRouter account. Judge calls receive synthetic task evidence without branch labels, cost or timing. Disagreements appear as split decisions. The report keeps deterministic results separate from opinions and includes failed trace IDs. Missing cost data appears as n/a.

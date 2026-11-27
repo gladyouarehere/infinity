@@ -3,3 +3,6 @@
 .infinity-fixture/
 *.fasl
 .infinity-provider-*
+
+__pycache__/
+.evaluations/

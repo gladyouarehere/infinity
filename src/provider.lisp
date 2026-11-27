@@ -46,6 +46,15 @@
   (processes '()))
 
 (defvar *worker-cancellation* nil)
+(defvar *evaluation-observer* nil)
+(defvar *provider-usage* nil)
+
+(defun evaluation-event (kind &rest fields)
+  (when *evaluation-observer*
+    (funcall *evaluation-observer* (apply #'jobj "kind" kind fields))))
+
+(defun elapsed-ms (start)
+  (/ (* 1000 (- (get-internal-real-time) start)) (float internal-time-units-per-second 1d0)))
 
 (define-condition worker-cancelled-error (openrouter-error) ())
 
@@ -158,6 +167,8 @@ The owning transport reaps each child in its own cleanup."
       (openrouter-fail "Invalid event in the OpenRouter stream."))
     (when (nth-value 1 (gethash "error" object))
       (openrouter-fail "OpenRouter reported an error during streaming."))
+    (when (and *evaluation-observer* (hash-table-p (gethash "usage" object)))
+      (setf *provider-usage* (gethash "usage" object)))
     (let ((choices (gethash "choices" object)))
       (unless (and (vectorp choices) (not (stringp choices)))
         (openrouter-fail "OpenRouter stream event has no choices array."))
