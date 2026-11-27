@@ -80,6 +80,21 @@
          request #'identity)
         (check "mismatched apply leaves the file untouched"
                (equal "alpha line" (uiop:read-file-line "iso"))))
+      (let ((round 0))
+        (call-with-file-tools
+         (lambda (req emit)
+           (case (incf round)
+             (1 (funcall emit :text (format nil "I'll locate the config.~%~%[[fi"))
+                (funcall emit :text (format nil "le]]~%{\"op\":\"edit\",\"path\":\"note\",\"pattern\":\"pin\",\"replacement\":\"red\"}")))
+             (2 (check "prose-prefixed tool call gets a format correction"
+                       (search "No tool was run" (gethash "content" (aref (gethash "messages" req) 1))))
+                (funcall emit :text (format nil "Looking up the file.~%~%[[file]]{\"op\":\"list\",\"path\":\"note\"}")))
+             (3 (check "narrated lookup returns a real tool result"
+                       (search "entries" (gethash "content" (aref (gethash "messages" req) 3))))
+                (funcall emit :text "Done")))
+           (funcall emit :done nil))
+         (jobj "messages" #()) #'identity)
+        (check "agent continues through the retry to completion" (= round 3)))
       (let ((calls 0))
         (check "the thirteenth tool call fails before applying its edit"
                (and (handler-case
