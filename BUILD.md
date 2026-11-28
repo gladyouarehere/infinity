@@ -47,6 +47,12 @@ Start in a disposable copy with revision `r1`. Keep the SBCL process ID, session
 | Browser behavior | Expand a diff, select text and scroll up during streaming. Verify focus and selection survive. Use the composer and inspector with the keyboard on a narrow viewport. Render a tool result containing literal HTML as text. |
 | Secret handling | Use a dummy sentinel key. Inspect UI/API responses, model messages, child-process arguments, journal, snapshots and ordinary file command results for that sentinel. Confirm curl receives it only through the intended private transport path. |
 
+## Tool-call benchmarks
+
+Add a separately reported benchmark case for each new tool-call operation and each mode with a distinct execution path. Use a repeatable fixture and exercise the same local dispatch and result serialization that the harness uses. Keep fixture setup and result verification outside the timed section. Report median and p95 latency after warmup.
+
+When changing a tool or shared dispatch code, run the affected cases on both revisions with the same fixtures, machine, and filesystem under similar load. Compare timings per operation and repeat any apparent slowdown to check whether it persists. Run all local benchmark suites with `./benchmark`.
+
 ## Live smoke test
 
 With the configured model, submit a short prompt and verify a streamed reply in the browser, or a distinct provider/configuration error. After tool dispatch is implemented, submit “Read the first three lines of README.md and tell me its title.” Verify the call, tool result and final answer, along with the revision, model and reported usage.

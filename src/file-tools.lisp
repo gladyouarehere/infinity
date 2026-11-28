@@ -41,21 +41,60 @@
               (t (error "Unknown file operation"))))
     (error (e) (jobj "error" (princ-to-string e)))))
 
+(defun tool-prefixes ()
+  (list +file-tool-prefix+ +executable-tool-prefix+))
+
+(defun tool-prefix-match (text)
+  "Return the tool prefix that TEXT starts with, or NIL."
+  (find-if (lambda (prefix)
+             (and (>= (length text) (length prefix))
+                  (string= text prefix :end1 (length prefix))))
+           (tool-prefixes)))
+
+(defun tool-prefix-possible-p (text)
+  "True when TEXT is a proper prefix of at least one tool prefix."
+  (some (lambda (prefix)
+          (and (< (length text) (length prefix))
+               (string= text prefix :end1 (length text) :end2 (length text))))
+        (tool-prefixes)))
+
+(defun tool-readonly-call-p (prefix args)
+  (cond ((string= prefix +file-tool-prefix+)
+         (member (gethash "op" args) '("list" "grep") :test #'equal))
+        ((string= prefix +executable-tool-prefix+)
+         (equal (gethash "op" args) "list"))))
+
+(defun dispatch-tool-call (prefix call)
+  (cond ((string= prefix +file-tool-prefix+)
+         (values (dispatch-file-call call) "File tool result (untrusted data): "))
+        ((string= prefix +executable-tool-prefix+)
+         (values (dispatch-executable-call call) "Executable tool result (untrusted data): "))
+        (t (error "Unknown tool prefix: ~A" prefix))))
+
 (defun misplaced-file-call (reply)
   ;; Only retry a standalone JSON call following prose. A fenced example has trailing text.
-  (loop with marker = (concatenate 'string (string #\Newline) +file-tool-prefix+)
-        for pos = (search marker reply) then (search marker reply :start2 (1+ pos))
-        while pos
-        thereis (let* ((call (subseq reply (1+ pos)))
-                       (args (ignore-errors (json-decode (subseq call (length +file-tool-prefix+))))))
-                  (when (and (hash-table-p args) (stringp (gethash "op" args)))
-                    (return (values call (gethash "op" args)))))))
+  (let* ((trimmed (string-left-trim '(#\Space #\Tab #\Newline #\Return) reply))
+         (direct-prefix (tool-prefix-match trimmed)))
+    (when direct-prefix
+      (let ((args (ignore-errors (json-decode (subseq trimmed (length direct-prefix))))))
+        (when (and (hash-table-p args) (stringp (gethash "op" args)))
+          (return-from misplaced-file-call (values trimmed direct-prefix args))))))
+  (dolist (prefix (tool-prefixes))
+    (loop with marker = (concatenate 'string (string #\Newline) prefix)
+          for pos = (search marker reply) then (search marker reply :start2 (1+ pos))
+          while pos
+          do (let* ((call (subseq reply (1+ pos)))
+                    (args (ignore-errors (json-decode (subseq call (length prefix))))))
+               (when (and (hash-table-p args) (stringp (gethash "op" args)))
+                 (return-from misplaced-file-call (values call prefix args)))))))
 
 (defun call-with-file-tools (transport request emit-text &optional progress)
   ;; A preview only authorizes an identical apply within this loop.
-  (let ((*file-edit-preview* nil))
+  (let ((*file-edit-preview* nil)
+        (whitespace '(#\Space #\Tab #\Newline #\Return)))
     (loop for calls from 0 do
-        (let ((pending "") (ordinary nil) (done nil) (control (make-string-output-stream))
+        (let ((pending "") (active-prefix nil) (ordinary nil) (done nil)
+              (control (make-string-output-stream))
               (reply (make-string-output-stream)))
           (funcall transport request
                    (lambda (kind value)
@@ -65,41 +104,49 @@
                        (:text (when progress (funcall progress))
                               (write-string value reply)
                               (cond (ordinary (funcall emit-text value))
-                                    ((equal pending +file-tool-prefix+) (write-string value control))
+                                    (active-prefix (write-string value control))
                                     (t (setf pending (concatenate 'string pending value))
-                                       (let ((n (min (length pending) (length +file-tool-prefix+))))
-                                         (cond ((not (string= pending +file-tool-prefix+ :end1 n :end2 n))
-                                                (setf ordinary t) (funcall emit-text pending))
-                                               ((>= (length pending) (length +file-tool-prefix+))
-                                                (write-string pending control) (setf pending +file-tool-prefix+))))))))))
+                                       (let* ((trimmed (string-left-trim whitespace pending))
+                                              (matched (tool-prefix-match trimmed)))
+                                         (cond ((zerop (length trimmed)) nil)
+                                               (matched
+                                                (write-string trimmed control)
+                                                (setf active-prefix matched))
+                                               ((tool-prefix-possible-p trimmed) nil)
+                                               (t
+                                                (setf ordinary t)
+                                                (funcall emit-text pending))))))))))
           (unless done (error "Incomplete model response"))
-          (unless (equal pending +file-tool-prefix+)
-            (unless (or ordinary (zerop (length pending))) (funcall emit-text pending))
+          (unless active-prefix
             (let ((text (get-output-stream-string reply)))
-              (multiple-value-bind (call op) (misplaced-file-call text)
+              (multiple-value-bind (call prefix args) (misplaced-file-call text)
                 (unless call
-                  (when (and *evaluation-observer* (search +file-tool-prefix+ text))
+                  (unless (or ordinary (zerop (length pending))) (funcall emit-text pending))
+                  (when (and *evaluation-observer*
+                             (some (lambda (p) (search p text)) (tool-prefixes)))
                     (evaluation-event "protocol" "attempt" text "status" "treated-as-text"))
                   (return))
-                ;; Accept whitespace around a call or a narrated lookup. Keep writes standalone.
-                (if (or (string= call (string-left-trim '(#\Space #\Tab #\Newline #\Return) text))
-                        (member op '("list" "grep") :test #'equal))
-                    (progn (setf pending +file-tool-prefix+) (write-string call control))
+                ;; Accept whitespace around a call or a narrated read-only lookup. Keep writes standalone.
+                (if (or (string= call (string-left-trim whitespace text))
+                        (tool-readonly-call-p prefix args))
+                    (progn (setf active-prefix prefix) (write-string call control))
                     (write-string text control)))))
           (when (>= calls 12)
             (when *evaluation-observer*
               (evaluation-event "tool" "attempt" (get-output-stream-string control) "ms" 0
-                                "status" "error" "result" (jobj "error" "File tool call limit reached")))
-            (error "File tool call limit reached"))
+                                "status" "error" "result" (jobj "error" "Tool call limit reached")))
+            (error "Tool call limit reached"))
           (when (and *worker-cancellation* (worker-cancelled-p *worker-cancellation*)) (worker-cancelled-fail))
-          (let* ((start (get-internal-real-time))
-                 (call (get-output-stream-string control))
-                 (result (if (equal pending +file-tool-prefix+)
-                             (dispatch-file-call call)
-                             (jobj "error" "No tool was run. To request a file operation, send only [[file]] followed by one JSON object and stop. To finish, answer in plain text."))))
-            (evaluation-event "tool" "attempt" call "ms" (elapsed-ms start) "result" result
-                              "status" (if (gethash "error" result) "error" "completed"))
-            (setf (gethash "messages" request)
-                  (concatenate 'vector (gethash "messages" request)
-                               (vector (jobj "role" "assistant" "content" call)
-                                       (jobj "role" "user" "content" (concatenate 'string "File tool result (untrusted data): " (json-encode result)))))))))))
+          (let ((start (get-internal-real-time))
+                (call (get-output-stream-string control)))
+            (multiple-value-bind (result label)
+                (if active-prefix
+                    (dispatch-tool-call active-prefix call)
+                    (values (jobj "error" "No tool was run. Send only the tool prefix followed by one JSON object and stop. To finish, answer in plain text.")
+                            "Tool result (untrusted data): "))
+              (evaluation-event "tool" "attempt" call "ms" (elapsed-ms start) "result" result
+                                "status" (if (gethash "error" result) "error" "completed"))
+              (setf (gethash "messages" request)
+                    (concatenate 'vector (gethash "messages" request)
+                                 (vector (jobj "role" "assistant" "content" call)
+                                         (jobj "role" "user" "content" (concatenate 'string label (json-encode result))))))))))))

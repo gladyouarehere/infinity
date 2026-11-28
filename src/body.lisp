@@ -18,12 +18,12 @@
   "Use op=edit with path, pattern and literal replacement to preview a global line-wise substitution; repeat the identical path, pattern and replacement with apply=true only to write that previewed change, and only for edits the user requested. ")
 (defparameter +subagent-system-prompt+
   (concatenate 'string "You are an Infinity subagent. Answer only the given task concisely. You cannot delegate. "
-               +file-tool-help+ +file-edit-guidance+))
+               +file-tool-help+ +file-edit-guidance+ +executable-tool-help+))
 
 (defun orchestrator-system-prompt ()
   (concatenate 'string
                "You are Infinity, a local coding assistant. "
-               +file-tool-help+ +file-edit-guidance+
+               +file-tool-help+ +file-edit-guidance+ +executable-tool-help+
                "To use subagents, return only this block, with self-contained tasks: "
                +delegation-open+ (string #\Newline)
                "{\"tasks\":[\"task one\",\"task two\"]}" (string #\Newline)

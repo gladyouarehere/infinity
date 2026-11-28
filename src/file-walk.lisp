@@ -2,6 +2,26 @@
 
 (require :sb-posix)
 
+(defun read-sorted-directory-names (directory &key include-hidden)
+  "Return entry names and whether the directory could be read in full."
+  (let ((handle nil) (names '()) (complete t))
+    (unwind-protect
+         (handler-case
+             (progn
+               (setf handle (sb-posix:opendir directory))
+               (loop for entry = (sb-posix:readdir handle)
+                     until (sb-alien:null-alien entry)
+                     for name = (handler-case (sb-posix:dirent-name entry)
+                                  (sb-int:character-decoding-error () (setf complete nil)))
+                     when (and name (plusp (length name))
+                               (if include-hidden
+                                   (not (member name '("." "..") :test #'string=))
+                                   (char/= (char name 0) #\.)))
+                       do (push name names)))
+           (sb-posix:syscall-error () (setf complete nil)))
+      (when handle (sb-posix:closedir handle)))
+    (values (sort names #'string<) complete)))
+
 (defun walk-file-entries (root recursive callback)
   "Call (callback path kind) for each visible entry below ROOT.
 Kind is :file or :directory; ROOT itself is never reported. Hidden names,
@@ -17,34 +37,19 @@ still closed."
                     (concatenate 'string directory name))
                    (t (concatenate 'string directory "/" name))))
            (walk (directory)
-             (let ((handle (handler-case (sb-posix:opendir directory)
-                             (error () nil))))
-               (if (null handle)
-                   nil
-                   (let ((names '()) (complete t))
-                     (unwind-protect
-                          (handler-case
-                              (loop for entry = (sb-posix:readdir handle)
-                                    until (sb-alien:null-alien entry)
-                                    for name = (sb-posix:dirent-name entry)
-                                    unless (or (zerop (length name))
-                                               (char= (char name 0) #\.))
-                                      do (push name names))
-                            (error () (setf complete nil)))
-                       (sb-posix:closedir handle))
-                     (dolist (name (sort names #'string<))
-                       (let* ((path (join directory name))
-                              (mode (handler-case (sb-posix:stat-mode (sb-posix:lstat path))
-                                      (error () (setf complete nil) nil))))
-                         (cond ((null mode) nil)
-                               ((sb-posix:s-islnk mode) nil)
-                               ((sb-posix:s-isdir mode)
-                                (funcall callback path :directory)
-                                (when (and recursive (not (walk path)))
-                                  (setf complete nil)))
-                               ((sb-posix:s-isreg mode)
-                                (funcall callback path :file)))))
-                     complete)))))
+             (multiple-value-bind (names complete) (read-sorted-directory-names directory)
+               (dolist (name names)
+                 (let* ((path (join directory name))
+                        (mode (handler-case (sb-posix:stat-mode (sb-posix:lstat path))
+                                (error () (setf complete nil) nil))))
+                   (cond ((null mode) nil)
+                         ((sb-posix:s-isdir mode)
+                          (funcall callback path :directory)
+                          (when (and recursive (not (walk path)))
+                            (setf complete nil)))
+                         ((sb-posix:s-isreg mode)
+                          (funcall callback path :file)))))
+               complete)))
     (walk (if (stringp root) root (namestring root)))))
 
 (defparameter *file-list-limit* 200)

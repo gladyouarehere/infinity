@@ -49,7 +49,21 @@ Saves are serialized per file. Unrelated on-disk changes are preserved if the pr
 
 For `list` and recursive `grep`, `"truncated":true` means the result is incomplete: a limit was reached or part of the tree could not be inspected. An empty, truncated search does not establish that there are no matches.
 
-Run `./test` for every suite, including the live OpenRouter task (uses API credits). Its table sorts suites by elapsed time, including process startup. Run `./benchmark` for file-operation timings sorted by median latency. Both commands exit nonzero on failure.
+### Executable discovery
+
+The orchestrator and subagents can list executable files across the system with `[[executables]]`. The tool returns absolute paths for regular files with any execute bit set, including scripts, hidden files, and symlinks to executable files. It starts at `/` by default, skips `/proc` and `/sys` during that scan, and leaves directory symlinks untraversed. You can explicitly select a directory symlink such as `/bin` as the search root.
+
+```text
+[[executables]]{"op":"list"}
+[[executables]]{"op":"list","substring":"python","limit":20}
+[[executables]]{"op":"list","root":"/usr/bin","pattern":"/python[0-9.]*$"}
+```
+
+`substring` is literal and `pattern` uses the file tools' regex syntax, including anchors, character classes, and `*`, `+`, and `?`. Both match the full path case-sensitively. When supplied together, both conditions must match.
+
+Each result contains `paths` and `count`. `limit` defaults to 100 and can be set from 1 to 1000. The response size can shorten a page. Pass `next_after` as `after` with the same root and filters to get the next page. A `null` cursor marks the last page. `incomplete: true` indicates access or traversal errors on that page. Search results reflect the filesystem at the time of each call.
+
+Run `./test` for every suite, including the live OpenRouter task (uses API credits). Its table sorts suites by elapsed time, including process startup. Run `./benchmark` for local tool timings. Both commands exit nonzero on failure.
 
 Run local checks without using your API key: `sbcl --script tests/run.lisp`.
 
@@ -65,7 +79,12 @@ Agents must commit and push their changes after each completed task. See the [ag
 | [BUILD.md](BUILD.md) | Implementation order, intended launch commands, offline checks and live demonstration |
 
 
-## File tool performance
+## Tool benchmarks
+
+Every tool-call operation should have its own named benchmark case under `benchmarks/`. Give modes with different execution paths, such as edit preview and apply, separate cases. Per-operation timings make it possible to identify which call slowed down as the harness grows. See the [benchmark procedure](BUILD.md#tool-call-benchmarks).
+
+### File tool performance
+
 
 Run `sbcl --script benchmarks/file-tools.lisp` from the project root. The benchmark creates a temporary tree of 32 files across four directories, with 256 lines per file. Each grep finds a marker on the last line of each searched file. The edit changes one line and alternates its value between writes.
 
@@ -82,6 +101,10 @@ Initial warm-cache baseline in milliseconds on the development machine:
 | Apply edit | 0.287 | 0.296 |
 
 For regression checks, run the command on both revisions on the same machine and filesystem under similar load. Repeat runs to see whether a difference persists.
+
+### Executable discovery performance
+
+Run `sbcl --script benchmarks/executable-tools.lisp` to measure the first page, a resumed page, and both filters. The benchmark uses a temporary tree of 4,096 files across 32 directories, with 1,024 executables. It reports median and p95 latency after warmup and verifies the paths and continuation cursor on every run.
 
 ## Live agent file task
 
