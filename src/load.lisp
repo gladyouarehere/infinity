@@ -21,7 +21,7 @@
     (let ((file (subseq rel 4)))
       (load (merge-pathnames file *load-truename*) :external-format :utf-8))))
 
-(load-infinity-extensions)
 (initialize-runtime-revision)
+(load-infinity-extensions)
 (ecosystem-sync-extensions)
 (refresh-command-prompts)

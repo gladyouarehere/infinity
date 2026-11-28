@@ -22,10 +22,21 @@ Use tie when there is no material quality difference. Ignore model identity and 
 def key():
     if os.getenv("OPENROUTER_API_KEY"):
         return os.environ["OPENROUTER_API_KEY"]
-    for line in (ROOT / ".env").read_text().splitlines():
-        name, _, value = line.partition("=")
-        if name.strip() == "OPENROUTER_API_KEY":
-            return value.strip().strip("\"'")
+    env_path = ROOT / ".env"
+    found = None
+    if env_path.exists():
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip(" \t\r")
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, _, value = line.partition("=")
+            if name.strip(" \t\r") == "OPENROUTER_API_KEY":
+                value = value.lstrip(" \t\r")
+                if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                    value = value[1:-1]
+                found = value
+    if found:
+        return found
     raise ValueError("OpenRouter key missing")
 
 def evidence(run):
@@ -48,7 +59,10 @@ def review(a, b):
     with urllib.request.urlopen(request, timeout=240) as response:
         body = json.load(response)
     verdict = json.loads(body["choices"][0]["message"]["content"])
-    if verdict["winner"] not in ("A", "B", "tie") or not isinstance(verdict["evidence"], str) or not verdict["evidence"].strip():
+    if (not isinstance(verdict, dict)
+            or verdict.get("winner") not in ("A", "B", "tie")
+            or not isinstance(verdict.get("evidence"), str)
+            or not verdict["evidence"].strip()):
         raise ValueError("Invalid judge verdict")
     return dict(verdict=verdict, order=[a["id"], b["id"]], model=body["model"], effort=EFFORT,
                 usage=body.get("usage"), seconds=time.monotonic()-start)
@@ -65,7 +79,7 @@ def read_runs(directory):
 
 def spend(events):
     costs = [(e.get("usage") or {}).get("cost") for e in events]
-    return sum(costs) if costs and all(isinstance(c, (float, int)) for c in costs) else None
+    return sum(costs) if costs and all(isinstance(c, (float, int)) and not isinstance(c, bool) for c in costs) else None
 
 def compare(left, right, out):
     runs = [read_runs(left), read_runs(right)]
@@ -132,4 +146,8 @@ if __name__ == "__main__":
     for arg in ("baseline", "candidate", "reviews"):
         p.add_argument(arg, type=Path)
     args = p.parse_args()
+    if (args.baseline / "manifest.json").exists():
+        from public import report
+        report(args.baseline, args.candidate, args.reviews)
+        raise SystemExit
     compare(args.baseline, args.candidate, args.reviews)

@@ -428,27 +428,51 @@ Returns a list of (form exact-source-string package-name) lists."
             (ecosystem-push-event-locked action key name kind file rev now)
             action)))))
 
-(defun ecosystem-sync-extensions (&key revision notify)
-  "Scan all src/extensions/*.lisp files and synchronize persisted definitions in the ledger."
+(defun ecosystem-sync-extensions (&key revision notify files byte-map)
+  "Synchronize persisted extension definitions in the ledger.
+When BYTE-MAP is supplied, syncs ONLY those extension bytes; when FILES is supplied,
+syncs only those paths; otherwise uses the active saved revision's extensions if present."
   (let ((notified '()))
     (sb-thread:with-mutex (*ecosystem-lock*)
       (ensure-ecosystem-loaded-locked)
-      (let ((now (ecosystem-unix-now))
-            (ext-files (list-extension-files))
-            (seen-persisted (make-hash-table :test #'equal))
-            (dirty nil))
+      (let* ((active-rev (and (null byte-map) (null files)
+                              (fboundp 'lisp-active-saved-revision)
+                              (funcall 'lisp-active-saved-revision)))
+             (resolved-map (or byte-map
+                               (when (and active-rev (fboundp 'lisp-read-revision-byte-map))
+                                 (let ((rmap (funcall 'lisp-read-revision-byte-map active-rev)))
+                                   (when rmap
+                                     (funcall 'lisp-extract-extension-byte-map rmap))))))
+             (effective-rev (or revision active-rev))
+             (now (ecosystem-unix-now))
+             (ext-files (cond
+                          (resolved-map
+                           (sort (loop for k being the hash-keys of resolved-map
+                                       when (and (stringp k) (>= (length k) 15)
+                                                 (string= "src/extensions/" k :end2 15))
+                                         collect k)
+                                 #'string<))
+                          (files files)
+                          (t (list-extension-files))))
+             (seen-persisted (make-hash-table :test #'equal))
+             (dirty nil))
         (dolist (rel ext-files)
-          (let ((text (ignore-errors
-                        (with-open-file (in (ecosystem-abs-pathname rel)
-                                            :direction :input :external-format :utf-8)
-                          (let ((buf (make-string (file-length in))))
-                            (let ((n (read-sequence buf in)))
-                              (subseq buf 0 n)))))))
+          (let ((text (if resolved-map
+                          (let ((raw (gethash rel resolved-map)))
+                            (cond ((stringp raw) raw)
+                                  ((vectorp raw)
+                                   (ignore-errors (sb-ext:octets-to-string raw :external-format :utf-8)))))
+                          (ignore-errors
+                            (with-open-file (in (ecosystem-abs-pathname rel)
+                                                :direction :input :external-format :utf-8)
+                              (let ((buf (make-string (file-length in))))
+                                (let ((n (read-sequence buf in)))
+                                  (subseq buf 0 n))))))))
             (when (stringp text)
               (dolist (def (ecosystem-extract-definitions text))
                 (let* ((key (ecosystem-entry-key (getf def :kind) (getf def :name)))
                        (action (ecosystem-upsert-locked def :file rel :persisted t
-                                                        :revision revision :now now)))
+                                                        :revision effective-rev :now now)))
                   (setf (gethash key seen-persisted) t)
                   (when action
                     (setf dirty t)
@@ -466,7 +490,7 @@ Returns a list of (form exact-source-string package-name) lists."
               (ecosystem-push-event-locked "removed" key (gethash "name" entry)
                                            (gethash "kind" entry)
                                            (let ((f (gethash "file" entry))) (and (stringp f) f))
-                                           (or revision *body-revision*) now)
+                                           (or effective-rev *body-revision*) now)
               (setf dirty t)
               (push (list "removed" (gethash "name" entry) (gethash "kind" entry)
                           (let ((f (gethash "file" entry))) (and (stringp f) f)))
@@ -592,12 +616,16 @@ Does NOT scan unactivated files on disk; persisted definitions update on startup
            (all '())
            (persisted-count 0)
            (live-only-count 0)
+           (persisted-files (make-hash-table :test #'equal))
            (total-uses 0)
            (kind-counts (jobj)))
       (maphash (lambda (k entry)
                  (declare (ignore k))
                  (if (eq :true (gethash "persisted" entry))
-                     (incf persisted-count)
+                     (progn
+                       (incf persisted-count)
+                       (let ((f (gethash "file" entry)))
+                         (when (stringp f) (setf (gethash f persisted-files) t))))
                      (incf live-only-count))
                  (incf total-uses (or (gethash "use_count" entry) 0))
                  (let ((ek (or (gethash "kind" entry) "function")))
@@ -627,7 +655,7 @@ Does NOT scan unactivated files on disk; persisted definitions update on startup
                             "persisted" persisted-count
                             "live_only" live-only-count
                             "total_uses" total-uses
-                            "files" (length (list-extension-files))
+                            "files" (hash-table-count persisted-files)
                             "by_kind" kind-counts)
               "total_matched" total-matched
               "entries" (coerce capped 'vector)

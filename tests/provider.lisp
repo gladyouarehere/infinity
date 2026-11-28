@@ -19,6 +19,58 @@
         (check "Dotenv treats quoted values and equals signs as text"
                (and (equal "some/model" (cdr (assoc "OPENROUTER_MODEL" settings :test #'equal)))
                     (equal "dummy=a" (cdr (assoc "OPENROUTER_API_KEY" settings :test #'equal)))))))
+    (let ((parsed (openrouter-model-options
+                   "{\"data\":[{\"id\":\"deepseek/v4\",\"name\":\"DeepSeek: V4\",\"created\":1792225624,\"context_length\":1048576,\"pricing\":{\"prompt\":\"0.00000015\",\"completion\":\"0.0000006\"},\"reasoning\":{\"mandatory\":false,\"supported_efforts\":[\"low\",\"high\"]}},{\"id\":\"plain/model\"}]}")))
+      (check "OpenRouter catalog preserves pricing, created timestamp, context length and optional fields"
+             (let* ((first (aref parsed 0))
+                    (second (aref parsed 1))
+                    (pricing (gethash "pricing" first)))
+               (and (= 2 (length parsed))
+                    (equal "0.00000015" (gethash "prompt" pricing))
+                    (equal "0.0000006" (gethash "completion" pricing))
+                    (= 1792225624 (gethash "created" first))
+                    (= 1048576 (gethash "context_length" first))
+                    (not (nth-value 1 (gethash "pricing" second)))))))
+    (let* ((summary (openrouter-routing-summary
+                     "{\"data\":{\"endpoints\":[{\"provider_name\":\"DownFast\",\"status\":-5,\"pricing\":{\"prompt\":\"0.00000001\",\"completion\":\"0.00000001\"},\"throughput_last_30m\":{\"p50\":999}},{\"provider_name\":\"CheapHost\",\"status\":0,\"pricing\":{\"prompt\":\"0.00000005\",\"completion\":\"0.0000002\"},\"throughput_last_30m\":{\"p50\":40}},{\"provider_name\":\"FastHost\",\"status\":0,\"pricing\":{\"prompt\":\"0.0000003\",\"completion\":\"0.0000012\"},\"throughput_last_30m\":{\"p50\":180}},{\"provider_name\":\"UnpricedFast\",\"status\":0,\"throughput_last_30m\":{\"p50\":250}}]}}"))
+           (balanced (gethash "balanced" summary))
+           (cheapest (gethash "price" summary))
+           (fastest (gethash "throughput" summary)))
+      (check "Routing summary ignores unhealthy endpoints, names cheapest/fastest and preserves unavailable pricing"
+             (and (= 3 (gethash "endpoint_count" summary))
+                  (eq :true (gethash "pricing_available" balanced))
+                  (< (abs (- 0.05d0 (gethash "prompt_min" balanced))) 1d-6)
+                  (< (abs (- 0.3d0 (gethash "prompt_max" balanced))) 1d-6)
+                  (< (abs (- 0.2d0 (gethash "completion_min" balanced))) 1d-6)
+                  (< (abs (- 1.2d0 (gethash "completion_max" balanced))) 1d-6)
+                  (equal "CheapHost" (gethash "endpoint" cheapest))
+                  (eq :true (gethash "pricing_available" cheapest))
+                  (< (abs (- 0.05d0 (gethash "prompt" cheapest))) 1d-6)
+                  (< (abs (- 0.2d0 (gethash "completion" cheapest))) 1d-6)
+                  (equal "UnpricedFast" (gethash "endpoint" fastest))
+                  (= 250d0 (gethash "throughput" fastest))
+                  (eq :false (gethash "pricing_available" fastest)))))
+    (let* ((priced-fast (openrouter-routing-summary
+                         "{\"data\":{\"endpoints\":[{\"provider_name\":\"CheapHost\",\"status\":0,\"pricing\":{\"prompt\":\"0.00000005\",\"completion\":\"0.0000002\"},\"throughput_last_30m\":{\"p50\":40}},{\"provider_name\":\"FastHost\",\"status\":0,\"pricing\":{\"prompt\":\"0.0000003\",\"completion\":\"0.0000012\"},\"throughput_last_30m\":{\"p50\":180}}]}}"))
+           (fastest (gethash "throughput" priced-fast)))
+      (check "Fastest routing reports rates from the fastest candidate endpoint and names it"
+             (and (equal "FastHost" (gethash "endpoint" fastest))
+                  (eq :true (gethash "pricing_available" fastest))
+                  (< (abs (- 0.3d0 (gethash "prompt" fastest))) 1d-6)
+                  (< (abs (- 1.2d0 (gethash "completion" fastest))) 1d-6)
+                  (= 180d0 (gethash "throughput" fastest)))))
+    (let ((session (open-session dir)))
+      (unwind-protect
+           (let* ((p-bal (accept-prompt session "some/model" "a" "low" "some/model" "low" "openrouter" "openrouter" :null :null))
+                  (p-price (accept-prompt session "some/model" "b" "low" "some/model" "low" "openrouter" "openrouter" "price" "throughput"))
+                  (req-bal (build-request session p-bal))
+                  (req-price (build-request session p-price))
+                  (sub-req (delegation-request p-price "subtask")))
+             (check "Balanced omits provider.sort while price and throughput set provider.sort"
+                    (and (not (nth-value 1 (gethash "provider" req-bal)))
+                         (equal "price" (gethash "sort" (gethash "provider" req-price)))
+                         (equal "throughput" (gethash "sort" (gethash "provider" sub-req))))))
+        (close-session session)))
     (let ((session (open-session dir)) (model "some/model"))
       (unwind-protect
            (let ((first (accept-prompt session model "first"))
@@ -60,7 +112,14 @@
                       (let ((event (run third (format nil "HTTP/2 401~%~%secret-sentinel"))))
                         (and (equal "failed" (gethash "status" event))
                              (search "HTTP 401" (gethash "error" event))
-                             (not (search "secret-sentinel" (gethash "error" event))))))))
+                             (not (search "secret-sentinel" (gethash "error" event))))))
+               (check "Explicit null error field in SSE chunk does not fail the stream"
+                      (let ((chunks '()))
+                        (with-input-from-string
+                            (input (format nil "~Adata: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}~%~%data: [DONE]~%~%"
+                                           header))
+                          (read-openrouter-response input (lambda (kind val) (when (eq kind :text) (push val chunks)))))
+                        (equal '("ok") chunks)))))
         (close-session session)))
     (let ((session (open-session dir)))
       (unwind-protect

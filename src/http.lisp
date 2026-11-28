@@ -1,5 +1,6 @@
 (in-package #:cl-user)
-(require :sb-bsd-sockets)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-bsd-sockets))
 
 ;;; shortcut: loopback only, one thread per connection, bounded requests and
 ;;; no keep-alive; upgrade when the HTTP API needs more concurrency or uploads.
@@ -41,6 +42,7 @@
       (let* ((parts (http-split (http-line-text request-line) #\Space))
              (headers '())
              (content-length 0)
+             (seen-content-length nil)
              (complete nil))
         (unless (and (= (length parts) 3)
                      (plusp (length (first parts)))
@@ -48,8 +50,7 @@
                      (char= (char (second parts) 0) #\/)
                      (member (third parts) '("HTTP/1.0" "HTTP/1.1") :test #'string=))
           (error "Malformed HTTP request line"))
-        (dotimes (i +http-header-count+)
-          (declare (ignore i))
+        (loop repeat +http-header-count+ do
           (let* ((line (http-read-line stream +http-line-limit+))
                  (text (and line (http-line-text line))))
             (unless text (error "Truncated HTTP headers"))
@@ -59,7 +60,11 @@
               (let ((name (string-downcase (string-trim " " (subseq text 0 colon))))
                     (value (string-trim " " (subseq text (1+ colon)))))
                 (when (string= name "content-length")
-                  (setf content-length (parse-integer value :junk-allowed t)))
+                  (when seen-content-length (error "Duplicate Content-Length"))
+                  (setf seen-content-length t
+                        content-length (and (plusp (length value))
+                                            (every (lambda (ch) (char<= #\0 ch #\9)) value)
+                                            (ignore-errors (parse-integer value)))))
                 (push (cons name value) headers)))))
         (unless (and complete (integerp content-length)
                      (<= 0 content-length +http-body-limit+))
@@ -68,9 +73,14 @@
           (unless (= content-length (read-sequence body stream))
             (error "Truncated HTTP body"))
           (values (first parts) (second parts) (nreverse headers) body))))))
+
 (defun http-reason (status)
-  (or (cdr (assoc status '((200 . "OK") (400 . "Bad Request") (404 . "Not Found")
-                           (405 . "Method Not Allowed") (500 . "Internal Server Error"))))
+  (or (cdr (assoc status '((200 . "OK") (202 . "Accepted") (400 . "Bad Request")
+                           (403 . "Forbidden") (404 . "Not Found")
+                           (405 . "Method Not Allowed") (409 . "Conflict")
+                           (415 . "Unsupported Media Type")
+                           (500 . "Internal Server Error") (502 . "Bad Gateway")
+                           (503 . "Service Unavailable"))))
       "Status"))
 
 (defun http-write-response (stream response)
@@ -81,9 +91,14 @@
                     (vector (coerce body '(vector (unsigned-byte 8))))))))
     (write-sequence
      (sb-ext:string-to-octets
-      (format nil "HTTP/1.1 ~D ~A~%Content-Type: ~A~%~@[Content-Length: ~D~%~]~:[~;Cache-Control: no-cache~%~]Connection: close~%~%"
-              (http-response-status response) (http-reason (http-response-status response))
-              (http-response-content-type response) (and bytes (length bytes)) (not bytes))
+      (let ((crlf (coerce '(#\Return #\Newline) 'string)))
+        (with-output-to-string (out)
+          (format out "HTTP/1.1 ~D ~A~AContent-Type: ~A~A"
+                  (http-response-status response) (http-reason (http-response-status response))
+                  crlf (http-response-content-type response) crlf)
+          (when bytes (format out "Content-Length: ~D~A" (length bytes) crlf))
+          (unless bytes (format out "Cache-Control: no-cache~A" crlf))
+          (format out "Connection: close~A~A" crlf crlf)))
       :external-format :utf-8)
      stream)
     (if bytes

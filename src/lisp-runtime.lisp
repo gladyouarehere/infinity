@@ -18,6 +18,13 @@
 
 (defvar *lisp-image-lock* (sb-thread:make-mutex :name "lisp image activation"))
 (defvar *initial-source-snapshot* nil)
+(defvar *infinity-boot-revision* nil)
+(defvar *lisp-stage-seq* 0)
+
+(defun lisp-extension-relpath-p (path)
+  (and (stringp path)
+       (>= (length path) 15)
+       (string= "src/extensions/" path :end2 15)))
 
 (defparameter +lisp-tool-help+
   "To connect to, retrospect on, and grow your live SBCL Lisp image, send only [[lisp]] followed by one JSON object and stop. Ops: status (inspect PID, active revision, registered commands, extensions, saved revisions), history (live retrospection over past and current-turn tool calls, inputs, results, errors, timings, diffs, and revisions; optional limit default 15 max 100, call_id for full single-call detail, turn_id, command, status=ok|error|running|interrupted, include_details boolean, include_revisions boolean; also callable in Lisp as (session-command-history)), ecosystem (optional query, kind, limit, include_source; browse/search all functions, macros, structs, and custom tools you have built, with creation times and reuse counts), inspect (symbol + optional package, or apropos substring, or command name), eval (code string, optional package default CL-USER, timeout 1-60s; evaluates forms live in the running SBCL image and returns values/stdout/stderr/warnings/backtrace; automatically tracks new definitions and reuse of existing functions), check (optional paths array under src/, optional test_code, timeout; compiles and smoke-tests in an isolated fresh SBCL child without mutating the live image), activate (optional paths array under src/ or src/extensions/, optional summary, test_code, timeout; validates in a fresh SBCL child, snapshots a numbered revision with diffs, compiles and loads changes live into the running SBCL image without restarting, and updates the UI), rollback (optional revision ID like r1, default parent; restores files and live image safely). Persist reusable functions, macros, helpers, and tools under src/extensions/<topic>.lisp and call activate. ")
@@ -121,7 +128,7 @@
                          (sb-ext:string-to-octets (concatenate 'string rev (string #\Newline))
                                                   :external-format :utf-8)))
 
-(defun lisp-list-revisions ()
+(defun lisp-list-revision-dirs ()
   (let ((revs '()))
     (let ((dp (ignore-errors (sb-posix:opendir *lisp-revisions-dir*))))
       (when dp
@@ -134,11 +141,118 @@
           (sb-posix:closedir dp))))
     (sort revs #'< :key #'lisp-revision-number)))
 
+(defun lisp-list-revisions ()
+  (remove-if-not (lambda (rev)
+                   (and (ignore-errors (sb-posix:lstat (lisp-revision-manifest-path rev)))
+                        (hash-table-p (lisp-read-manifest rev))))
+                 (lisp-list-revision-dirs)))
+
 (defun lisp-next-revision-id ()
-  (let ((revs (lisp-list-revisions)))
+  (let ((revs (lisp-list-revision-dirs)))
     (if revs
         (format nil "r~D" (1+ (lisp-revision-number (car (last revs)))))
         "r1")))
+
+(defun lisp-make-stage-dir ()
+  (loop for attempt from 0 below 64 do
+    (let ((path (format nil "/tmp/infinity-stage-~D-~D-~D"
+                        (sb-posix:getpid) (incf *lisp-stage-seq*)
+                        (mod (get-internal-real-time) 1000000))))
+      (handler-case
+          (progn (sb-posix:mkdir path #o700) (return path))
+        (sb-posix:syscall-error () nil)))
+        finally (error "Could not create temporary staging directory.")))
+
+(defun lisp-delete-tree (directory)
+  "Recursively remove DIRECTORY without following symlinks."
+  (labels ((rm-entry (path)
+             (let ((st (ignore-errors (sb-posix:lstat path))))
+               (when st
+                 (if (sb-posix:s-isdir (sb-posix:stat-mode st))
+                     (rm-dir path)
+                     (ignore-errors (sb-posix:unlink path))))))
+           (rm-dir (dir-path)
+             (let ((dp (ignore-errors (sb-posix:opendir dir-path))))
+               (when dp
+                 (unwind-protect
+                      (loop for entry = (sb-posix:readdir dp)
+                            until (sb-alien:null-alien entry)
+                            for name = (sb-posix:dirent-name entry)
+                            unless (or (string= name ".") (string= name ".."))
+                              do (rm-entry (concatenate 'string dir-path "/" name)))
+                   (sb-posix:closedir dp))))
+             (ignore-errors (sb-posix:rmdir dir-path))))
+    (rm-dir (string-right-trim "/" directory))))
+
+(defun lisp-copy-byte-map (byte-map)
+  (let ((copy (make-hash-table :test #'equal)))
+    (when (hash-table-p byte-map)
+      (maphash (lambda (k v) (setf (gethash k copy) v)) byte-map))
+    copy))
+
+(defun lisp-read-revision-byte-map (rev)
+  (let ((manifest (and (lisp-valid-revision-id-p rev) (lisp-read-manifest rev))))
+    (when (hash-table-p manifest)
+      (let ((files (gethash "files" manifest))
+            (table (make-hash-table :test #'equal)))
+        (when (and (vectorp files) (not (stringp files)))
+          (loop for rel across files do
+            (let ((saved (lisp-revision-file-path rev rel)))
+              (unless (ignore-errors (sb-posix:lstat saved))
+                (return-from lisp-read-revision-byte-map nil))
+              (setf (gethash rel table) (lisp-read-raw-octets saved))))
+          table)))))
+
+(defun lisp-build-candidate-map (base-rev target-paths)
+  (let ((map (or (and base-rev (lisp-read-revision-byte-map base-rev))
+                 (make-hash-table :test #'equal))))
+    (dolist (rel target-paths map)
+      (setf (gethash rel map) (lisp-read-raw-octets rel)))))
+
+(defun lisp-active-saved-revision ()
+  (let ((boot-rev (and (boundp '*infinity-boot-revision*) *infinity-boot-revision*)))
+    (cond
+      ((and boot-rev (lisp-valid-revision-id-p boot-rev) (lisp-read-manifest boot-rev))
+       boot-rev)
+      ((and (lisp-valid-revision-id-p *body-revision*) (lisp-read-manifest *body-revision*))
+       *body-revision*)
+      (t
+       (let ((cur (lisp-read-current-revision)))
+         (when (and cur (lisp-read-manifest cur)) cur))))))
+
+(defun lisp-build-check-candidate-map (paths)
+  (if (null paths)
+      (let ((map (make-hash-table :test #'equal)))
+        (dolist (p (lisp-tracked-source-files) map)
+          (setf (gethash p map) (lisp-read-raw-octets p))))
+      (let* ((rev (lisp-active-saved-revision))
+             (base (or (and rev (lisp-read-revision-byte-map rev))
+                       (and *initial-source-snapshot* (lisp-copy-byte-map *initial-source-snapshot*))
+                       (let ((m (make-hash-table :test #'equal)))
+                         (dolist (p (lisp-tracked-source-files) m)
+                           (setf (gethash p m) (lisp-read-raw-octets p)))))))
+        (dolist (rel paths base)
+          (setf (gethash rel base) (lisp-read-raw-octets rel))))))
+
+(defun lisp-extract-extension-byte-map (byte-map)
+  (let ((exts (make-hash-table :test #'equal)))
+    (when (hash-table-p byte-map)
+      (maphash (lambda (k v)
+                 (when (lisp-extension-relpath-p k)
+                   (setf (gethash k exts) v)))
+               byte-map))
+    exts))
+
+(defun lisp-active-extension-files ()
+  (let* ((rev (lisp-active-saved-revision))
+         (manifest (and rev (lisp-read-manifest rev)))
+         (files (and manifest (gethash "files" manifest))))
+    (if (and (vectorp files) (not (stringp files)))
+        (sort (loop for rel across files
+                    when (lisp-extension-relpath-p rel)
+                      collect rel)
+              #'string<)
+        (list-extension-files))))
 
 (defun lisp-read-manifest (rev)
   (let ((path (lisp-revision-manifest-path rev)))
@@ -171,12 +285,20 @@
 (defun initialize-runtime-revision ()
   "Restore active revision pointer on boot and cache initial pre-edit source bytes."
   (capture-initial-source-snapshot)
-  (let ((saved (lisp-read-current-revision)))
-    (when saved
-      (setf *body-revision* saved))))
+  (let ((boot-rev (and (boundp '*infinity-boot-revision*) *infinity-boot-revision*))
+        (saved (lisp-read-current-revision)))
+    (cond
+      ((and boot-rev (lisp-valid-revision-id-p boot-rev))
+       (setf *body-revision* boot-rev))
+      (saved
+       (setf *body-revision* saved)))))
 
 (defun ensure-revision-baseline ()
   "Ensure .infinity/revisions/r1 and CURRENT exist before creating a new revision."
+  (let ((boot-rev (and (boundp '*infinity-boot-revision*) *infinity-boot-revision*)))
+    (when (and boot-rev (lisp-valid-revision-id-p boot-rev) (lisp-read-manifest boot-rev))
+      (setf *body-revision* boot-rev)
+      (return-from ensure-revision-baseline boot-rev)))
   (let ((current (lisp-read-current-revision)))
     (cond
       (current
@@ -215,17 +337,24 @@
           (push rel changed))))
     (nreverse changed)))
 
-(defun lisp-compute-revision-diffs (base-rev paths)
+(defun lisp-compute-revision-diffs (base-rev paths &optional base-map candidate-map)
   (let ((diffs (jobj))
         (combined (make-string-output-stream)))
     (dolist (rel paths)
-      (let* ((base-file (lisp-revision-file-path base-rev rel))
-             (before (if (ignore-errors (sb-posix:lstat base-file))
-                         (sb-ext:octets-to-string (lisp-read-raw-octets base-file)
-                                                  :external-format :utf-8)
+      (let* ((base-bytes (if base-map
+                             (gethash rel base-map)
+                             (let ((base-file (lisp-revision-file-path base-rev rel)))
+                               (when (ignore-errors (sb-posix:lstat base-file))
+                                 (lisp-read-raw-octets base-file)))))
+             (before (if base-bytes
+                         (sb-ext:octets-to-string base-bytes :external-format :utf-8)
                          ""))
-             (after (sb-ext:octets-to-string (lisp-read-raw-octets rel)
-                                             :external-format :utf-8))
+             (after-bytes (if candidate-map
+                              (gethash rel candidate-map)
+                              (lisp-read-raw-octets rel)))
+             (after (if after-bytes
+                        (sb-ext:octets-to-string after-bytes :external-format :utf-8)
+                        ""))
              (diff (file-unified-diff rel before after)))
         (when (plusp (length diff))
           (setf (gethash rel diffs) diff)
@@ -234,19 +363,26 @@
 
 ;;; --- Isolated SBCL child validation ---
 
-(defun lisp-validate-in-child (paths &key test-code (timeout *lisp-child-default-timeout*))
+(defun lisp-validate-in-child (paths &key test-code (timeout *lisp-child-default-timeout*) candidate-map)
   "Compile and load src/load.lisp + PATHS in a fresh SBCL child process with smoke checks.
+When CANDIDATE-MAP is supplied, stages those exact bytes into an isolated temp directory.
 Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
   (when (worker-cancelled-p *worker-cancellation*)
     (worker-cancelled-fail))
   (let ((start (get-internal-real-time))
         (script-path nil)
+        (stage-dir nil)
         (proc nil)
         (stdout-text "") (stderr-text "")
         (timed-out nil) (cancelled nil)
         (out-thread nil) (err-thread nil))
     (unwind-protect
          (progn
+           (when (hash-table-p candidate-map)
+             (setf stage-dir (lisp-make-stage-dir))
+             (maphash (lambda (rel bytes)
+                        (lisp-write-raw-octets (concatenate 'string stage-dir "/" rel) bytes))
+                      candidate-map))
            (multiple-value-bind (fd tmp-name)
                (sb-posix:mkstemp "/tmp/infinity-check-XXXXXX")
              (setf script-path tmp-name)
@@ -286,13 +422,16 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                (format out "    (format *error-output* \"Validation error (~~S): ~~A~~%\" (type-of c) c)~%")
                (format out "    (sb-ext:exit :code 1)))~%")))
            (setf proc
-                 (sb-ext:run-program
-                  "sbcl" (list "--noinform" "--non-interactive" "--disable-debugger"
-                               "--load" script-path)
-                  :search t :wait nil
-                  :input nil :output :stream :error :stream
-                  :external-format :utf-8
-                  :environment (provider-child-environment)))
+                 (apply #'sb-ext:run-program
+                        "sbcl" (list "--noinform" "--non-interactive" "--disable-debugger"
+                                     "--load" script-path)
+                        :search t :wait nil
+                        :input nil :output :stream :error :stream
+                        :external-format :utf-8
+                        :environment (provider-child-environment)
+                        (when stage-dir
+                          (list :directory (sb-ext:parse-native-namestring
+                                            (concatenate 'string stage-dir "/"))))))
            (register-worker-process proc)
            (setf out-thread
                  (sb-thread:make-thread
@@ -345,7 +484,8 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
         (ignore-errors (sb-thread:join-thread out-thread :timeout 1)))
       (when (and err-thread (sb-thread:thread-alive-p err-thread))
         (ignore-errors (sb-thread:join-thread err-thread :timeout 1)))
-      (when script-path (ignore-errors (sb-posix:unlink script-path))))))
+      (when script-path (ignore-errors (sb-posix:unlink script-path)))
+      (when stage-dir (ignore-errors (lisp-delete-tree stage-dir))))))
 
 ;;; --- Live image eval, inspect, activate, rollback ---
 
@@ -571,7 +711,7 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
           "revision" *body-revision*
           "package" (package-name *package*)
           "revisions" (coerce (lisp-list-revisions) 'vector)
-          "extensions" (coerce (list-extension-files) 'vector)
+          "extensions" (coerce (lisp-active-extension-files) 'vector)
           "commands" (coerce
                       (mapcar (lambda (c)
                                 (jobj "name" (command-spec-name c)
@@ -609,39 +749,76 @@ followed by other src/*.lisp files and src/extensions/*.lisp files in sorted ord
                                ((= ga 0) (< ia ib))
                                (t (string< a b))))))))))
 
-(defun lisp-unbind-extension-file (relpath)
-  "Remove live function/macro/generic/variable bindings defined by extension RELPATH from SBCL RAM."
-  (let ((text (ignore-errors
-                (with-open-file (in (ecosystem-abs-pathname relpath)
-                                    :direction :input :external-format :utf-8)
-                  (let ((buf (make-string (file-length in))))
-                    (let ((n (read-sequence buf in)))
-                      (subseq buf 0 n)))))))
-    (when (stringp text)
-      (dolist (def (ecosystem-extract-definitions text))
-        (let* ((kind (getf def :kind))
-               (name (getf def :name))
-               (pkg-name (or (getf def :package) "COMMON-LISP-USER"))
-               (pkg (or (find-package pkg-name) (find-package :cl-user))))
-          (when (and pkg (stringp name) (plusp (length name)))
-            (cond
-              ((member kind '("function" "macro" "generic" "method") :test #'string=)
-               (cond
-                 ((and (> (length name) 7)
-                       (string= "(setf " name :end2 6)
-                       (char= #\) (char name (1- (length name)))))
-                  (let* ((inner (subseq name 6 (1- (length name))))
-                         (sym (find-symbol (string-upcase inner) pkg)))
-                    (when (and sym (fboundp (list 'setf sym)))
-                      (ignore-errors (fmakunbound (list 'setf sym))))))
-                 (t
-                  (let ((sym (find-symbol (string-upcase name) pkg)))
-                    (when (and sym (fboundp sym))
-                      (ignore-errors (fmakunbound sym)))))))
-              ((string= kind "variable")
-               (let ((sym (find-symbol (string-upcase name) pkg)))
-                 (when (and sym (boundp sym))
-                   (ignore-errors (makunbound sym))))))))))))
+(defun lisp-unbind-definition (def &optional relpath)
+  "Unbind a single extracted definition plist DEF from SBCL RAM."
+  (let* ((kind (getf def :kind))
+         (name (getf def :name))
+         (pkg-name (or (getf def :package) "COMMON-LISP-USER"))
+         (pkg (or (find-package pkg-name) (find-package :cl-user))))
+    (when (and (stringp name) (plusp (length name)))
+      (cond
+        ((string= kind "command")
+         (let ((spec (find-command name)))
+           (when (and spec (not (command-spec-builtin-p spec))
+                      (or (null relpath)
+                          (and (stringp (command-spec-source-file spec))
+                               (string= (normalize-workspace-relpath (command-spec-source-file spec))
+                                        (normalize-workspace-relpath relpath)))))
+             (ignore-errors (unregister-command name)))))
+        ((and pkg (member kind '("function" "macro" "generic" "method") :test #'string=))
+         (cond
+           ((and (> (length name) 7)
+                 (string= "(setf " name :end2 6)
+                 (char= #\) (char name (1- (length name)))))
+            (let* ((inner (subseq name 6 (1- (length name))))
+                   (sym (find-symbol (string-upcase inner) pkg)))
+              (when (and sym (fboundp (list 'setf sym)))
+                (ignore-errors (fmakunbound (list 'setf sym))))))
+           (t
+            (let ((sym (find-symbol (string-upcase name) pkg)))
+              (when (and sym (fboundp sym))
+                (ignore-errors (fmakunbound sym)))))))
+        ((and pkg (string= kind "variable"))
+         (let ((sym (find-symbol (string-upcase name) pkg)))
+           (when (and sym (boundp sym))
+             (ignore-errors (makunbound sym)))))))))
+
+(defun lisp-unbind-definitions-from-text (text &optional relpath)
+  (when (stringp text)
+    (dolist (def (ecosystem-extract-definitions text))
+      (lisp-unbind-definition def relpath)))
+  (when (stringp relpath)
+    (dolist (spec (list-commands))
+      (when (and (not (command-spec-builtin-p spec))
+                 (stringp (command-spec-source-file spec))
+                 (string= (normalize-workspace-relpath (command-spec-source-file spec))
+                          (normalize-workspace-relpath relpath)))
+        (ignore-errors (unregister-command (command-spec-name spec)))))))
+
+(defun lisp-unbind-removed-definitions (old-text new-text &optional relpath)
+  "Unbind definitions present in OLD-TEXT that are no longer present in NEW-TEXT."
+  (when (and (stringp old-text) (stringp new-text))
+    (let ((kept (make-hash-table :test #'equal)))
+      (dolist (def (ecosystem-extract-definitions new-text))
+        (setf (gethash (list (getf def :kind) (getf def :name) (or (getf def :package) "COMMON-LISP-USER"))
+                       kept)
+              t))
+      (dolist (def (ecosystem-extract-definitions old-text))
+        (unless (gethash (list (getf def :kind) (getf def :name) (or (getf def :package) "COMMON-LISP-USER"))
+                         kept)
+          (lisp-unbind-definition def relpath))))))
+
+(defun lisp-unbind-extension-file (relpath &optional bytes)
+  "Remove live function/macro/generic/variable/command bindings defined by extension RELPATH from SBCL RAM."
+  (let ((text (cond
+                (bytes (ignore-errors (sb-ext:octets-to-string bytes :external-format :utf-8)))
+                (t (ignore-errors
+                     (with-open-file (in (ecosystem-abs-pathname relpath)
+                                         :direction :input :external-format :utf-8)
+                       (let ((buf (make-string (file-length in))))
+                         (let ((n (read-sequence buf in)))
+                           (subseq buf 0 n)))))))))
+    (lisp-unbind-definitions-from-text text relpath)))
 
 (defun lisp-load-live-paths (paths)
   "Compile-and-load each path directly into the running SBCL image, returning warnings list."
@@ -653,8 +830,9 @@ followed by other src/*.lisp files and src/extensions/*.lisp files in sorted ord
                     (muffle-warning w))))
       (with-compilation-unit ()
         (dolist (path (lisp-order-source-paths paths))
-          (load (sb-ext:parse-native-namestring path)
-                :external-format :utf-8 :verbose nil :print nil))))
+          (let ((*lisp-loading-source-path* path))
+            (load (sb-ext:parse-native-namestring path)
+                  :external-format :utf-8 :verbose nil :print nil)))))
     (nreverse warnings)))
 
 (defun record-revision-event (event-name &rest fields)
@@ -664,8 +842,8 @@ followed by other src/*.lisp files and src/extensions/*.lisp files in sorted ord
              (append fields (tool-journal-context-fields))))))
 
 (defun lisp-activate-tool (&key paths (summary "Live update") test-code (timeout *lisp-child-default-timeout*))
-  "Validate candidate Lisp files in a fresh SBCL child, snapshot a new revision,
-and compile/load them live into the running SBCL image without restarting."
+  "Freeze candidate Lisp files, validate them in a fresh SBCL child, load live with
+partial-failure cleanup, and publish a numbered revision only after successful handover."
   (sb-thread:with-mutex (*lisp-image-lock*)
     (let* ((base-rev (ensure-revision-baseline))
            (target-paths
@@ -679,38 +857,38 @@ and compile/load them live into the running SBCL image without restarting."
                 "revision" base-rev
                 "pid" (sb-posix:getpid)
                 "error" "No modified or specified Lisp files under src/ to activate.")))
-      (multiple-value-bind (ok code stdout stderr elapsed timed-out)
-          (lisp-validate-in-child target-paths :test-code test-code :timeout timeout)
-        (unless ok
-          (let ((err-msg (cond
-                           (timed-out (format nil "Isolated SBCL validation timed out after ~Ds." timeout))
-                           ((plusp (length stderr)) (tool-truncate-text stderr 2000))
-                           (t (format nil "Isolated SBCL validation failed (exit ~D)." code)))))
-            (record-revision-event "revision.failed"
-                                   "revision" base-rev
-                                   "summary" (or summary "")
-                                   "paths" (coerce target-paths 'vector)
-                                   "error" err-msg)
-            (return-from lisp-activate-tool
-              (jobj "activated" :false
-                    "revision" base-rev
-                    "pid" (sb-posix:getpid)
-                    "paths" (coerce target-paths 'vector)
-                    "exit_code" code
-                    "timed_out" (if timed-out :true :false)
-                    "error" err-msg
-                    "stdout" stdout
-                    "stderr" stderr
-                    "elapsed_ms" elapsed))))
-        (multiple-value-bind (diffs combined-diff)
-            (lisp-compute-revision-diffs base-rev target-paths)
-          (let* ((next-rev (lisp-next-revision-id))
-                 (warnings nil))
-            (dolist (p target-paths) (note-agent-lisp-write p))
-            (handler-case
-                (setf warnings (lisp-load-live-paths target-paths))
-              (error (c)
-                (let ((err-msg (format nil "Live load failed after validation: ~A" c)))
+      (let* ((base-map (or (lisp-read-revision-byte-map base-rev)
+                           (make-hash-table :test #'equal)))
+             (candidate-map (lisp-build-candidate-map base-rev target-paths)))
+        (multiple-value-bind (ok code stdout stderr elapsed timed-out)
+            (lisp-validate-in-child target-paths :test-code test-code :timeout timeout
+                                                 :candidate-map candidate-map)
+          (unless ok
+            (let ((err-msg (cond
+                             (timed-out (format nil "Isolated SBCL validation timed out after ~Ds." timeout))
+                             ((plusp (length stderr)) (tool-truncate-text stderr 2000))
+                             (t (format nil "Isolated SBCL validation failed (exit ~D)." code)))))
+              (record-revision-event "revision.failed"
+                                     "revision" base-rev
+                                     "summary" (or summary "")
+                                     "paths" (coerce target-paths 'vector)
+                                     "error" err-msg)
+              (return-from lisp-activate-tool
+                (jobj "activated" :false
+                      "revision" base-rev
+                      "pid" (sb-posix:getpid)
+                      "paths" (coerce target-paths 'vector)
+                      "exit_code" code
+                      "timed_out" (if timed-out :true :false)
+                      "error" err-msg
+                      "stdout" stdout
+                      "stderr" stderr
+                      "elapsed_ms" elapsed))))
+          ;; Verify target files on disk still match the exact frozen bytes that passed validation.
+          (dolist (p target-paths)
+            (let ((disk-bytes (ignore-errors (lisp-read-raw-octets p))))
+              (unless (and disk-bytes (equalp disk-bytes (gethash p candidate-map)))
+                (let ((err-msg (format nil "Source file ~A changed on disk during validation; retry activation." p)))
                   (record-revision-event "revision.failed"
                                          "revision" base-rev
                                          "summary" (or summary "")
@@ -720,68 +898,129 @@ and compile/load them live into the running SBCL image without restarting."
                     (jobj "activated" :false
                           "revision" base-rev
                           "pid" (sb-posix:getpid)
-                          "error" err-msg)))))
-            (setf *body-revision* next-rev)
-            (lisp-snapshot-revision next-rev base-rev summary target-paths diffs)
-            (lisp-write-current-revision next-rev)
-            (ecosystem-sync-extensions :revision next-rev :notify t)
-            (refresh-command-prompts)
-            (let ((trimmed-diff (tool-truncate-text combined-diff 8192)))
-              (record-revision-event "revision.activated"
-                                     "revision" next-rev
-                                     "parent" base-rev
-                                     "summary" (or summary "")
-                                     "paths" (coerce target-paths 'vector)
-                                     "diff" trimmed-diff
-                                     "pid" (sb-posix:getpid)
-                                     "rollback" :false)
-              (jobj "activated" :true
-                    "revision" next-rev
-                    "parent" base-rev
-                    "summary" (or summary "")
-                    "pid" (sb-posix:getpid)
-                    "paths" (coerce target-paths 'vector)
-                    "warnings" (coerce warnings 'vector)
-                    "diff" trimmed-diff
-                    "elapsed_ms" elapsed))))))))
+                          "paths" (coerce target-paths 'vector)
+                          "error" err-msg))))))
+          (let ((attempted '())
+                (warnings '())
+                (load-error nil))
+            (dolist (p target-paths) (note-agent-lisp-write p))
+            (handler-case
+                (handler-bind
+                    ((warning (lambda (w)
+                                (when (< (length warnings) 30)
+                                  (push (tool-truncate-text (princ-to-string w) 400) warnings))
+                                (muffle-warning w))))
+                  (with-compilation-unit ()
+                    (dolist (path target-paths)
+                      (push path attempted)
+                      (let ((*lisp-loading-source-path* path))
+                        (load (sb-ext:parse-native-namestring path)
+                              :external-format :utf-8 :verbose nil :print nil)))))
+              (error (c)
+                (setf load-error c)))
+            (when load-error
+              (dolist (q (lisp-order-source-paths attempted))
+                (let ((old-bytes (gethash q base-map))
+                      (new-bytes (gethash q candidate-map)))
+                  (cond
+                    (old-bytes
+                     (when (and (lisp-extension-relpath-p q) new-bytes)
+                       (ignore-errors
+                         (lisp-unbind-removed-definitions
+                          (sb-ext:octets-to-string new-bytes :external-format :utf-8)
+                          (sb-ext:octets-to-string old-bytes :external-format :utf-8)
+                          q)))
+                     (let ((*lisp-loading-source-path* q)
+                           (saved (lisp-revision-file-path base-rev q)))
+                       (when (ignore-errors (sb-posix:lstat saved))
+                         (ignore-errors
+                           (load (sb-ext:parse-native-namestring saved)
+                                 :external-format :utf-8 :verbose nil :print nil)))))
+                    ((lisp-extension-relpath-p q)
+                     (ignore-errors (lisp-unbind-extension-file q new-bytes))))))
+              (refresh-command-prompts)
+              (let ((err-msg (format nil "Live load failed after validation: ~A" load-error)))
+                (record-revision-event "revision.failed"
+                                       "revision" base-rev
+                                       "summary" (or summary "")
+                                       "paths" (coerce target-paths 'vector)
+                                       "error" err-msg)
+                (return-from lisp-activate-tool
+                  (jobj "activated" :false
+                        "revision" base-rev
+                        "pid" (sb-posix:getpid)
+                        "error" err-msg))))
+            ;; Unbind any definitions removed or renamed in modified extensions.
+            (dolist (p target-paths)
+              (when (and (lisp-extension-relpath-p p) (gethash p base-map))
+                (ignore-errors
+                  (lisp-unbind-removed-definitions
+                   (sb-ext:octets-to-string (gethash p base-map) :external-format :utf-8)
+                   (sb-ext:octets-to-string (gethash p candidate-map) :external-format :utf-8)
+                   p))))
+            (multiple-value-bind (diffs combined-diff)
+                (lisp-compute-revision-diffs base-rev target-paths base-map candidate-map)
+              (let ((next-rev (lisp-next-revision-id)))
+                (lisp-snapshot-revision next-rev base-rev summary target-paths diffs candidate-map)
+                (lisp-write-current-revision next-rev)
+                (setf *body-revision* next-rev
+                      *infinity-boot-revision* nil)
+                (ecosystem-sync-extensions :revision next-rev :notify t
+                                           :byte-map (lisp-extract-extension-byte-map candidate-map))
+                (refresh-command-prompts)
+                (let ((trimmed-diff (tool-truncate-text combined-diff 8192)))
+                  (record-revision-event "revision.activated"
+                                         "revision" next-rev
+                                         "parent" base-rev
+                                         "summary" (or summary "")
+                                         "paths" (coerce target-paths 'vector)
+                                         "diff" trimmed-diff
+                                         "pid" (sb-posix:getpid)
+                                         "rollback" :false)
+                  (jobj "activated" :true
+                        "revision" next-rev
+                        "parent" base-rev
+                        "summary" (or summary "")
+                        "pid" (sb-posix:getpid)
+                        "paths" (coerce target-paths 'vector)
+                        "warnings" (coerce (nreverse warnings) 'vector)
+                        "diff" trimmed-diff
+                        "elapsed_ms" elapsed))))))))))
 
 (defun lisp-rollback-tool (&key revision)
   "Restore saved source files from REVISION (default: parent of active revision) and reload live."
   (sb-thread:with-mutex (*lisp-image-lock*)
-    (let* ((current (or (lisp-read-current-revision) *body-revision*))
+    (let* ((current (or (lisp-active-saved-revision) *body-revision*))
            (current-manifest (and (lisp-valid-revision-id-p current) (lisp-read-manifest current)))
            (target (or (and (stringp revision) (plusp (length revision)) revision)
                        (let ((parent (and current-manifest (gethash "parent" current-manifest))))
                          (and (stringp parent) parent)))))
       (unless (and target (lisp-valid-revision-id-p target))
         (error "No valid target revision to roll back to."))
-      (let ((manifest (lisp-read-manifest target)))
-        (unless manifest
+      (let ((manifest (lisp-read-manifest target))
+            (target-map (lisp-read-revision-byte-map target)))
+        (unless (and manifest target-map)
           (error "Saved revision ~A does not exist." target))
         (let* ((saved-files (coerce (gethash "files" manifest) 'list))
-               (current-files (lisp-tracked-source-files))
+               (current-map (and (lisp-valid-revision-id-p current) (lisp-read-revision-byte-map current)))
+               (active-files (if current-map
+                                 (loop for k being the hash-keys of current-map collect k)
+                                 (lisp-tracked-source-files)))
                (restored '())
                (removed '()))
-          ;; Remove extensions that did not exist in target revision and unregister their bindings/commands.
-          (dolist (rel current-files)
+          ;; Remove extensions that belonged to current revision but not target revision,
+          ;; leaving unrelated unactivated drafts untouched.
+          (dolist (rel active-files)
             (unless (member rel saved-files :test #'string=)
-              (when (and (>= (length rel) 15)
-                         (string= "src/extensions/" rel :end2 15))
-                (lisp-unbind-extension-file rel)
+              (when (lisp-extension-relpath-p rel)
+                (lisp-unbind-extension-file rel (and current-map (gethash rel current-map)))
                 (note-agent-lisp-write rel)
                 (ignore-errors (sb-posix:unlink rel))
                 (note-agent-lisp-write rel)
-                (dolist (spec (list-commands))
-                  (when (and (not (command-spec-builtin-p spec))
-                             (stringp (command-spec-source-file spec))
-                             (string= (normalize-workspace-relpath (command-spec-source-file spec))
-                                      (normalize-workspace-relpath rel)))
-                    (ignore-errors (unregister-command (command-spec-name spec)))))
                 (push rel removed))))
           ;; Restore all changed files from target snapshot.
           (dolist (rel saved-files)
-            (let* ((src-file (lisp-revision-file-path target rel))
-                   (target-bytes (lisp-read-raw-octets src-file))
+            (let* ((target-bytes (gethash rel target-map))
                    (same (and (ignore-errors (sb-posix:lstat rel))
                               (equalp target-bytes (lisp-read-raw-octets rel)))))
               (unless same
@@ -789,15 +1028,26 @@ and compile/load them live into the running SBCL image without restarting."
                 (push rel restored))))
           (setf restored (lisp-order-source-paths (nreverse restored)))
           (let ((warnings (when restored (lisp-load-live-paths restored))))
-            (setf *body-revision* target)
+            ;; Unbind definitions added in current revision that are absent in target revision.
+            (when current-map
+              (dolist (rel restored)
+                (when (and (lisp-extension-relpath-p rel) (gethash rel current-map))
+                  (ignore-errors
+                    (lisp-unbind-removed-definitions
+                     (sb-ext:octets-to-string (gethash rel current-map) :external-format :utf-8)
+                     (sb-ext:octets-to-string (gethash rel target-map) :external-format :utf-8)
+                     rel)))))
+            (setf *body-revision* target
+                  *infinity-boot-revision* nil)
             (lisp-write-current-revision target)
-            (ecosystem-sync-extensions :revision target :notify t)
+            (ecosystem-sync-extensions :revision target :notify t
+                                       :byte-map (lisp-extract-extension-byte-map target-map))
             (refresh-command-prompts)
             (record-revision-event "revision.activated"
                                    "revision" target
                                    "parent" current
                                    "summary" (format nil "Rolled back from ~A to ~A" current target)
-                                   "paths" (coerce (append restored removed) 'vector)
+                                   "paths" (coerce (append restored (nreverse (copy-list removed))) 'vector)
                                    "pid" (sb-posix:getpid)
                                    "rollback" :true)
             (jobj "rolled_back" :true
@@ -809,29 +1059,54 @@ and compile/load them live into the running SBCL image without restarting."
                   "warnings" (coerce (or warnings '()) 'vector))))))))
 
 (defun load-infinity-extensions ()
-  "Load all persistent Lisp extensions from src/extensions/*.lisp in sorted order."
+  "Load persistent Lisp extensions in sorted order.
+When a saved revision manifest is active (via --revision or CURRENT), loads only
+the extensions belonging to that revision so unactivated drafts cannot break cold boot."
   (let* ((src-dir (if *load-truename*
                       (make-pathname :name nil :type nil :defaults *load-truename*)
                       (merge-pathnames "src/" (truename #P"."))))
-         (ext-dir (merge-pathnames "extensions/" src-dir))
-         (native (string-right-trim "/" (sb-ext:native-namestring ext-dir :as-file t)))
-         (files '()))
-    (let ((dp (ignore-errors (sb-posix:opendir native))))
-      (when dp
-        (unwind-protect
-             (loop for entry = (sb-posix:readdir dp)
-                   until (sb-alien:null-alien entry)
-                   for name = (sb-posix:dirent-name entry)
-                   when (and (> (length name) 5)
-                             (char/= #\. (char name 0))
-                             (string= ".lisp" name :start2 (- (length name) 5)))
-                     do (let* ((full (concatenate 'string native "/" name))
-                               (st (ignore-errors (sb-posix:lstat full))))
-                          (when (and st (sb-posix:s-isreg (sb-posix:stat-mode st)))
-                            (push full files))))
-          (sb-posix:closedir dp))))
-    (dolist (file (sort files #'string<))
-      (load (sb-ext:parse-native-namestring file) :external-format :utf-8 :verbose nil :print nil))))
+         (boot-rev (and (boundp '*infinity-boot-revision*) *infinity-boot-revision*))
+         (active-rev (or (and boot-rev (lisp-valid-revision-id-p boot-rev) boot-rev)
+                         (lisp-read-current-revision)))
+         (manifest (and active-rev (lisp-read-manifest active-rev))))
+    (cond
+      ((and manifest (vectorp (gethash "files" manifest)) (not (stringp (gethash "files" manifest))))
+       (let ((ext-rels (sort (loop for rel across (gethash "files" manifest)
+                                   when (lisp-extension-relpath-p rel)
+                                     collect rel)
+                             #'string<)))
+         (dolist (rel ext-rels)
+           (let* ((sub (subseq rel 4))
+                  (primary (merge-pathnames sub src-dir))
+                  (chosen (cond
+                            (boot-rev primary)
+                            ((probe-file primary) primary)
+                            (t (sb-ext:parse-native-namestring (lisp-revision-file-path active-rev rel))))))
+             (when (probe-file chosen)
+               (let ((*lisp-loading-source-path* rel))
+                 (load chosen :external-format :utf-8 :verbose nil :print nil)))))))
+      (t
+       (let* ((ext-dir (merge-pathnames "extensions/" src-dir))
+              (native (string-right-trim "/" (sb-ext:native-namestring ext-dir :as-file t)))
+              (files '()))
+         (let ((dp (ignore-errors (sb-posix:opendir native))))
+           (when dp
+             (unwind-protect
+                  (loop for entry = (sb-posix:readdir dp)
+                        until (sb-alien:null-alien entry)
+                        for name = (sb-posix:dirent-name entry)
+                        when (and (> (length name) 5)
+                                  (char/= #\. (char name 0))
+                                  (string= ".lisp" name :start2 (- (length name) 5)))
+                          do (let* ((full (concatenate 'string native "/" name))
+                                    (st (ignore-errors (sb-posix:lstat full))))
+                               (when (and st (sb-posix:s-isreg (sb-posix:stat-mode st)))
+                                 (push (cons (concatenate 'string "src/extensions/" name) full) files))))
+               (sb-posix:closedir dp))))
+         (dolist (pair (sort files #'string< :key #'car))
+           (let ((*lisp-loading-source-path* (car pair)))
+             (load (sb-ext:parse-native-namestring (cdr pair))
+                   :external-format :utf-8 :verbose nil :print nil))))))))
 
 ;;; --- Live Retrospection: Session Tool-Call & Revision History ---
 
@@ -867,10 +1142,12 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
           (call-order '())
           (revisions '())
           (current-turn (and *active-tool-context*
-                             (getf (loop for (k v) on *active-tool-context* by #'cddr
-                                         collect (intern (string-upcase k) :keyword)
-                                         collect v)
-                                   :turn_id))))
+                             (loop for (k v) on *active-tool-context* by #'cddr
+                                   when (string= k "turn_id") return v)))
+          (current-task (or (and *active-tool-context*
+                                 (loop for (k v) on *active-tool-context* by #'cddr
+                                       when (string= k "task_id") return v))
+                            "foreground")))
       (loop for ev across events
             for name = (gethash "event" ev)
             do (cond
@@ -880,8 +1157,9 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
                       (setf (gethash tid prompts)
                             (tool-truncate-text (or (gethash "text" ev) "") 240)))))
                  ((string= name "command.started")
-                  (let ((cid (gethash "call_id" ev)))
-                    (when (stringp cid)
+                  (let ((key (command-event-key ev))
+                        (cid (gethash "call_id" ev)))
+                    (when key
                       (let ((rec (jobj "call_id" cid
                                        "command" (or (gethash "command" ev) "")
                                        "op" (or (gethash "op" ev) "")
@@ -892,13 +1170,14 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
                                        "turn_id" (or (gethash "turn_id" ev) "")
                                        "timestamp" (or (gethash "timestamp" ev) 0)
                                        "arguments" (or (gethash "arguments" ev) ""))))
-                        (unless (gethash cid call-map)
-                          (push cid call-order))
-                        (setf (gethash cid call-map) rec)))))
+                        (unless (gethash key call-map)
+                          (push key call-order))
+                        (setf (gethash key call-map) rec)))))
                  ((string= name "command.finished")
-                  (let ((cid (gethash "call_id" ev)))
-                    (when (stringp cid)
-                      (let ((rec (or (gethash cid call-map)
+                  (let ((key (command-event-key ev))
+                        (cid (gethash "call_id" ev)))
+                    (when key
+                      (let ((rec (or (gethash key call-map)
                                      (let ((fresh (jobj "call_id" cid
                                                         "command" (or (gethash "command" ev) "")
                                                         "op" (or (gethash "op" ev) "")
@@ -906,8 +1185,8 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
                                                         "task_id" (or (gethash "task_id" ev) "foreground")
                                                         "turn_id" (or (gethash "turn_id" ev) "")
                                                         "timestamp" (or (gethash "timestamp" ev) 0))))
-                                       (push cid call-order)
-                                       (setf (gethash cid call-map) fresh)
+                                       (push key call-order)
+                                       (setf (gethash key call-map) fresh)
                                        fresh))))
                         (setf (gethash "status" rec) (or (gethash "status" ev) "ok")
                               (gethash "elapsed_ms" rec) (or (gethash "elapsed_ms" ev) 0)
@@ -932,9 +1211,16 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
                     (push rev-rec revisions)))))
       (setf call-order (nreverse call-order)
             revisions (nreverse revisions))
-      ;; Single-call deep dive mode
+      ;; Single-call deep dive mode (matches most recent call_id, optionally disambiguated by turn_id)
       (when (and (stringp call-id) (plusp (length call-id)))
-        (let ((rec (gethash call-id call-map)))
+        (let ((rec (loop for key in (reverse call-order)
+                         for cand = (gethash key call-map)
+                         when (and cand
+                                   (string= call-id (gethash "call_id" cand ""))
+                                   (or (null turn-id) (string= turn-id (gethash "turn_id" cand "")))
+                                   (or (null command) (string= command (gethash "command" cand "")))
+                                   (or (null status) (string= status (gethash "status" cand ""))))
+                           return cand)))
           (unless rec
             (return-from session-command-history
               (jobj "found" :false "call_id" call-id "error" "Tool call not found in session history.")))
@@ -948,9 +1234,13 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
       (let ((all-calls '())
             (matched '())
             (error-count 0))
-        (dolist (cid call-order)
-          (unless (and *active-tool-call-id* (string= cid *active-tool-call-id*))
-            (let ((rec (gethash cid call-map)))
+        (dolist (key call-order)
+          (let ((rec (gethash key call-map)))
+            (unless (and *active-tool-call-id*
+                         (string= (gethash "call_id" rec "") *active-tool-call-id*)
+                         (or (null current-turn)
+                             (string= (gethash "turn_id" rec "") current-turn))
+                         (string= (gethash "task_id" rec "foreground") current-task))
               (push rec all-calls)
               (when (member (gethash "status" rec) '("error" "interrupted") :test #'string=)
                 (incf error-count))
@@ -1079,7 +1369,8 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
                (unless (<= 1 timeout *lisp-child-max-timeout*)
                  (error "timeout must be between 1 and ~D seconds." *lisp-child-max-timeout*))
                (multiple-value-bind (ok code stdout stderr elapsed timed-out)
-                   (lisp-validate-in-child paths :test-code test-code :timeout timeout)
+                   (lisp-validate-in-child paths :test-code test-code :timeout timeout
+                                                 :candidate-map (lisp-build-check-candidate-map paths))
                  (jobj "ok" (if ok :true :false)
                        "exit_code" code
                        "timed_out" (if timed-out :true :false)

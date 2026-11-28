@@ -493,4 +493,20 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
                              (equal reply (gethash "text" result))))))
              (check "Ordinary replies need only one model request"
                     (= 3 (length (car seen))))
-        (close-session session))))))
+             (check "Empty delegation task array does not trigger delegation"
+                    (null (delegation-tasks (body-test-directive "[]"))))
+             (let* ((round 0)
+                    (prompt (accept-prompt session "orch/model" "check files"))
+                    (res (run-model-step
+                          session prompt
+                          (lambda (req emit)
+                            (declare (ignore req))
+                            (if (= 1 (incf round))
+                                (funcall emit :text (format nil "Checking...~%~%[[file]]{\"op\":\"list\"}"))
+                                (funcall emit :text "Clean final answer."))
+                            (funcall emit :done nil))
+                          (constantly nil))))
+               (check "Narrated file lookup does not pollute completed assistant reply"
+                      (and (equal "assistant.completed" (gethash "event" res))
+                           (equal "Clean final answer." (gethash "text" res))))))
+        (close-session session)))))

@@ -80,7 +80,7 @@
          request #'identity)
         (check "mismatched apply leaves the file untouched"
                (equal "alpha line" (uiop:read-file-line "iso"))))
-      (let ((round 0))
+      (let ((round 0) (resets 0))
         (call-with-file-tools
          (lambda (req emit)
            (case (incf round)
@@ -93,8 +93,24 @@
                        (search "entries" (gethash "content" (aref (gethash "messages" req) 3))))
                 (funcall emit :text "Done")))
            (funcall emit :done nil))
-         (jobj "messages" #()) #'identity)
-        (check "agent continues through the retry to completion" (= round 3)))
+         (jobj "messages" #()) #'identity nil (lambda () (incf resets)))
+        (check "agent continues through the retry to completion" (= round 3))
+        (check "narrated tool retries notify caller to reset output" (= resets 2)))
+      (let ((round 0) (emitted (make-string-output-stream)))
+        (call-with-file-tools
+         (lambda (req emit)
+           (if (= 1 (incf round))
+               (progn (funcall emit :text (format nil "  ~%[[file]]{\"op\":\"list\",\"path\":null,\"pattern\":null}"))
+                      (funcall emit :done nil))
+               (progn (check "null optional path and pattern default cleanly on list"
+                             (search "\"entries\":" (gethash "content" (aref (gethash "messages" req) 1))))
+                      (funcall emit :text "clean")
+                      (funcall emit :done nil))))
+         (jobj "messages" #()) (lambda (v) (write-string v emitted)))
+        (check "leading whitespace before a tool call never leaks to display"
+               (equal "clean" (get-output-stream-string emitted))))
+      (check "non-object JSON file call returns a clean error"
+             (search "JSON object" (gethash "error" (dispatch-file-call "[[file]]123"))))
       (check "default tool call limit supports multi-step coding and self-modification workflows"
              (>= *tool-call-limit* 40))
       (let ((*tool-call-limit* 12)

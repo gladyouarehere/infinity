@@ -1,5 +1,6 @@
 (in-package :cl-user)
-(require :sb-posix)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
 
 ;; Bounds keep an agent-visible result small even for a hostile workspace.
 (defparameter +file-search-max-matches+ 200)
@@ -10,7 +11,7 @@
 
 (defun file-search-directory-p (path)
   (handler-case
-      (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:stat path)))
+      (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:lstat path)))
     (error () nil)))
 
 (defun file-search-tool (path pattern recursive)

@@ -459,6 +459,10 @@
           (coerce (append messages (list (jobj "role" "user" "content" content))) 'vector))
     continuation))
 
+(defun context-with-current-revision (context)
+  (loop for (k v) on context by #'cddr
+        append (list k (if (string= k "revision") *body-revision* v))))
+
 (defun stream-model-reply (session transport request context display-chunk)
   (let ((out (make-string-output-stream))
         (streamed nil)
@@ -468,7 +472,8 @@
     (call-with-file-tools transport request
       (lambda (value)
         (setf streamed t)
-        (apply #'record-event session "assistant.delta" "text" value context)
+        (apply #'record-event session "assistant.delta" "text" value
+               (context-with-current-revision context))
         (write-string value out)
         (funcall display-chunk value))
       nil
@@ -476,7 +481,8 @@
         (get-output-stream-string out)
         (when streamed
           (setf streamed nil)
-          (apply #'record-event session "assistant.reset" context)
+          (apply #'record-event session "assistant.reset"
+                 (context-with-current-revision context))
           (funcall display-chunk (string #\Newline)))))
     (get-output-stream-string out)))
 
@@ -514,10 +520,10 @@
                                   "reasoning" (gethash "reasoning" prompt :null))))))
            (worker-cancelled-error ()
              (apply #'record-event session "task.status" "status" "cancelled"
-                    "error" "Stopped by user." context))
+                    "error" "Stopped by user." (context-with-current-revision context)))
            (error (condition)
              (apply #'record-event session "task.status" "status" "failed"
-                    "error" (princ-to-string condition) context)))
+                    "error" (princ-to-string condition) (context-with-current-revision context))))
       (task-controller-finish *active-task-controller* fg-token))))
 
 (defun build-provider-entry (provider dotenv &optional session-id)

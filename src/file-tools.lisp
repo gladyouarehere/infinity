@@ -14,9 +14,23 @@
 (defvar *tool-call-seq-lock* (sb-thread:make-mutex :name "tool call seq"))
 (defvar *tool-call-seq* 0)
 
-(defun next-tool-call-id ()
-  (sb-thread:with-mutex (*tool-call-seq-lock*)
-    (format nil "c~D" (incf *tool-call-seq*))))
+(defun next-tool-call-id (&optional (session *active-tool-session*))
+  (if session
+      (allocate-session-call-id session)
+      (sb-thread:with-mutex (*tool-call-seq-lock*)
+        (format nil "c~D" (incf *tool-call-seq*)))))
+
+(defun command-event-key (event)
+  "Composite identity for pairing command.started and command.finished events across restarts."
+  (let ((cid (and (hash-table-p event) (gethash "call_id" event))))
+    (when (stringp cid)
+      (let ((sid (gethash "session_id" event))
+            (tid (gethash "turn_id" event))
+            (task (gethash "task_id" event)))
+        (list (if (stringp sid) sid "")
+              (if (stringp tid) tid "")
+              (if (and (stringp task) (plusp (length task))) task "foreground")
+              cid)))))
 
 (defun workspace-tool-path (name)
   (unless (and (stringp name) (plusp (length name)) (not (find (code-char 0) name)))

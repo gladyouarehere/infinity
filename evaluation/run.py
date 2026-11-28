@@ -24,7 +24,7 @@ def run(task, trial, out, revision, control):
         for path, contents in before.items():
             file = work / path
             file.parent.mkdir(exist_ok=True, parents=True)
-            file.write_text(contents)
+            file.write_bytes(contents.encode("utf-8"))
         hidden = work / ".infinity"
         hidden.mkdir()
         (hidden / "prompt").write_text(prompt)
@@ -54,7 +54,27 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--control", choices=["rule"], help="Evaluation-only named-service grep control")
+    parser.add_argument("--swe-bench", nargs=2, metavar=("BASELINE", "CANDIDATE"),
+                        help="Run the fixed Verified sample at two Git revisions")
+    parser.add_argument("--polyglot", nargs=3, metavar=("BASELINE", "CANDIDATE", "EXERCISE_REPO"),
+                        help="Grade three fixed Python exercises from a local Aider Polyglot clone")
+    parser.add_argument("--terminal-bench", nargs="+", metavar="ARG",
+                        help="BASELINE CANDIDATE TASK_ID [TASK_ID ...] for terminal-bench-core@0.1.1")
     args = parser.parse_args()
+    if args.terminal_bench:
+        if len(args.terminal_bench) < 3:
+            parser.error("--terminal-bench requires two revisions and at least one task ID")
+        from public import terminal
+        terminal(args.out, args.terminal_bench[:2], args.terminal_bench[2:])
+        raise SystemExit
+    if args.polyglot:
+        from public import polyglot
+        polyglot(args.out, args.polyglot[:2], Path(args.polyglot[2]).resolve())
+        raise SystemExit
+    if args.swe_bench:
+        from public import run_pair
+        run_pair(args.out, args.swe_bench)
+        raise SystemExit
     if args.trials < 1:
         parser.error("--trials must be positive")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()

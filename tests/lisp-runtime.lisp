@@ -273,8 +273,257 @@
                                      (and has-reset
                                           (= 1 (length calls2))
                                           (equal "protocol" (gethash "command" (aref calls2 0)))
-                                          (equal "format_error" (gethash "op" (aref calls2 0))))))))))
+                                          (equal "format_error" (gethash "op" (aref calls2 0)))))))))
                  (close-session session))))
         (ignore-errors (unregister-command "greet_ext"))
         (setf *body-revision* saved-rev
-              *initial-source-snapshot* saved-snap)))))
+              *initial-source-snapshot* saved-snap))))
+
+  ;; 8. Cross-restart monotonic call_id + legacy repeated call_id replay + mid-turn delta revision
+  (with-temp-dir (dir)
+    (let ((s1 (open-session dir)))
+      (unwind-protect
+           (let ((*active-tool-session* s1)
+                 (*active-tool-context* (list "task_id" "foreground" "turn_id" "u1")))
+             (let ((cid1 (next-tool-call-id))
+                   (cid2 (next-tool-call-id)))
+               (record-tool-started cid1 "file" "list" "." "{}")
+               (record-tool-finished cid1 "file" "list" "." "ok" 1 (jobj "entries" #()))
+               (record-tool-started cid2 "file" "read" "a" "{}")
+               (record-tool-finished cid2 "file" "read" "a" "ok" 1 (jobj "content" "hi"))
+               (check "initial session allocates sequential c1, c2 call IDs"
+                      (and (equal "c1" cid1) (equal "c2" cid2)))))
+        (close-session s1)))
+    ;; Reopen same session (cold restart) -> next call_id must advance to c3, never colliding.
+    (let ((s2 (open-session dir)))
+      (unwind-protect
+           (let ((*active-tool-session* s2)
+                 (*active-tool-context* (list "task_id" "foreground" "turn_id" "u20")))
+             (check "cold restart advances session call_id sequence past prior calls"
+                    (equal "c3" (next-tool-call-id))))
+        (close-session s2)))
+    ;; Legacy journal replay where two turns reuse c1 and c2
+    (with-temp-dir (legacy-dir)
+      (let ((s (open-session legacy-dir)))
+        (unwind-protect
+             (progn
+               (record-event s "prompt.accepted" "task_id" "foreground" "turn_id" "u10"
+                             "revision" "r1" "provider" "openrouter" "model" "m" "text" "First turn")
+               (record-event s "command.started" "call_id" "c1" "command" "file" "op" "list"
+                             "summary" "t1-c1" "arguments" "{\"n\":1}" "status" "running"
+                             "revision" "r1" "task_id" "foreground" "turn_id" "u10")
+               (record-event s "command.finished" "call_id" "c1" "command" "file" "op" "list"
+                             "summary" "t1-c1" "status" "ok" "elapsed_ms" 5 "result" "{\"turn\":1}"
+                             "revision" "r1" "task_id" "foreground" "turn_id" "u10")
+               (record-event s "command.started" "call_id" "c2" "command" "lisp" "op" "eval"
+                             "summary" "t1-c2" "arguments" "{\"n\":2}" "status" "running"
+                             "revision" "r1" "task_id" "foreground" "turn_id" "u10")
+               (record-event s "command.finished" "call_id" "c2" "command" "lisp" "op" "eval"
+                             "summary" "t1-c2" "status" "ok" "elapsed_ms" 6 "result" "{\"turn\":1}"
+                             "revision" "r1" "task_id" "foreground" "turn_id" "u10")
+               (record-event s "prompt.accepted" "task_id" "foreground" "turn_id" "u20"
+                             "revision" "r2" "provider" "openrouter" "model" "m" "text" "Second turn")
+               (record-event s "command.started" "call_id" "c1" "command" "lisp" "op" "eval"
+                             "summary" "t2-c1" "arguments" "{\"n\":3}" "status" "running"
+                             "revision" "r2" "task_id" "foreground" "turn_id" "u20")
+               (record-event s "command.finished" "call_id" "c1" "command" "lisp" "op" "eval"
+                             "summary" "t2-c1" "status" "ok" "elapsed_ms" 7 "result" "{\"turn\":2}"
+                             "revision" "r2" "task_id" "foreground" "turn_id" "u20")
+               (record-event s "command.started" "call_id" "c2" "command" "file" "op" "read"
+                             "summary" "t2-c2" "arguments" "{\"n\":4}" "status" "running"
+                             "revision" "r2" "task_id" "foreground" "turn_id" "u20")
+               (record-event s "command.finished" "call_id" "c2" "command" "file" "op" "read"
+                             "summary" "t2-c2" "status" "ok" "elapsed_ms" 8 "result" "{\"turn\":2}"
+                             "revision" "r2" "task_id" "foreground" "turn_id" "u20")
+               (let* ((all (session-command-history :session s :limit 10))
+                      (u10 (session-command-history :session s :turn-id "u10" :limit 10))
+                      (d1 (session-command-history :session s :call-id "c1" :turn-id "u10"))
+                      (d2 (session-command-history :session s :call-id "c1" :turn-id "u20")))
+                 (check "session-command-history preserves all calls when legacy turns reuse call_ids"
+                        (and (= 4 (gethash "total_calls" all))
+                             (= 2 (length (gethash "calls" u10)))
+                             (equal "t1-c1" (gethash "summary" (aref (gethash "calls" u10) 0)))
+                             (equal "t1-c2" (gethash "summary" (aref (gethash "calls" u10) 1)))
+                             (eq :true (gethash "found" d1))
+                             (equal "t1-c1" (gethash "summary" d1))
+                             (eq :true (gethash "found" d2))
+                             (equal "t2-c1" (gethash "summary" d2))))))
+          (close-session s)))))
+
+  ;; 9. Candidate isolation, unselected drafts, renamed defs, partial live failure,
+  ;;    interrupted revision recovery, and boot.lisp --revision cold-boot recovery
+  (let ((repo-root (merge-pathnames "../" *tests-directory*))
+        (saved-rev *body-revision*)
+        (saved-snap *initial-source-snapshot*)
+        (saved-boot *infinity-boot-revision*))
+    (with-temp-dir (dir)
+      (uiop:run-program (list "cp" "-r"
+                              (string-right-trim "/" (sb-ext:native-namestring (merge-pathnames "src/" repo-root) :as-file t))
+                              (sb-ext:native-namestring (merge-pathnames "src" dir) :as-file t)))
+      (uiop:run-program (list "cp" "-r"
+                              (string-right-trim "/" (sb-ext:native-namestring (merge-pathnames "web/" repo-root) :as-file t))
+                              (sb-ext:native-namestring (merge-pathnames "web" dir) :as-file t)))
+      (uiop:run-program (list "cp"
+                              (sb-ext:native-namestring (merge-pathnames "boot.lisp" repo-root) :as-file t)
+                              (sb-ext:native-namestring (merge-pathnames "boot.lisp" dir) :as-file t)))
+      ;; Start from a clean src/extensions/ regardless of local workspace extensions.
+      (let ((ext-dir (merge-pathnames "src/extensions/" dir)))
+        (when (probe-file ext-dir)
+          (uiop:delete-directory-tree ext-dir :validate t)))
+      (unwind-protect
+           (uiop:with-current-directory (dir)
+             (let ((*body-revision* "working-tree")
+                   (*initial-source-snapshot* nil)
+                   (*infinity-boot-revision* nil)
+                   (session (open-session #P".infinity/")))
+               (unwind-protect
+                    (let ((*active-tool-session* session)
+                          (*active-tool-context* (list "task_id" "foreground" "turn_id" "u1")))
+                      (capture-initial-source-snapshot)
+                      (ecosystem-sync-extensions)
+                      ;; Write selected good.lisp + unselected valid other-draft.lisp + broken broken-draft.lisp
+                      (dispatch-file-call
+                       (concatenate 'string +file-tool-prefix+
+                                    (json-encode (jobj "op" "write" "path" "src/extensions/good.lisp"
+                                                       "content" "(in-package #:cl-user)
+(defun iso-good-v1 () :v1)
+"))))
+                      (dispatch-file-call
+                       (concatenate 'string +file-tool-prefix+
+                                    (json-encode (jobj "op" "write" "path" "src/extensions/other-draft.lisp"
+                                                       "content" "(in-package #:cl-user)
+(defun iso-unselected-draft () :draft)
+"))))
+                      (dispatch-file-call
+                       (concatenate 'string +file-tool-prefix+
+                                    (json-encode (jobj "op" "write" "path" "src/extensions/broken-draft.lisp"
+                                                       "content" "(defun iso-broken-draft ("))))
+                      (let ((chk (lisp-test-call (jobj "op" "check" "paths" #("src/extensions/good.lisp")
+                                                       "test_code" "(and (fboundp 'iso-good-v1) (not (fboundp 'iso-unselected-draft)))")))
+                            (act (lisp-test-call (jobj "op" "activate" "paths" #("src/extensions/good.lisp")
+                                                       "summary" "Activate good only"))))
+                        (let* ((m2 (lisp-read-manifest "r2"))
+                               (m2-files (coerce (gethash "files" m2) 'list))
+                               (eco (ecosystem-snapshot))
+                               (entries (gethash "entries" eco)))
+                          (check "selected-path check and activate ignore unselected valid and broken drafts"
+                                 (and (eq :true (gethash "ok" chk))
+                                      (eq :true (gethash "activated" act))
+                                      (equal "r2" (gethash "revision" act))
+                                      (member "src/extensions/good.lisp" m2-files :test #'string=)
+                                      (not (member "src/extensions/other-draft.lisp" m2-files :test #'string=))
+                                      (not (member "src/extensions/broken-draft.lisp" m2-files :test #'string=))
+                                      (fboundp 'iso-good-v1)
+                                      (not (fboundp 'iso-unselected-draft))
+                                      (find "iso-good-v1" entries :key (lambda (e) (gethash "name" e)) :test #'string=)
+                                      (null (find "iso-unselected-draft" entries :key (lambda (e) (gethash "name" e)) :test #'string=))))))
+                      ;; Cold boot in a fresh SBCL process succeeds even with broken-draft.lisp on disk!
+                      (multiple-value-bind (cold-out cold-err cold-code)
+                          (uiop:run-program
+                           '("sbcl" "--noinform" "--non-interactive" "--disable-debugger"
+                             "--eval" "(load #P\"src/load.lisp\")"
+                             "--eval" "(assert (and (fboundp 'iso-good-v1) (not (fboundp 'iso-unselected-draft))))"
+                             "--eval" "(format t \"COLD_OK~%\")")
+                           :output :string :error-output :string :ignore-error-status t)
+                        (declare (ignore cold-err))
+                        (check "cold boot with CURRENT skips unactivated broken and valid drafts"
+                               (and (eql 0 cold-code)
+                                    (search "COLD_OK" cold-out))))
+                      ;; Mid-turn activate updates revision on subsequent assistant.delta events
+                      (let* ((prompt (accept-prompt session "scripted" "Activate mid-turn"))
+                             (round 0))
+                        (dispatch-file-call
+                         (concatenate 'string +file-tool-prefix+
+                                      (json-encode (jobj "op" "write" "path" "src/extensions/good.lisp"
+                                                         "overwrite" :true
+                                                         "content" "(in-package #:cl-user)
+(defun iso-good-v2 () :v2)
+"))))
+                        (run-model-step
+                         session prompt
+                         (lambda (req emit)
+                           (declare (ignore req))
+                           (if (= 1 (incf round))
+                               (funcall emit :text "[[lisp]]{\"op\":\"activate\",\"paths\":[\"src/extensions/good.lisp\"],\"summary\":\"Rename to v2\"}")
+                               (funcall emit :text "Activated r3!"))
+                           (funcall emit :done nil))
+                         (constantly nil))
+                        (let ((delta (find-if (lambda (e)
+                                                (and (equal "assistant.delta" (gethash "event" e))
+                                                     (equal (gethash "turn_id" prompt) (gethash "turn_id" e))))
+                                              (session-events session))))
+                          (check "mid-turn activate updates revision on subsequent assistant.delta events"
+                                 (and delta (equal "r3" (gethash "revision" delta))))))
+                      ;; Renamed/removed definition iso-good-v1 was unbound on r3, and rollback r3->r2 restores it and unbinds v2
+                      (check "renamed extension definition is unbound from RAM and removed from Growth on activate"
+                             (and (fboundp 'iso-good-v2)
+                                  (not (fboundp 'iso-good-v1))
+                                  (null (find "iso-good-v1" (gethash "entries" (ecosystem-snapshot))
+                                              :key (lambda (e) (gethash "name" e)) :test #'string=))))
+                      (let ((rb (lisp-test-call (jobj "op" "rollback" "revision" "r2"))))
+                        (check "rollback restores previous extension definition and unbinds newer definition"
+                               (and (eq :true (gethash "rolled_back" rb))
+                                    (equal "r2" *body-revision*)
+                                    (fboundp 'iso-good-v1)
+                                    (not (fboundp 'iso-good-v2)))))
+                      ;; Partial live failure: child passes, parent live load fails on second file -> first file cleaned up
+                      (dispatch-file-call
+                       (concatenate 'string +file-tool-prefix+
+                                    (json-encode (jobj "op" "write" "path" "src/extensions/partial-a.lisp"
+                                                       "content" "(in-package #:cl-user)
+(defun partial-live-fn () :ok)
+(defcommand \"partial_live_cmd\" (:title \"Partial\" :description \"test\") (args) (declare (ignore args)) (jobj \"ok\" :true))
+"))))
+                      (dispatch-file-call
+                       (concatenate 'string +file-tool-prefix+
+                                    (json-encode (jobj "op" "write" "path" "src/extensions/partial-b.lisp"
+                                                       "content" "(in-package #:cl-user)
+(when (and (boundp '*test-live-load-fail*) *test-live-load-fail*) (error \"simulated live failure\"))
+"))))
+                      (defvar *test-live-load-fail* nil)
+                      (let ((*test-live-load-fail* t))
+                        (let ((res (lisp-test-call
+                                    (jobj "op" "activate"
+                                          "paths" #("src/extensions/partial-a.lisp" "src/extensions/partial-b.lisp")
+                                          "summary" "Partial live failure test"))))
+                          (check "partial live failure cleans up already-loaded definitions and keeps revision unchanged"
+                                 (and (eq :false (gethash "activated" res))
+                                      (equal "r2" *body-revision*)
+                                      (equal "r2" (lisp-read-current-revision))
+                                      (not (fboundp 'partial-live-fn))
+                                      (null (find-command "partial_live_cmd"))))))
+                      ;; Interrupted partial revision dir r99 (no manifest.json) is ignored and next activate uses r100
+                      (sb-posix:mkdir ".infinity/revisions/r99" #o755)
+                      (check "interrupted partial revision without manifest is ignored by lisp-list-revisions"
+                             (and (not (member "r99" (lisp-list-revisions) :test #'string=))
+                                  (equal "r100" (lisp-next-revision-id)))))
+                 (close-session session))
+               ;; boot.lisp --revision r1 recovers cleanly even when working-tree src/body.lisp is broken
+               ;; (run after closing parent session so the child can lock .infinity/journal.jsonl)
+               (let ((broken-body "(defun broken-body-on-disk ("))
+                 (with-open-file (out "src/body.lisp" :direction :output :if-exists :supersede :external-format :utf-8)
+                   (write-string broken-body out))
+                 (multiple-value-bind (boot-out boot-err boot-code)
+                     (uiop:run-program
+                      '("env" "INFINITY_PORT=0" "INFINITY_PROVIDER=openrouter" "OPENROUTER_API_KEY=test-key"
+                        "sbcl" "--script" "boot.lisp" "--revision" "r1")
+                      :input #P"/dev/null" :output :string :error-output :string :ignore-error-status t)
+                   (declare (ignore boot-err))
+                   (check "boot.lisp --revision r1 boots saved revision while preserving broken working edits and CURRENT"
+                          (and (eql 0 boot-code)
+                               (search "recovery mode: booting saved revision r1" boot-out)
+                               (search "revision: r1" boot-out)
+                               (equal broken-body (uiop:read-file-string "src/body.lisp"))
+                               (equal "r2" (lisp-read-current-revision))))))))
+        (ignore-errors (fmakunbound 'iso-good-v1))
+        (ignore-errors (fmakunbound 'iso-good-v2))
+        (ignore-errors (fmakunbound 'iso-unselected-draft))
+        (ignore-errors (fmakunbound 'partial-live-fn))
+        (ignore-errors (unregister-command "partial_live_cmd"))
+        (setf *body-revision* saved-rev
+              *initial-source-snapshot* saved-snap
+              *infinity-boot-revision* saved-boot)
+        (sb-thread:with-mutex (*ecosystem-lock*)
+          (clrhash *ecosystem-entries*)
+          (setf *ecosystem-events* '()
+                *ecosystem-loaded-dir* nil)))))))

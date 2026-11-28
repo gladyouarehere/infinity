@@ -39,5 +39,10 @@
            (invalid-p (lambda () (json-decode (format nil "\"a~%b\"")))))
     (check "reject non-JSON whitespace"
            (invalid-p (lambda () (json-decode (format nil "~Cnull" (code-char 12))))))
+    (check "reject double-float overflow cleanly as a JSON error"
+           (handler-case (progn (json-decode "1e309") nil)
+             (error (c) (search "double-float range" (princ-to-string c)))))
+    (check "zero with huge exponent decodes cleanly to zero"
+           (= 0.0d0 (json-decode "0e10000")))
     (check "reject unrepresentable Lisp value" (invalid-p (lambda () (json-encode '(1 2)))))
     (check "reject nonfinite float" (invalid-p (lambda () (json-encode sb-ext:double-float-positive-infinity))))))

@@ -7,6 +7,7 @@
 ;;; All mutable state uses DEFVAR so hot-reloading source files preserves live state.
 
 (defvar *body-revision* "working-tree")
+(defvar *lisp-loading-source-path* nil)
 (defvar *command-registry-lock* (sb-thread:make-mutex :name "command registry"))
 (defvar *command-registry* (make-hash-table :test #'equal))
 (defvar *command-registry-order* '())
@@ -90,10 +91,15 @@
                             (char= #\/ (char cwd (1- (length cwd)))))
                        cwd
                        (concatenate 'string cwd "/"))))
-      (if (and (> (length native) (length prefix))
-               (string= prefix native :end2 (length prefix)))
-          (subseq native (length prefix))
-          native))))
+      (let ((rel (if (and (> (length native) (length prefix))
+                          (string= prefix native :end2 (length prefix)))
+                     (subseq native (length prefix))
+                     native)))
+        (if (and (>= (length rel) 21)
+                 (string= ".infinity/revisions/r" rel :end2 21))
+            (let ((files-pos (search "/files/" rel :start2 21)))
+              (if files-pos (subseq rel (+ files-pos 7)) rel))
+            rel)))))
 
 (defun register-prompt-refresh-hook (fn)
   (sb-thread:with-mutex (*command-registry-lock*)
@@ -130,7 +136,7 @@
                 :readonly-p readonly-p
                 :handler handler
                 :label (or label (format nil "~A tool result (untrusted data): " (or title name)))
-                :source-file (or source-file (command-source-relative *load-truename*))
+                :source-file (or source-file *lisp-loading-source-path* (command-source-relative *load-truename*))
                 :revision *body-revision*
                 :builtin-p (not (null builtin-p)))))
     (sb-thread:with-mutex (*command-registry-lock*)
@@ -221,7 +227,7 @@ BODY returns a JSON hash-table (via JOBJ) and runs inside error protection."
       :readonly-p ,readonly-p
       :label ,label
       :builtin-p ,builtin
-      :source-file (or ,source (command-source-relative *load-truename*))
+      :source-file (or ,source *lisp-loading-source-path* (command-source-relative *load-truename*))
       :handler (lambda (,call-sym ,parsed-sym)
                  (handler-case
                      (let ((,args-var (or ,parsed-sym
@@ -294,5 +300,8 @@ BODY returns a JSON hash-table (via JOBJ) and runs inside error protection."
                                            "Collect ordered reports for synthesis or race interchangeable alternatives"))))))
     (jobj "revision" *body-revision*
           "pid" (sb-posix:getpid)
-          "extensions" (coerce (list-extension-files) 'vector)
+          "extensions" (coerce (if (fboundp 'lisp-active-extension-files)
+                                   (funcall 'lisp-active-extension-files)
+                                   (list-extension-files))
+                               'vector)
           "commands" (coerce (append cards (list agents-card)) 'vector))))

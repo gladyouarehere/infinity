@@ -2,9 +2,13 @@
 (load (merge-pathnames "../src/load.lisp" *load-truename*))
 (load (merge-pathnames "../evaluation/agent-settings.lisp" *load-truename*))
 
+(when (uiop:getenv "INFINITY_PUBLIC_AGENT")
+  (load (uiop:getenv "INFINITY_PUBLIC_AGENT")))
+
 (defun rule-lookup (request prompt)
   ;; Look for "<name> service" or "owns <name>" in a standalone user task.
-  (let* ((words (uiop:split-string (string-downcase prompt) :separator '(#\Space #\? #\. #\,)))
+  (let* ((words (remove "" (uiop:split-string (string-downcase prompt) :separator '(#\Space #\? #\. #\,))
+                        :test #'equal))
          (service (position "service" words :test #'equal))
          (owns (position "owns" words :test #'equal))
          (term (cond (owns (nth (1+ owns) words))
@@ -28,7 +32,7 @@
        (session (open-session #P".infinity/"))
        (lock (sb-thread:make-mutex))
        (start (get-internal-real-time)))
-  (with-open-file (trace #P".infinity/events" :direction :output)
+  (with-open-file (trace #P".infinity/events" :direction :output :if-exists :supersede)
     ;; The process owns a single synthetic run, including any worker threads.
     (setf *evaluation-observer*
           (lambda (event)
@@ -45,7 +49,8 @@
                            session event
                            (lambda (request emit)
                              (when rule-first
-                               (setf rule-first nil)
+                               (setf rule-first nil
+                                     *initial-lookup-p* nil)
                                (rule-lookup request prompt))
                              (let ((*observed-provider-start* (get-internal-real-time)) (*provider-usage* :null)
                                    (reply (make-string-output-stream)) (failure :null))

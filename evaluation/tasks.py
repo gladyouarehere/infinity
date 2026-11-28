@@ -24,7 +24,7 @@ def checks(task, actual, reply, events, completed):
     expected = before | updates
     unintended = sorted(path for path in actual.keys() | before.keys()
                         if actual.get(path) != before.get(path) and actual.get(path) != expected.get(path))
-    attempted = any(e["kind"] == "tool" or
+    attempted = any(e["kind"] in ("tool", "protocol") or
                     (e["kind"] == "model" and "[[file]]" in e.get("reply", "")) for e in events)
     return {"completed": completed, "expected_files": actual == expected,
             "reply": bool(re.search(pattern, reply.strip(), re.S)),

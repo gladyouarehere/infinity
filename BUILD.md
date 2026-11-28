@@ -1,6 +1,6 @@
 # First implementation and acceptance tests
 
-Use a temporary workspace and synthetic provider responses for automated tests. Normal startup always uses OpenRouter; test inputs are not a launch mode.
+Use a temporary workspace and synthetic provider responses for automated tests. OpenRouter is the default transport; see [CLI-TRANSPORTS.md](CLI-TRANSPORTS.md) for adding official warm no-tool CLI transports (`agy`, `codex`, `claude`).
 
 ## Intended developer commands
 

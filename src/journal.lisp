@@ -1,6 +1,7 @@
 (in-package #:cl-user)
 
-(require :sb-posix)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
 
 (sb-alien:define-alien-routine ("flock" journal-flock) sb-alien:int
   (fd sb-alien:int) (operation sb-alien:int))
@@ -10,7 +11,24 @@
   stream
   (mutex (sb-thread:make-mutex :name "journal writer"))
   (changed (sb-thread:make-waitqueue :name "journal changed"))
-  (events (make-array 16 :adjustable t :fill-pointer 0)))
+  (events (make-array 16 :adjustable t :fill-pointer 0))
+  (next-call-seq 0))
+
+(defun journal-call-seq-number (call-id)
+  (when (and (stringp call-id)
+             (>= (length call-id) 2)
+             (char= #\c (char call-id 0))
+             (every #'digit-char-p (subseq call-id 1)))
+    (parse-integer call-id :start 1)))
+
+(defun note-session-call-id-locked (session call-id)
+  (let ((n (journal-call-seq-number call-id)))
+    (when (and n (> n (session-next-call-seq session)))
+      (setf (session-next-call-seq session) n))))
+
+(defun allocate-session-call-id (session)
+  (sb-thread:with-mutex ((session-mutex session))
+    (format nil "c~D" (incf (session-next-call-seq session)))))
 
 (defun session-cursor (session)
   (length (session-events session)))
@@ -60,6 +78,8 @@
                                         (string/= name "session.opened"))))
                     (error "Invalid record metadata"))
                   (when (= id 1) (setf (session-id session) session-id))
+                  (when (member name '("command.started" "command.finished") :test #'string=)
+                    (note-session-call-id-locked session (gethash "call_id" event)))
                   (vector-push-extend event (session-events session)))
               (error (condition) (error "Corrupt journal at line ~D: ~A" id condition)))
             (incf committed (1+ (length line)))
@@ -70,36 +90,42 @@
       (sb-posix:fsync (sb-sys:fd-stream-fd stream)))
     (file-position stream :end)))
 
+(defun record-event-locked (session name &rest fields)
+  "Append and sync before publishing; caller must hold (SESSION-MUTEX SESSION)."
+  (let ((stream (session-stream session)) (event (apply #'jobj fields)))
+    (unless (open-stream-p stream) (error "Session is closed"))
+    (unless (and (journal-name-p name)
+                 (if (zerop (session-cursor session)) (string= name "session.opened")
+                     (string/= name "session.opened")))
+      (error "Invalid journal event name: ~S" name))
+    (dolist (key '("event" "id" "session_id" "version" "timestamp"))
+      (when (nth-value 1 (gethash key event)) (error "Reserved journal field: ~A" key)))
+    (setf (gethash "event" event) name
+          (gethash "id" event) (1+ (session-cursor session))
+          (gethash "session_id" event) (session-id session)
+          (gethash "version" event) 1
+          (gethash "timestamp" event) (- (get-universal-time) 2208988800)) ; Unix seconds
+    (let ((bytes (sb-ext:string-to-octets (json-encode event) :external-format :utf-8))
+          (committed nil))
+      (unwind-protect
+           (progn
+             (write-sequence bytes stream)
+             (write-byte 10 stream)
+             (finish-output stream)
+             (sb-posix:fsync (sb-sys:fd-stream-fd stream))
+             (when (member name '("command.started" "command.finished") :test #'string=)
+               (note-session-call-id-locked session (gethash "call_id" event)))
+             (vector-push-extend event (session-events session))
+             (setf committed t)
+             (sb-thread:condition-broadcast (session-changed session)))
+        ;; After an I/O failure only replay can tell whether this line made it.
+        (unless committed (close stream :abort t))))
+    event))
+
 (defun record-event (session name &rest fields)
   "Append and sync before publishing; treat returned event data as read-only."
   (sb-thread:with-mutex ((session-mutex session))
-    (let ((stream (session-stream session)) (event (apply #'jobj fields)))
-      (unless (open-stream-p stream) (error "Session is closed"))
-      (unless (and (journal-name-p name)
-                   (if (zerop (session-cursor session)) (string= name "session.opened")
-                       (string/= name "session.opened")))
-        (error "Invalid journal event name: ~S" name))
-      (dolist (key '("event" "id" "session_id" "version" "timestamp"))
-        (when (nth-value 1 (gethash key event)) (error "Reserved journal field: ~A" key)))
-      (setf (gethash "event" event) name
-            (gethash "id" event) (1+ (session-cursor session))
-            (gethash "session_id" event) (session-id session)
-            (gethash "version" event) 1
-            (gethash "timestamp" event) (- (get-universal-time) 2208988800)) ; Unix seconds
-      (let ((bytes (sb-ext:string-to-octets (json-encode event) :external-format :utf-8))
-            (committed nil))
-        (unwind-protect
-             (progn
-               (write-sequence bytes stream)
-               (write-byte 10 stream)
-               (finish-output stream)
-               (sb-posix:fsync (sb-sys:fd-stream-fd stream))
-               (vector-push-extend event (session-events session))
-               (setf committed t)
-               (sb-thread:condition-broadcast (session-changed session)))
-          ;; After an I/O failure only replay can tell whether this line made it.
-          (unless committed (close stream :abort t))))
-      event)))
+    (apply #'record-event-locked session name fields)))
 
 (defun open-session (directory)
   "Create or replay DIRECTORY/journal.jsonl. Call CLOSE-SESSION before reopening."

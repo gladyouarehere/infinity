@@ -1,0 +1,112 @@
+;;; Benchmark agent driver supporting all configured providers plus separate
+;;; Orchestrator and Subagent settings (provider, model, reasoning, routing).
+(in-package :cl-user)
+(require :asdf)
+(load (merge-pathnames "../src/load.lisp" *load-truename*))
+
+(defun bench-read-json-file (path)
+  (json-decode (uiop:read-file-string path :external-format :utf-8)))
+
+(defun bench-nonempty-string (value)
+  (and (stringp value) (plusp (length value)) value))
+
+(defun bench-optional-field (table key &optional (default :null))
+  (let ((val (and (hash-table-p table) (gethash key table))))
+    (cond ((and (stringp val) (plusp (length val))) val)
+          ((or (null val) (eq val :null) (equal val "")) default)
+          (t val))))
+
+(let* ((root (uiop:pathname-directory-pathname *load-truename*))
+       (dotenv (merge-pathnames "../.env" root))
+       (prompt (uiop:read-file-string #P".infinity/prompt" :external-format :utf-8))
+       (config (bench-read-json-file #P".infinity/agent-config.json"))
+       (session (open-session #P".infinity/"))
+       (log-lock (sb-thread:make-mutex :name "bench-events"))
+       (budget-lock (sb-thread:make-mutex :name "bench-budget"))
+       (raw-budget (gethash "token_budget" config))
+       (budget-enabled (and (integerp raw-budget) (plusp raw-budget)))
+       (remaining-tokens (if budget-enabled raw-budget 0))
+       (start (get-internal-real-time)))
+  (with-open-file (trace #P".infinity/events" :direction :output :if-exists :supersede
+                                              :external-format :utf-8)
+    (setf *evaluation-observer*
+          (lambda (event)
+            (sb-thread:with-mutex (log-lock)
+              (setf (gethash "at_ms" event) (elapsed-ms start)
+                    (gethash "worker" event) (sb-thread:thread-name sb-thread:*current-thread*))
+              (write-line (json-encode event) trace)
+              (finish-output trace))))
+    (unwind-protect
+         (multiple-value-bind (default-provider default-model active-providers base-transport load-models)
+             (configure-providers dotenv (session-id session))
+           (declare (ignore active-providers load-models))
+           (let* ((provider (or (bench-nonempty-string (gethash "provider" config)) default-provider))
+                  (model (or (bench-nonempty-string (gethash "model" config)) default-model))
+                  (effort (bench-optional-field config "reasoning" :null))
+                  (routing (bench-optional-field config "routing" :null))
+                  (sub-provider (or (bench-nonempty-string (gethash "subagent_provider" config)) provider))
+                  (sub-model (or (bench-nonempty-string (gethash "subagent_model" config)) model))
+                  (sub-effort (if (nth-value 1 (gethash "subagent_reasoning" config))
+                                  (bench-optional-field config "subagent_reasoning" :null)
+                                  effort))
+                  (sub-routing (if (nth-value 1 (gethash "subagent_routing" config))
+                                   (bench-optional-field config "subagent_routing" :null)
+                                   routing))
+                  (*active-provider* provider))
+             (labels ((call-transport (request emit)
+                        (let ((target (or *request-provider* provider)))
+                          (when (equal target "openrouter")
+                            (setf (gethash "stream_options" request)
+                                  (jobj "include_usage" :true)))
+                          (if (and budget-enabled (equal target "openrouter"))
+                              (sb-thread:with-mutex (budget-lock)
+                                (let* ((input (+ 512 (length (sb-ext:string-to-octets
+                                                              (json-encode request)
+                                                              :external-format :utf-8))))
+                                       (output (min 8192 (- remaining-tokens input))))
+                                  (unless (plusp output)
+                                    (error "Issue token budget exhausted"))
+                                  (setf (gethash "max_tokens" request) output)
+                                  (let ((before remaining-tokens))
+                                    (setf remaining-tokens 0)
+                                    (multiple-value-prog1
+                                        (funcall base-transport request emit)
+                                      (let ((used (and (hash-table-p *provider-usage*)
+                                                       (gethash "total_tokens" *provider-usage*))))
+                                        (setf remaining-tokens
+                                              (if (and (integerp used) (<= 0 used before))
+                                                  (- before used)
+                                                  (max 0 (- before input)))))))))
+                              (funcall base-transport request emit))))
+                      (observed-transport (request emit)
+                        (let ((*observed-provider-start* (get-internal-real-time))
+                              (*provider-usage* :null)
+                              (target (or *request-provider* provider))
+                              (reply (make-string-output-stream))
+                              (failure :null))
+                          (unwind-protect
+                               (handler-case
+                                   (call-transport request
+                                     (lambda (kind value)
+                                       (when (eq kind :text) (write-string value reply))
+                                       (funcall emit kind value)))
+                                 (error (e)
+                                   (setf failure (princ-to-string e))
+                                   (error e)))
+                            (evaluation-event "model"
+                                              "provider" target
+                                              "model" (gethash "model" request)
+                                              "reasoning" (gethash "reasoning" request :null)
+                                              "ms" (elapsed-ms *observed-provider-start*)
+                                              "reply" (get-output-stream-string reply)
+                                              "usage" *provider-usage*
+                                              "error" failure)))))
+               (let* ((event (accept-prompt session model prompt effort
+                                            sub-model sub-effort
+                                            provider sub-provider
+                                            routing sub-routing))
+                      (result (run-model-step session event #'observed-transport (constantly nil))))
+                 (evaluation-event "outcome" "event" result "ms" (elapsed-ms start))))))
+      (ignore-errors (shutdown-cli-transports))
+      (close-session session)
+      (setf *evaluation-observer* nil))))

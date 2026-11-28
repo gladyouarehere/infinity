@@ -4,7 +4,10 @@
 
 (defparameter +web-port+ (parse-integer (or (sb-ext:posix-getenv "INFINITY_PORT") "8080")))
 (defparameter +web-directory+
-  (merge-pathnames "../web/" (make-pathname :name nil :type nil :defaults *load-truename*)))
+  (merge-pathnames "web/"
+                   (if (and (boundp '*infinity-root-directory*) *infinity-root-directory*)
+                       *infinity-root-directory*
+                       (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*)))))
 
 (defvar *web-generation* 0)
 
@@ -143,7 +146,9 @@
           do (cond ((web-reply-ended-p event)
                     (setf (gethash (gethash "message_id" event) terminals) event))
                    ((string= name "command.finished")
-                    (setf (gethash (gethash "call_id" event) command-terminals) event))))
+                    (let ((key (command-event-key event)))
+                      (when key
+                        (setf (gethash key command-terminals) event))))))
     (loop for event across events
           for name = (gethash "event" event)
           for id = (gethash "message_id" event)
@@ -152,19 +157,20 @@
                    ((web-revision-event-p event)
                     (push (web-public-event event) visible))
                    ((string= name "command.started")
-                    (let* ((call-id (gethash "call_id" event))
-                           (finished (gethash call-id command-terminals))
-                           (row (web-public-copy (or finished event) (jobj))))
-                      (when (and finished (nth-value 1 (gethash "arguments" event))
-                                 (not (nth-value 1 (gethash "arguments" finished))))
-                        (setf (gethash "arguments" row) (gethash "arguments" event)))
-                      (setf (gethash call-id command-rows) row)
-                      (push row visible)))
+                    (let ((key (command-event-key event)))
+                      (when key
+                        (let* ((finished (gethash key command-terminals))
+                               (row (web-public-copy (or finished event) (jobj))))
+                          (when (and finished (nth-value 1 (gethash "arguments" event))
+                                     (not (nth-value 1 (gethash "arguments" finished))))
+                            (setf (gethash "arguments" row) (gethash "arguments" event)))
+                          (setf (gethash key command-rows) row)
+                          (push row visible)))))
                    ((string= name "command.finished")
-                    (let ((call-id (gethash "call_id" event)))
-                      (unless (gethash call-id command-rows)
+                    (let ((key (command-event-key event)))
+                      (when (and key (not (gethash key command-rows)))
                         (let ((row (web-public-event event)))
-                          (setf (gethash call-id command-rows) row)
+                          (setf (gethash key command-rows) row)
                           (push row visible)))))
                    ((web-reply-event-p event)
                     (let ((row (gethash id rows))

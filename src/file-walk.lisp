@@ -1,6 +1,7 @@
 (in-package #:cl-user)
 
-(require :sb-posix)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
 
 (defun read-sorted-directory-names (directory &key include-hidden)
   "Return entry names and whether the directory could be read in full."

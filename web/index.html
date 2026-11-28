@@ -2779,7 +2779,9 @@
   }
 
   function renderToolCallEvent(event) {
-    const callId = event.call_id || `call-${event.id}`;
+    const callId = event.call_id
+      ? `${event.session_id || ''}:${event.turn_id || ''}:${event.task_id || 'foreground'}:${event.call_id}`
+      : `call-${event.id}`;
     let row = toolCallRows.get(callId);
     if (!row) {
       const li = document.createElement('li');

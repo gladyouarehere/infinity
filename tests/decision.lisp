@@ -67,4 +67,22 @@
         (let ((request (jobj "messages" (vector (jobj "role" "user" "content" "find invoices")))))
           (initial-file-lookup nil request (lambda (&rest ignored) (declare (ignore ignored)) (error "offline")))
           (check "unavailable decision provider leaves the agent request usable"
-                 (= 1 (length (gethash "messages" request)))))))))
+                 (= 1 (length (gethash "messages" request)))))
+        (let ((events '())
+              (request (jobj "messages" (vector (jobj "role" "user" "content" "find invoices")))))
+          (let ((*evaluation-observer* (lambda (event) (push event events))))
+            (initial-file-lookup
+             nil request
+             (lambda (key payload)
+               (declare (ignore key payload))
+               (jobj "answers" (jobj "route" (jobj "choice" "defer"))
+                     "usage" (jobj "cost" 0.0001d0)))))
+          (check "defer without term records usage cleanly without error"
+                 (and (= 1 (length (gethash "messages" request)))
+                      (= 1 (length events))
+                      (null (gethash "error" (first events)))
+                      (hash-table-p (gethash "usage" (first events))))))
+        (let ((request (jobj "messages" #())))
+          (initial-file-lookup nil request (lambda (&rest ignored) (declare (ignore ignored)) (error "should not run")))
+          (check "empty messages array is ignored safely"
+                 (zerop (length (gethash "messages" request)))))))))

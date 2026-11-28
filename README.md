@@ -8,8 +8,6 @@ Boot one SBCL process and open its web UI. Give it a task, then ask it to improv
 
 ## Run Infinity
 
-The loader currently depends on source files that are present in the development workspace. See [fresh checkout status](BOOTSTRAP.md#fresh-checkout-status) for the required files and the reproduced startup failure.
-
 Install SBCL, curl, inotify-tools and util-linux. Put your OpenRouter key in the project-root `.env`:
 
 ```dotenv
@@ -25,7 +23,7 @@ Exported variables take precedence. Keep `.env` private; the server reads it and
 
 The terminal and browser at `http://127.0.0.1:8080/` share one conversation. Enter sends; Shift+Enter inserts a newline in the browser. `INFINITY_PORT` changes the port. Ctrl-D or `./stop.sh` exits; running `./start.sh` again replaces the running instance from this checkout. If an older offline process still owns the port, stop it from its original terminal.
 
-`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. External edits to `boot.lisp` or `src/*.lisp` restart the backend after accepted prompts finish. Agent-managed Lisp edits use live activation. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again.
+`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. External edits to `boot.lisp` or `src/*.lisp` restart the backend after accepted prompts finish. Agent-managed Lisp edits use live activation. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again, or boot a saved revision directly with `sbcl --script boot.lisp --revision r1` (preserving working edits and `CURRENT`).
 
 **Tools** shows registered commands, the active revision and the SBCL PID. **Growth** shows recognized Lisp definitions in memory and on disk, with source, module grouping, timestamps and observed use. **Chat** streams expandable tool and revision cards with arguments, timing, diffs and results. **Stop** requests cancellation of the active turn. The arrows above and below the composer jump between your submitted prompts without changing your draft. Scroll up to reveal the separate jump-to-bottom arrow.
 

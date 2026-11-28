@@ -261,6 +261,37 @@
                       (and (= 1 (length rev-rows))
                            (equal "r2" (gethash "revision" (aref rev-rows 0)))
                            (eql (sb-posix:getpid) (gethash "pid" snap)))))
+             ;; 2a. Repeated call_id across different turns (e.g., legacy cross-restart journal) stays distinct
+             (record-event session "command.started"
+                           "call_id" "c1" "command" "file" "op" "list"
+                           "summary" "turn-10" "arguments" "{\"turn\":10}"
+                           "status" "running" "revision" "r1"
+                           "task_id" "foreground" "turn_id" "u10")
+             (record-event session "command.finished"
+                           "call_id" "c1" "command" "file" "op" "list"
+                           "summary" "turn-10" "status" "ok" "elapsed_ms" 4
+                           "result" "{\"ok\":10}" "revision" "r1"
+                           "task_id" "foreground" "turn_id" "u10")
+             (record-event session "command.started"
+                           "call_id" "c1" "command" "lisp" "op" "eval"
+                           "summary" "turn-20" "arguments" "{\"turn\":20}"
+                           "status" "running" "revision" "r2"
+                           "task_id" "foreground" "turn_id" "u20")
+             (record-event session "command.finished"
+                           "call_id" "c1" "command" "lisp" "op" "eval"
+                           "summary" "turn-20" "status" "ok" "elapsed_ms" 5
+                           "result" "{\"ok\":20}" "revision" "r2"
+                           "task_id" "foreground" "turn_id" "u20")
+             (let* ((events (web-visible-events session))
+                    (c1-rows (remove-if-not (lambda (e) (equal "c1" (gethash "call_id" e))) events)))
+               (check "web-visible-events keeps repeated call_ids in separate turns as distinct merged rows"
+                      (and (= 2 (length c1-rows))
+                           (equal "u10" (gethash "turn_id" (aref c1-rows 0)))
+                           (search "10" (gethash "arguments" (aref c1-rows 0)))
+                           (search "10" (gethash "result" (aref c1-rows 0)))
+                           (equal "u20" (gethash "turn_id" (aref c1-rows 1)))
+                           (search "20" (gethash "arguments" (aref c1-rows 1)))
+                           (search "20" (gethash "result" (aref c1-rows 1))))))
              ;; 2b. assistant.reset clears aborted narrated draft deltas in web-visible-events
              (let ((ctx (list "task_id" "foreground" "turn_id" "u-reset"
                               "message_id" "u-reset-reply" "revision" *body-revision*
