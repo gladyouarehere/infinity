@@ -95,7 +95,10 @@
            (funcall emit :done nil))
          (jobj "messages" #()) #'identity)
         (check "agent continues through the retry to completion" (= round 3)))
-      (let ((calls 0))
+      (check "default tool call limit supports multi-step coding and self-modification workflows"
+             (>= *tool-call-limit* 40))
+      (let ((*tool-call-limit* 12)
+            (calls 0))
         (check "the thirteenth tool call fails before applying its edit"
                (and (handler-case
                         (call-with-file-tools

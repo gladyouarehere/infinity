@@ -50,8 +50,9 @@
         (jobj "task_id" (or (task-controller-active-task-id controller) "foreground")
               "turn_id" (or (task-controller-active-turn-id controller) ""))))))
 
-;; The token protocol belongs to provider.lisp; this declaration keeps live body reloads special.
+;; The token protocol belongs to provider.lisp; these declarations keep live body reloads special.
 (defvar *worker-cancellation* nil)
+(defvar *cli-subagent-p* nil)
 ;; Monotonic stall window: counted from token registration, refreshed on every child text chunk.
 ;; Crossing it cancels only that child; the group deadline cancels all outstanding children.
 (defparameter *subagent-idle-seconds* 30)
@@ -328,6 +329,7 @@
     (mailbox-register mailbox index token)
     (mailbox-post-progress mailbox index "running")
     (let ((*worker-cancellation* token)
+          (*cli-subagent-p* t)
           (*request-provider* child-provider)
           (*active-tool-session* session)
           (*active-tool-context* context)
@@ -474,6 +476,7 @@
         (get-output-stream-string out)
         (when streamed
           (setf streamed nil)
+          (apply #'record-event session "assistant.reset" context)
           (funcall display-chunk (string #\Newline)))))
     (get-output-stream-string out)))
 

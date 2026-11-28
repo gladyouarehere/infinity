@@ -5,17 +5,21 @@
   (require :sb-bsd-sockets)
   (require :sb-introspect))
 
+(defparameter +core-source-files+
+  '("src/json.lisp" "src/journal.lisp" "src/http.lisp" "src/provider.lisp" "src/cli-rpc.lisp"
+    "src/cli-codex.lisp" "src/cli-agy.lisp" "src/cli-claude.lisp"
+    "src/commands.lisp"
+    "src/file-pattern.lisp" "src/file-walk.lisp" "src/file-search.lisp"
+    "src/file-edit.lisp" "src/file-ops.lisp"
+    "src/git-tools.lisp" "src/executable-tools.lisp" "src/process-tools.lisp"
+    "src/file-tools.lisp" "src/ecosystem.lisp" "src/lisp-runtime.lisp"
+    "src/decision.lisp" "src/body.lisp"
+    "src/benchmark.lisp" "src/web.lisp"))
+
 (with-compilation-unit ()
-  (dolist (file '("json.lisp" "journal.lisp" "http.lisp" "provider.lisp" "cli-rpc.lisp"
-                  "cli-codex.lisp" "cli-agy.lisp" "cli-claude.lisp"
-                  "commands.lisp"
-                  "file-pattern.lisp" "file-walk.lisp" "file-search.lisp"
-                  "file-edit.lisp" "file-ops.lisp"
-                  "git-tools.lisp" "executable-tools.lisp" "process-tools.lisp"
-                  "file-tools.lisp" "ecosystem.lisp" "lisp-runtime.lisp"
-                  "decision.lisp" "body.lisp"
-                  "benchmark.lisp" "web.lisp"))
-    (load (merge-pathnames file *load-truename*) :external-format :utf-8)))
+  (dolist (rel +core-source-files+)
+    (let ((file (subseq rel 4)))
+      (load (merge-pathnames file *load-truename*) :external-format :utf-8))))
 
 (load-infinity-extensions)
 (initialize-runtime-revision)

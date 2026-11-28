@@ -3328,6 +3328,16 @@
       renderRevisionEvent(event);
       return;
     }
+    if (name === 'assistant.reset') {
+      const existing = replies.get(event.message_id);
+      if (existing) {
+        markdownUpdates.delete(existing.body);
+        replyItems.delete(existing);
+        replies.delete(event.message_id);
+        existing.item.remove();
+      }
+      return;
+    }
     const prompt = name === 'prompt.accepted';
     const delta = name === 'assistant.delta';
     const status = event.status;
@@ -3454,7 +3464,7 @@
             ? 'Disconnected · reload to reconnect'
             : formatStatusLine('Reconnecting…');
         };
-        for (const name of ['prompt.accepted', 'assistant.delta', 'assistant.completed', 'task.status',
+        for (const name of ['prompt.accepted', 'assistant.delta', 'assistant.reset', 'assistant.completed', 'task.status',
                             'command.started', 'command.finished', 'revision.activated', 'revision.failed',
                             'ecosystem.updated'])
           source.addEventListener(name, receive);

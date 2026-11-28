@@ -582,6 +582,67 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                               cmds)
                       'vector))))
 
+(defun lisp-order-source-paths (paths)
+  "Deduplicate and order Lisp source PATHS in core src/load.lisp dependency order,
+followed by other src/*.lisp files and src/extensions/*.lisp files in sorted order."
+  (let* ((core (if (boundp '+core-source-files+) +core-source-files+ '()))
+         (seen (make-hash-table :test #'equal))
+         (unique '()))
+    (dolist (raw paths)
+      (let ((norm (normalize-workspace-relpath raw)))
+        (unless (gethash norm seen)
+          (setf (gethash norm seen) t)
+          (push norm unique))))
+    (setf unique (nreverse unique))
+    (flet ((rank (p)
+             (let ((idx (position p core :test #'string=)))
+               (cond
+                 (idx (values 0 idx))
+                 ((and (>= (length p) 15) (string= "src/extensions/" p :end2 15))
+                  (values 2 0))
+                 (t (values 1 0))))))
+      (stable-sort unique
+                   (lambda (a b)
+                     (multiple-value-bind (ga ia) (rank a)
+                       (multiple-value-bind (gb ib) (rank b)
+                         (cond ((/= ga gb) (< ga gb))
+                               ((= ga 0) (< ia ib))
+                               (t (string< a b))))))))))
+
+(defun lisp-unbind-extension-file (relpath)
+  "Remove live function/macro/generic/variable bindings defined by extension RELPATH from SBCL RAM."
+  (let ((text (ignore-errors
+                (with-open-file (in (ecosystem-abs-pathname relpath)
+                                    :direction :input :external-format :utf-8)
+                  (let ((buf (make-string (file-length in))))
+                    (let ((n (read-sequence buf in)))
+                      (subseq buf 0 n)))))))
+    (when (stringp text)
+      (dolist (def (ecosystem-extract-definitions text))
+        (let* ((kind (getf def :kind))
+               (name (getf def :name))
+               (pkg-name (or (getf def :package) "COMMON-LISP-USER"))
+               (pkg (or (find-package pkg-name) (find-package :cl-user))))
+          (when (and pkg (stringp name) (plusp (length name)))
+            (cond
+              ((member kind '("function" "macro" "generic" "method") :test #'string=)
+               (cond
+                 ((and (> (length name) 7)
+                       (string= "(setf " name :end2 6)
+                       (char= #\) (char name (1- (length name)))))
+                  (let* ((inner (subseq name 6 (1- (length name))))
+                         (sym (find-symbol (string-upcase inner) pkg)))
+                    (when (and sym (fboundp (list 'setf sym)))
+                      (ignore-errors (fmakunbound (list 'setf sym))))))
+                 (t
+                  (let ((sym (find-symbol (string-upcase name) pkg)))
+                    (when (and sym (fboundp sym))
+                      (ignore-errors (fmakunbound sym)))))))
+              ((string= kind "variable")
+               (let ((sym (find-symbol (string-upcase name) pkg)))
+                 (when (and sym (boundp sym))
+                   (ignore-errors (makunbound sym))))))))))))
+
 (defun lisp-load-live-paths (paths)
   "Compile-and-load each path directly into the running SBCL image, returning warnings list."
   (let ((warnings '()))
@@ -590,9 +651,10 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                     (when (< (length warnings) 30)
                       (push (tool-truncate-text (princ-to-string w) 400) warnings))
                     (muffle-warning w))))
-      (dolist (path paths)
-        (load (sb-ext:parse-native-namestring path)
-              :external-format :utf-8 :verbose nil :print nil)))
+      (with-compilation-unit ()
+        (dolist (path (lisp-order-source-paths paths))
+          (load (sb-ext:parse-native-namestring path)
+                :external-format :utf-8 :verbose nil :print nil))))
     (nreverse warnings)))
 
 (defun record-revision-event (event-name &rest fields)
@@ -607,9 +669,10 @@ and compile/load them live into the running SBCL image without restarting."
   (sb-thread:with-mutex (*lisp-image-lock*)
     (let* ((base-rev (ensure-revision-baseline))
            (target-paths
-             (if (and paths (plusp (length paths)))
-                 (map 'list #'lisp-validate-source-path paths)
-                 (lisp-detect-changed-paths base-rev))))
+             (lisp-order-source-paths
+              (if (and paths (plusp (length paths)))
+                  (map 'list #'lisp-validate-source-path paths)
+                  (lisp-detect-changed-paths base-rev)))))
       (when (null target-paths)
         (return-from lisp-activate-tool
           (jobj "activated" :false
@@ -699,11 +762,12 @@ and compile/load them live into the running SBCL image without restarting."
                (current-files (lisp-tracked-source-files))
                (restored '())
                (removed '()))
-          ;; Remove extensions that did not exist in target revision and unregister their commands.
+          ;; Remove extensions that did not exist in target revision and unregister their bindings/commands.
           (dolist (rel current-files)
             (unless (member rel saved-files :test #'string=)
               (when (and (>= (length rel) 15)
                          (string= "src/extensions/" rel :end2 15))
+                (lisp-unbind-extension-file rel)
                 (note-agent-lisp-write rel)
                 (ignore-errors (sb-posix:unlink rel))
                 (note-agent-lisp-write rel)
@@ -723,7 +787,7 @@ and compile/load them live into the running SBCL image without restarting."
               (unless same
                 (file-atomic-write-bytes rel target-bytes :mode #o644)
                 (push rel restored))))
-          (setf restored (nreverse restored))
+          (setf restored (lisp-order-source-paths (nreverse restored)))
           (let ((warnings (when restored (lisp-load-live-paths restored))))
             (setf *body-revision* target)
             (lisp-write-current-revision target)

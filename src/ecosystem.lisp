@@ -53,7 +53,7 @@
          (tool-truncate-text (prin1-to-string arglist) 240)))))
 
 (defun ecosystem-skip-trivia (text pos)
-  "Advance POS past whitespace and Lisp ';' line comments."
+  "Advance POS past whitespace, ';' line comments, and nested #| ... |# block comments."
   (let ((len (length text)))
     (loop while (< pos len) do
       (let ((ch (char text pos)))
@@ -63,14 +63,87 @@
           ((char= ch #\;)
            (let ((nl (position #\Newline text :start pos)))
              (setf pos (if nl (1+ nl) len))))
+          ((and (char= ch #\#) (< (1+ pos) len) (char= (char text (1+ pos)) #\|))
+           (incf pos 2)
+           (let ((depth 1))
+             (loop while (and (< pos len) (plusp depth)) do
+               (cond
+                 ((and (char= (char text pos) #\#) (< (1+ pos) len) (char= (char text (1+ pos)) #\|))
+                  (incf depth) (incf pos 2))
+                 ((and (char= (char text pos) #\|) (< (1+ pos) len) (char= (char text (1+ pos)) #\#))
+                  (decf depth) (incf pos 2))
+                 (t (incf pos))))))
           (t (return)))))
     pos))
 
+(defun ecosystem-skip-form-text (text pos)
+  "Skip past one top-level s-expression or token starting at POS when READ-FROM-STRING fails."
+  (let ((len (length text)))
+    (when (>= pos len) (return-from ecosystem-skip-form-text len))
+    ;; Skip reader macro prefix chars like ' ` , ,@ #'
+    (loop while (and (< pos len) (member (char text pos) '(#\' #\` #\, #\@ #\#)))
+          do (incf pos))
+    (when (>= pos len) (return-from ecosystem-skip-form-text len))
+    (cond
+      ((char= (char text pos) #\()
+       (let ((depth 1) (in-string nil) (in-pipe nil))
+         (incf pos)
+         (loop while (and (< pos len) (plusp depth)) do
+           (let ((ch (char text pos)))
+             (cond
+               (in-string
+                (cond ((char= ch #\\) (incf pos 2))
+                      ((char= ch #\") (setf in-string nil) (incf pos))
+                      (t (incf pos))))
+               (in-pipe
+                (cond ((char= ch #\\) (incf pos 2))
+                      ((char= ch #\|) (setf in-pipe nil) (incf pos))
+                      (t (incf pos))))
+               ((char= ch #\") (setf in-string t) (incf pos))
+               ((char= ch #\|) (setf in-pipe t) (incf pos))
+               ((char= ch #\\) (incf pos 2))
+               ((char= ch #\;)
+                (let ((nl (position #\Newline text :start pos)))
+                  (setf pos (if nl (1+ nl) len))))
+               ((and (char= ch #\#) (< (1+ pos) len) (char= (char text (1+ pos)) #\|))
+                (setf pos (ecosystem-skip-trivia text pos)))
+               ((char= ch #\() (incf depth) (incf pos))
+               ((char= ch #\)) (decf depth) (incf pos))
+               (t (incf pos)))))
+         (min pos len)))
+      ((char= (char text pos) #\")
+       (incf pos)
+       (loop while (< pos len) do
+         (let ((ch (char text pos)))
+           (cond ((char= ch #\\) (incf pos 2))
+                 ((char= ch #\") (incf pos) (return))
+                 (t (incf pos)))))
+       (min pos len))
+      (t
+       (loop while (and (< pos len)
+                        (not (member (char text pos)
+                                     '(#\Space #\Tab #\Newline #\Return #\Page #\( #\) #\;))))
+             do (incf pos))
+       pos))))
+
+(defun ecosystem-resolve-in-package (form)
+  "If FORM is (in-package <designator>), return the resolved package if it exists."
+  (when (and (consp form) (symbolp (car form))
+             (string= "IN-PACKAGE" (symbol-name (car form)))
+             (consp (cdr form)))
+    (let ((desig (second form)))
+      (cond
+        ((packagep desig) desig)
+        ((stringp desig) (or (find-package desig) (find-package (string-upcase desig))))
+        ((symbolp desig) (or (find-package (symbol-name desig))
+                             (find-package (string-upcase (symbol-name desig)))))))))
+
 (defun ecosystem-read-forms-with-source (text &optional package)
-  "Read top-level Lisp forms from TEXT with *READ-EVAL* disabled.
-Returns a list of (form . exact-source-string) pairs."
+  "Read top-level Lisp forms from TEXT with *READ-EVAL* disabled, tracking (in-package ...)
+and skipping individual unreadable forms rather than aborting the rest of the file.
+Returns a list of (form exact-source-string package-name) lists."
   (let ((*read-eval* nil)
-        (*package* (or package (find-package :cl-user)))
+        (current-pkg (or package (find-package :cl-user)))
         (eof (gensym "EOF-"))
         (pos 0)
         (len (length text))
@@ -78,28 +151,42 @@ Returns a list of (form . exact-source-string) pairs."
     (loop
       (setf pos (ecosystem-skip-trivia text pos))
       (when (>= pos len) (return))
-      (multiple-value-bind (form next-pos)
-          (handler-case (read-from-string text nil eof :start pos)
-            (error () (return)))
-        (when (eq form eof) (return))
-        (let ((snippet (string-trim '(#\Space #\Tab #\Return #\Newline)
-                                    (subseq text pos (min next-pos len)))))
-          (push (cons form (tool-truncate-text snippet *ecosystem-max-source-chars*)) forms))
-        (when (<= next-pos pos) (return))
-        (setf pos next-pos)))
+      (let ((*package* current-pkg))
+        (multiple-value-bind (form next-pos err)
+            (handler-case
+                (multiple-value-bind (f np) (read-from-string text nil eof :start pos)
+                  (values f np nil))
+              (error (c) (values nil nil c)))
+          (cond
+            (err
+             (let ((advanced (ecosystem-skip-form-text text pos)))
+               (when (<= advanced pos) (return))
+               (setf pos advanced)))
+            ((eq form eof) (return))
+            (t
+             (let ((switched (ecosystem-resolve-in-package form)))
+               (when switched (setf current-pkg switched)))
+             (let ((snippet (string-trim '(#\Space #\Tab #\Return #\Newline)
+                                         (subseq text pos (min next-pos len)))))
+               (push (list form
+                           (tool-truncate-text snippet *ecosystem-max-source-chars*)
+                           (package-name current-pkg))
+                     forms))
+             (when (<= next-pos pos) (return))
+             (setf pos next-pos))))))
     (nreverse forms)))
 
-(defun ecosystem-extract-from-form (form source)
+(defun ecosystem-extract-from-form (form source &optional (package-name "COMMON-LISP-USER"))
   "Extract definition plists from FORM (descending into progn / eval-when / locally)."
   (when (and (consp form) (symbolp (car form)))
     (let ((head (symbol-name (car form))))
       (cond
         ((member head '("PROGN" "LOCALLY") :test #'string=)
          (loop for sub in (cdr form)
-               append (ecosystem-extract-from-form sub source)))
+               append (ecosystem-extract-from-form sub source package-name)))
         ((string= head "EVAL-WHEN")
          (loop for sub in (cddr form)
-               append (ecosystem-extract-from-form sub source)))
+               append (ecosystem-extract-from-form sub source package-name)))
         ((and (member head '("DEFUN" "DEFMACRO") :test #'string=) (>= (length form) 3))
          (let* ((name (ecosystem-symbol-lower (second form)))
                 (arglist (ecosystem-format-arglist (third form)))
@@ -107,6 +194,7 @@ Returns a list of (form . exact-source-string) pairs."
                 (doc (when (and (stringp (car body)) (cdr body)) (car body))))
            (list (list :kind (if (string= head "DEFUN") "function" "macro")
                        :name name
+                       :package package-name
                        :arglist arglist
                        :doc (or doc "")
                        :source source))))
@@ -118,6 +206,7 @@ Returns a list of (form . exact-source-string) pairs."
                 (doc (when (and (consp doc-opt) (stringp (second doc-opt))) (second doc-opt))))
            (list (list :kind "generic"
                        :name name
+                       :package package-name
                        :arglist arglist
                        :doc (or doc "")
                        :source source))))
@@ -131,6 +220,7 @@ Returns a list of (form . exact-source-string) pairs."
                 (doc (when (and (stringp (car body)) (cdr body)) (car body))))
            (list (list :kind "method"
                        :name name
+                       :package package-name
                        :arglist arglist
                        :doc (or doc "")
                        :source source))))
@@ -142,6 +232,7 @@ Returns a list of (form . exact-source-string) pairs."
                 (doc (when (stringp (car slots)) (car slots))))
            (list (list :kind "struct"
                        :name name
+                       :package package-name
                        :arglist ""
                        :doc (or doc "")
                        :source source))))
@@ -150,6 +241,7 @@ Returns a list of (form . exact-source-string) pairs."
                 (doc (when (and (>= (length form) 4) (stringp (fourth form))) (fourth form))))
            (list (list :kind "variable"
                        :name name
+                       :package package-name
                        :arglist ""
                        :doc (or doc "")
                        :source source))))
@@ -161,6 +253,7 @@ Returns a list of (form . exact-source-string) pairs."
                 (arglist (ecosystem-format-arglist (fourth form))))
            (list (list :kind "command"
                        :name name
+                       :package package-name
                        :arglist arglist
                        :doc (or (and (stringp desc) desc)
                                 (and (stringp title) title)
@@ -169,8 +262,8 @@ Returns a list of (form . exact-source-string) pairs."
 
 (defun ecosystem-extract-definitions (text &optional package)
   "Extract all recognizable Lisp definitions from TEXT."
-  (loop for (form . src) in (ecosystem-read-forms-with-source text package)
-        append (ecosystem-extract-from-form form src)))
+  (loop for (form src pkg-name) in (ecosystem-read-forms-with-source text package)
+        append (ecosystem-extract-from-form form src pkg-name)))
 
 (defun ecosystem-collect-referenced-symbols (form table)
   "Collect lowercased symbol names referenced inside FORM into hash-table TABLE."
@@ -385,50 +478,55 @@ Returns a list of (form . exact-source-string) pairs."
     (length notified)))
 
 (defun ecosystem-observe-eval (code &optional package)
-  "Record any definitions created and any existing ecosystem functions/macros reused by CODE."
-  (let* ((parsed (ecosystem-read-forms-with-source code package))
-         (defs (loop for (form . src) in parsed
-                     append (ecosystem-extract-from-form form src)))
-         (defined-names (make-hash-table :test #'equal))
-         (refs (make-hash-table :test #'equal))
-         (events-to-notify '()))
-    (dolist (d defs)
-      (setf (gethash (getf d :name) defined-names) t))
-    (dolist (pair parsed)
-      (ecosystem-collect-referenced-symbols (car pair) refs))
+  "Record definitions created and existing ecosystem functions/macros reused by CODE.
+Processes top-level forms sequentially so defining a function in one form and calling
+or composing it in a later form of the same eval accurately counts as usage."
+  (let ((parsed (ecosystem-read-forms-with-source code package))
+        (events-to-notify '()))
     (sb-thread:with-mutex (*ecosystem-lock*)
       (ensure-ecosystem-loaded-locked)
       (let ((now (ecosystem-unix-now))
-            (dirty nil))
-        ;; 1. Record newly evaluated definitions (live in RAM unless already persisted).
-        (dolist (def defs)
-          (let* ((key (ecosystem-entry-key (getf def :kind) (getf def :name)))
-                 (existing (gethash key *ecosystem-entries*))
-                 (already-persisted (and existing (eq :true (gethash "persisted" existing))))
-                 (action (ecosystem-upsert-locked def
-                                                  :file (and existing (stringp (gethash "file" existing))
-                                                             (gethash "file" existing))
-                                                  :persisted already-persisted
-                                                  :revision *body-revision*
-                                                  :now now)))
-            (when action
-              (setf dirty t)
-              (push (list action (getf def :name) (getf def :kind) nil) events-to-notify))))
-        ;; 2. Record usage of any previously grown ecosystem functions/macros/structs/variables.
-        (maphash (lambda (key entry)
-                   (let ((name (gethash "name" entry)))
-                     (when (and (gethash name refs)
-                                (not (gethash name defined-names)))
-                       (setf (gethash "use_count" entry) (1+ (or (gethash "use_count" entry) 0))
-                             (gethash "last_used_at" entry) now
-                             dirty t)
-                       (ecosystem-push-event-locked "used" key name (gethash "kind" entry)
-                                                    (let ((f (gethash "file" entry))) (and (stringp f) f))
-                                                    *body-revision* now)
-                       (push (list "used" name (gethash "kind" entry)
-                                   (let ((f (gethash "file" entry))) (and (stringp f) f)))
-                             events-to-notify))))
-                 *ecosystem-entries*)
+            (dirty nil)
+            (counted-used (make-hash-table :test #'equal)))
+        (dolist (item parsed)
+          (destructuring-bind (form src pkg-name) item
+            (let ((form-defs (ecosystem-extract-from-form form src pkg-name))
+                  (form-defined-names (make-hash-table :test #'equal))
+                  (form-refs (make-hash-table :test #'equal)))
+              ;; 1. Record definitions introduced by this form.
+              (dolist (def form-defs)
+                (setf (gethash (getf def :name) form-defined-names) t)
+                (let* ((key (ecosystem-entry-key (getf def :kind) (getf def :name)))
+                       (existing (gethash key *ecosystem-entries*))
+                       (already-persisted (and existing (eq :true (gethash "persisted" existing))))
+                       (action (ecosystem-upsert-locked def
+                                                        :file (and existing (stringp (gethash "file" existing))
+                                                                   (gethash "file" existing))
+                                                        :persisted already-persisted
+                                                        :revision *body-revision*
+                                                        :now now)))
+                  (when action
+                    (setf dirty t)
+                    (push (list action (getf def :name) (getf def :kind) nil) events-to-notify))))
+              ;; 2. Record usage of any existing ecosystem definitions referenced by this form
+              ;;    (excluding self-references inside the form that defines them).
+              (ecosystem-collect-referenced-symbols form form-refs)
+              (maphash (lambda (key entry)
+                         (let ((name (gethash "name" entry)))
+                           (when (and (gethash name form-refs)
+                                      (not (gethash name form-defined-names))
+                                      (not (gethash key counted-used)))
+                             (setf (gethash key counted-used) t
+                                   (gethash "use_count" entry) (1+ (or (gethash "use_count" entry) 0))
+                                   (gethash "last_used_at" entry) now
+                                   dirty t)
+                             (ecosystem-push-event-locked "used" key name (gethash "kind" entry)
+                                                          (let ((f (gethash "file" entry))) (and (stringp f) f))
+                                                          *body-revision* now)
+                             (push (list "used" name (gethash "kind" entry)
+                                         (let ((f (gethash "file" entry))) (and (stringp f) f)))
+                                   events-to-notify))))
+                       *ecosystem-entries*))))
         (when dirty (ecosystem-save-locked))))
     (when events-to-notify
       (let ((latest (first events-to-notify)))
@@ -485,8 +583,8 @@ Returns a list of (form . exact-source-string) pairs."
         t))))
 
 (defun ecosystem-snapshot (&key query kind (include-source t) (limit 200))
-  "Build a JSON snapshot of the agent's growing ecosystem and growth timeline."
-  (ecosystem-sync-extensions)
+  "Build a JSON snapshot of the agent's growing ecosystem and growth timeline.
+Does NOT scan unactivated files on disk; persisted definitions update on startup, activate, and rollback."
   (sb-thread:with-mutex (*ecosystem-lock*)
     (ensure-ecosystem-loaded-locked)
     (let* ((needle (and (stringp query) (plusp (length query)) (string-downcase query)))
@@ -548,7 +646,8 @@ Returns a list of (form . exact-source-string) pairs."
                  (declare (ignore k))
                  (push entry entries))
                *ecosystem-entries*)
-      ;; Prioritize persisted definitions, then most used, then newest.
+      ;; Deterministic order (persisted first, then alphabetical) without volatile use_count
+      ;; so the system prompt remains stable for prompt caching and warm CLI worker reuse.
       (setf entries
             (sort entries
                   (lambda (a b)
@@ -556,12 +655,8 @@ Returns a list of (form . exact-source-string) pairs."
                           (pb (eq :true (gethash "persisted" b))))
                       (cond ((and pa (not pb)) t)
                             ((and pb (not pa)) nil)
-                            (t (let ((ua (or (gethash "use_count" a) 0))
-                                     (ub (or (gethash "use_count" b) 0)))
-                                 (if (/= ua ub)
-                                     (> ua ub)
-                                     (> (or (gethash "updated_at" a) 0)
-                                        (or (gethash "updated_at" b) 0))))))))))
+                            (t (string< (or (gethash "name" a) "")
+                                        (or (gethash "name" b) ""))))))))
       (let ((shown (subseq entries 0 (min (length entries) max-entries)))
             (total (length entries)))
         (with-output-to-string (out)
@@ -573,14 +668,12 @@ Returns a list of (form . exact-source-string) pairs."
                   (args (gethash "arglist" e ""))
                   (doc (gethash "doc" e ""))
                   (file (gethash "file" e))
-                  (persisted (eq :true (gethash "persisted" e)))
-                  (uses (or (gethash "use_count" e) 0)))
-              (format out "- ~A~@[ ~A~] [~A, ~A~@[, used ~Dx~]]~@[: ~A~]~%"
+                  (persisted (eq :true (gethash "persisted" e))))
+              (format out "- ~A~@[ ~A~] [~A, ~A]~@[: ~A~]~%"
                       name
                       (when (plusp (length args)) args)
                       kind
                       (if persisted (if (stringp file) file "persisted") "live-RAM")
-                      (when (plusp uses) uses)
                       (when (plusp (length doc)) (tool-truncate-text doc 120)))))
           (when (> total max-entries)
             (format out "(+ ~D more; call [[lisp]]{\"op\":\"ecosystem\",\"query\":\"...\"} to search.)~%"

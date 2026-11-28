@@ -88,6 +88,10 @@
   (check "agent-managed-lisp-write-p matches normalized src/*.lisp paths"
          (and (agent-managed-lisp-write-p "src/file-edit.lisp")
               (not (agent-managed-lisp-write-p "src/unmodified-human.lisp"))))
+  (check "lisp-order-source-paths respects src/load.lisp dependency order before extensions"
+         (equal '("src/json.lisp" "src/commands.lisp" "src/body.lisp" "src/web.lisp" "src/extensions/alpha.lisp")
+                (lisp-order-source-paths
+                 '("src/extensions/alpha.lisp" "src/web.lisp" "src/body.lisp" "src/commands.lisp" "src/json.lisp" "src/body.lisp"))))
 
   ;; 5. Full self-modification lifecycle in a disposable workspace copy:
   ;;    check -> activate new extension -> reject broken candidate -> rollback to r1
@@ -245,7 +249,31 @@
                                  (and (search "\"values\":[\"1\",\"T\"]" seen-eval-hist)
                                       (search "\"op\":\"history\"" (orchestrator-system-prompt))
                                       (search "session-command-history" (orchestrator-system-prompt))
-                                      (tool-readonly-call-p +lisp-tool-prefix+ (jobj "op" "history")))))))
+                                      (tool-readonly-call-p +lisp-tool-prefix+ (jobj "op" "history"))))
+                          ;; 7. Rejected narrated write call emits assistant.reset and is visible in retrospection history
+                          (let* ((p2 (accept-prompt session "scripted" "Try narrated write"))
+                                 (r2 0))
+                            (run-model-step
+                             session p2
+                             (lambda (req emit)
+                               (declare (ignore req))
+                               (if (= 1 (incf r2))
+                                   (funcall emit :text (format nil "Let me eval:~%~%[[lisp]]{\"op\":\"eval\",\"code\":\"(+ 1 1)\"}"))
+                                   (funcall emit :text "Recovered cleanly"))
+                               (funcall emit :done nil))
+                             (constantly nil))
+                            (let* ((h2 (session-command-history :session session :turn-id (gethash "turn_id" p2)
+                                                                :status "error" :limit 5))
+                                   (calls2 (gethash "calls" h2))
+                                   (has-reset (find-if (lambda (e)
+                                                         (and (equal "assistant.reset" (gethash "event" e))
+                                                              (equal (gethash "turn_id" p2) (gethash "turn_id" e))))
+                                                       (session-events session))))
+                              (check "rejected narrated write emits assistant.reset and appears as protocol/format_error in history"
+                                     (and has-reset
+                                          (= 1 (length calls2))
+                                          (equal "protocol" (gethash "command" (aref calls2 0)))
+                                          (equal "format_error" (gethash "op" (aref calls2 0))))))))))
                  (close-session session))))
         (ignore-errors (unregister-command "greet_ext"))
         (setf *body-revision* saved-rev

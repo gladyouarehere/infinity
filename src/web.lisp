@@ -118,13 +118,14 @@
       (web-command-event-p event)
       (web-revision-event-p event)
       (string= (gethash "event" event) "ecosystem.updated")
-      (member (gethash "event" event) '("prompt.accepted" "assistant.delta") :test #'string=)))
+      (member (gethash "event" event) '("prompt.accepted" "assistant.delta" "assistant.reset") :test #'string=)))
 
 (defun web-public-event (event)
   (web-public-copy event (jobj)))
 
 (defun web-reply-event-p (event)
   (or (string= (gethash "event" event) "assistant.delta")
+      (string= (gethash "event" event) "assistant.reset")
       (web-reply-ended-p event)
       (web-lifecycle-event-p event)))
 
@@ -172,6 +173,9 @@
                         (setf row (web-public-copy (or terminal event) (jobj))
                               (gethash id rows) row)
                         (push row visible))
+                      (when (and (not terminal) (string= name "assistant.reset"))
+                        (setf (gethash id streams) (make-string-output-stream)
+                              (gethash "text" row) ""))
                       (when (and (not terminal) (string= name "assistant.delta"))
                         (let ((stream (or (gethash id streams)
                                           (setf (gethash id streams)
@@ -598,6 +602,208 @@ Returns (values provider model effort routing sub-provider sub-model sub-effort 
          (values t id))))
     (t (values nil nil))))
 
+(defstruct (web-viewer-context (:constructor make-web-viewer-context))
+  session
+  queue
+  model
+  port
+  server
+  load-models
+  load-routing
+  prefs-path
+  bench-mgr
+  task-controller
+  provider
+  providers
+  label
+  models
+  (catalog-lock (sb-thread:make-mutex :name "model catalog"))
+  (catalog-load-lock (sb-thread:make-mutex :name "model catalog load"))
+  (routing-cache (make-hash-table :test 'equal))
+  (routing-lock (sb-thread:make-mutex :name "routing cache"))
+  (prefs-lock (sb-thread:make-mutex :name "model prefs")))
+
+(defun web-handle-request (ctx method path headers body)
+  "Top-level named HTTP router for the web viewer so live reloads of src/web.lisp
+hot-patch running routes immediately without restarting SBCL."
+  (let ((session (web-viewer-context-session ctx))
+        (queue (web-viewer-context-queue ctx))
+        (model (web-viewer-context-model ctx))
+        (port (web-viewer-context-port ctx))
+        (server (web-viewer-context-server ctx))
+        (load-models (web-viewer-context-load-models ctx))
+        (load-routing (web-viewer-context-load-routing ctx))
+        (prefs-path (web-viewer-context-prefs-path ctx))
+        (bench-mgr (web-viewer-context-bench-mgr ctx))
+        (task-controller (web-viewer-context-task-controller ctx))
+        (provider (web-viewer-context-provider ctx))
+        (providers (web-viewer-context-providers ctx))
+        (label (web-viewer-context-label ctx))
+        (catalog-lock (web-viewer-context-catalog-lock ctx))
+        (catalog-load-lock (web-viewer-context-catalog-load-lock ctx))
+        (routing-cache (web-viewer-context-routing-cache ctx))
+        (routing-lock (web-viewer-context-routing-lock ctx))
+        (prefs-lock (web-viewer-context-prefs-lock ctx)))
+    (cond
+      ((let ((host (cdr (assoc "host" headers :test #'string=))))
+         (not (and host (member (subseq host 0 (position #\: host))
+                                '("127.0.0.1" "localhost") :test #'string-equal))))
+       (http-response 400 "text/plain; charset=utf-8" "Expected a loopback Host"))
+      ((and (string= method "GET") (string= path "/"))
+       (http-response 200 "text/html; charset=utf-8" (web-read-file "index.html")))
+      ((and (string= method "GET") (string= path "/markdown-it.umd.min.js"))
+       (http-response 200 "text/javascript; charset=utf-8" (web-read-file "markdown-it.umd.min.js")))
+      ((and (string= method "GET") (string= path "/api/site-version"))
+       (http-response 200 "text/plain; charset=utf-8"
+                      (format nil "~D:~D" (sb-posix:getpid) *web-generation*)))
+      ((and (string= method "GET") (string= path "/api/session"))
+       (http-response 200 "application/json; charset=utf-8"
+                      (web-session-state session model provider providers task-controller)))
+      ((and (string= method "GET") (string= path "/api/capabilities"))
+       (http-response 200 "application/json; charset=utf-8"
+                      (json-encode (capabilities-json))))
+      ((and (string= method "GET") (string= "/api/ecosystem" path :end2 (position #\? path)))
+       (let ((query (web-query-param path "query"))
+             (kind (web-query-param path "kind")))
+         (http-response 200 "application/json; charset=utf-8"
+                        (json-encode (ecosystem-snapshot :query query :kind kind)))))
+      ((and (string= method "POST") (nth-value 0 (web-task-stop-target path)))
+       (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
+         (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+             (let* ((target-id (nth-value 1 (web-task-stop-target path)))
+                    (stopped (task-controller-stop (or task-controller *active-task-controller*) target-id)))
+               (http-response 200 "application/json; charset=utf-8"
+                              (json-encode (jobj "stopped" (if stopped :true :false)))))
+             (http-response 403 "application/json; charset=utf-8"
+                            (json-encode (jobj "error" "Cross-origin request rejected"))))))
+      ((and (string= method "GET") (string= "/api/events" path :end2 (position #\? path)))
+       (web-events-response session path headers))
+      ((and (string= method "GET") (string= "/api/models/routing" path :end2 (position #\? path)))
+       (let ((model-id (web-query-param path "model")))
+         (cond
+           ((not (and load-routing (member "openrouter" providers :test #'equal)))
+            (http-response 404 "application/json; charset=utf-8"
+                           (json-encode (jobj "error" "OpenRouter routing is unavailable."))))
+           ((not (openrouter-valid-model-id-p model-id))
+            (http-response 400 "application/json; charset=utf-8"
+                           (json-encode (jobj "error" "Expected a valid OpenRouter model ID."))))
+           (t
+            (handler-case
+                (let* ((now (get-universal-time))
+                       (cached (sb-thread:with-mutex (routing-lock)
+                                 (let ((hit (gethash model-id routing-cache)))
+                                   (when (and hit (< (- now (car hit)) 60))
+                                     (cdr hit)))))
+                       (summary (or cached
+                                    (let ((fresh (funcall load-routing model-id)))
+                                      (setf (gethash "model" fresh) model-id)
+                                      (sb-thread:with-mutex (routing-lock)
+                                        (setf (gethash model-id routing-cache)
+                                              (cons now fresh)))
+                                      fresh))))
+                  (http-response 200 "application/json; charset=utf-8"
+                                 (json-encode summary)))
+              (error ()
+                (http-response 502 "application/json; charset=utf-8"
+                               (json-encode (jobj "error" "Could not load OpenRouter routing options.")))))))))
+      ((and (string= method "GET") (string= path "/api/model-prefs"))
+       (let ((prefs (sb-thread:with-mutex (prefs-lock)
+                      (web-read-model-prefs prefs-path))))
+         (http-response 200 "application/json; charset=utf-8" (json-encode prefs))))
+      ((and (string= method "POST") (string= path "/api/model-prefs"))
+       (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
+         (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+             (web-update-model-prefs prefs-path prefs-lock headers body)
+             (http-response 403 "application/json; charset=utf-8"
+                            (json-encode (jobj "error" "Cross-origin request rejected"))))))
+      ((and (string= method "GET") (string= path "/api/models"))
+       (handler-case
+           (let ((catalog
+                   (sb-thread:with-mutex (catalog-load-lock)
+                     (or (sb-thread:with-mutex (catalog-lock) (web-viewer-context-models ctx))
+                         (let ((loaded (funcall load-models)))
+                           (sb-thread:with-mutex (catalog-lock)
+                             (setf (web-viewer-context-models ctx) loaded)))))))
+             (http-response
+              200 "application/json; charset=utf-8"
+              (json-encode (jobj "provider" provider
+                                 "providers" (coerce providers 'vector)
+                                 "provider_name" label
+                                 "models" catalog "default_model" model
+                                 "default_effort" +openrouter-default-effort+
+                                 "efforts" +openrouter-efforts+))))
+         (error ()
+           (http-response 502 "application/json; charset=utf-8"
+                          (json-encode (jobj "error"
+                                             (format nil "Could not load ~A models. Reload to try again."
+                                                     label)))))))
+      ((and (string= method "POST") (string= path "/api/prompts"))
+       (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
+         (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+             (web-accept-prompt session queue model
+                                (sb-thread:with-mutex (catalog-lock) (web-viewer-context-models ctx))
+                                headers body provider providers)
+             (http-response 403 "application/json; charset=utf-8"
+                            (json-encode (jobj "error" "Cross-origin request rejected"))))))
+      ((and (string= method "GET") (string= path "/api/benchmarks"))
+       (let ((active-id (sb-thread:with-mutex ((benchmark-manager-lock bench-mgr))
+                          (benchmark-manager-active-id bench-mgr))))
+         (http-response
+          200 "application/json; charset=utf-8"
+          (json-encode (jobj "suites" (benchmark-suite-catalog bench-mgr)
+                             "active_run_id" (or active-id :null)
+                             "runs" (benchmark-list-runs bench-mgr))))))
+      ((and (string= method "POST") (string= path "/api/benchmarks/runs"))
+       (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
+         (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+             (web-start-benchmark bench-mgr model
+                                  (sb-thread:with-mutex (catalog-lock) (web-viewer-context-models ctx))
+                                  headers body provider providers)
+             (http-response 403 "application/json; charset=utf-8"
+                            (json-encode (jobj "error" "Cross-origin request rejected"))))))
+      ((multiple-value-bind (run-id action) (web-benchmark-run-route path)
+         (when action
+           (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
+             (cond
+               ((not (benchmark-valid-id-p run-id))
+                (http-response 400 "application/json; charset=utf-8"
+                               (json-encode (jobj "error" "Invalid benchmark run ID."))))
+               ((and (eq action :item) (string= method "GET"))
+                (let ((run (benchmark-get-run bench-mgr run-id)))
+                  (if run
+                      (http-response 200 "application/json; charset=utf-8" (json-encode run))
+                      (http-response 404 "application/json; charset=utf-8"
+                                     (json-encode (jobj "error" "Benchmark run not found."))))))
+               ((and (eq action :stop) (string= method "POST"))
+                (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+                    (multiple-value-bind (run err) (benchmark-stop-run bench-mgr run-id)
+                      (cond
+                        ((eq err :not-found)
+                         (http-response 404 "application/json; charset=utf-8"
+                                        (json-encode (jobj "error" "Benchmark run not found."))))
+                        (t (http-response 200 "application/json; charset=utf-8" (json-encode run)))))
+                    (http-response 403 "application/json; charset=utf-8"
+                                   (json-encode (jobj "error" "Cross-origin request rejected")))))
+               ((and (eq action :item) (string= method "DELETE"))
+                (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+                    (multiple-value-bind (ok err) (benchmark-delete-run bench-mgr run-id)
+                      (declare (ignore ok))
+                      (cond
+                        ((eq err :busy)
+                         (http-response 409 "application/json; charset=utf-8"
+                                        (json-encode (jobj "error" "Stop the running benchmark before deleting it."))))
+                        ((eq err :not-found)
+                         (http-response 404 "application/json; charset=utf-8"
+                                        (json-encode (jobj "error" "Benchmark run not found."))))
+                        (t (http-response 200 "application/json; charset=utf-8"
+                                          (json-encode (jobj "deleted" :true "id" run-id))))))
+                    (http-response 403 "application/json; charset=utf-8"
+                                   (json-encode (jobj "error" "Cross-origin request rejected")))))
+               (t (http-response 405 "text/plain; charset=utf-8" "Method not allowed")))))))
+      ((string= method "GET")
+       (http-response 404 "text/plain; charset=utf-8" "Not found"))
+      (t (http-response 405 "text/plain; charset=utf-8" "Method not allowed")))))
+
 (defun start-web-viewer (session queue model &key (port +web-port+) (load-models #'openrouter-models)
                                                   (load-routing #'openrouter-model-routing)
                                                   (prefs-path (web-default-prefs-path session))
@@ -607,173 +813,24 @@ Returns (values provider model effort routing sub-provider sub-model sub-effort 
                                                   (task-controller nil)
                                                   (provider "openrouter")
                                                   (providers (list provider)))
-  (let ((models nil) (catalog-lock (sb-thread:make-mutex :name "model catalog"))
-        (catalog-load-lock (sb-thread:make-mutex :name "model catalog load"))
-        (routing-cache (make-hash-table :test 'equal))
-        (routing-lock (sb-thread:make-mutex :name "routing cache"))
-        (prefs-lock (sb-thread:make-mutex :name "model prefs"))
-        (bench-mgr (or benchmark-manager
-                       (make-benchmark-manager benchmarks-dir :runner benchmark-runner)))
-        (server nil) (label (web-providers-label providers)))
-    (setf server
-          (start-http-server port
-            (lambda (method path headers body)
-              (cond
-                ((let ((host (cdr (assoc "host" headers :test #'string=))))
-                   (not (and host (member (subseq host 0 (position #\: host))
-                                          '("127.0.0.1" "localhost") :test #'string-equal))))
-                 (http-response 400 "text/plain; charset=utf-8" "Expected a loopback Host"))
-                ((and (string= method "GET") (string= path "/"))
-                 (http-response 200 "text/html; charset=utf-8" (web-read-file "index.html")))
-                ((and (string= method "GET") (string= path "/markdown-it.umd.min.js"))
-                 (http-response 200 "text/javascript; charset=utf-8" (web-read-file "markdown-it.umd.min.js")))
-                ((and (string= method "GET") (string= path "/api/site-version"))
-                 (http-response 200 "text/plain; charset=utf-8"
-                                (format nil "~D:~D" (sb-posix:getpid) *web-generation*)))
-                ((and (string= method "GET") (string= path "/api/session"))
-                 (http-response 200 "application/json; charset=utf-8"
-                                (web-session-state session model provider providers task-controller)))
-                ((and (string= method "GET") (string= path "/api/capabilities"))
-                 (http-response 200 "application/json; charset=utf-8"
-                                (json-encode (capabilities-json))))
-                ((and (string= method "GET") (string= "/api/ecosystem" path :end2 (position #\? path)))
-                 (let ((query (web-query-param path "query"))
-                       (kind (web-query-param path "kind")))
-                   (http-response 200 "application/json; charset=utf-8"
-                                  (json-encode (ecosystem-snapshot :query query :kind kind)))))
-                ((and (string= method "POST") (nth-value 0 (web-task-stop-target path)))
-                 (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
-                   (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
-                       (let* ((target-id (nth-value 1 (web-task-stop-target path)))
-                              (stopped (task-controller-stop (or task-controller *active-task-controller*) target-id)))
-                         (http-response 200 "application/json; charset=utf-8"
-                                        (json-encode (jobj "stopped" (if stopped :true :false)))))
-                       (http-response 403 "application/json; charset=utf-8"
-                                      (json-encode (jobj "error" "Cross-origin request rejected"))))))
-                ((and (string= method "GET") (string= "/api/events" path :end2 (position #\? path)))
-                 (web-events-response session path headers))
-                ((and (string= method "GET") (string= "/api/models/routing" path :end2 (position #\? path)))
-                 (let ((model-id (web-query-param path "model")))
-                   (cond
-                     ((not (and load-routing (member "openrouter" providers :test #'equal)))
-                      (http-response 404 "application/json; charset=utf-8"
-                                     (json-encode (jobj "error" "OpenRouter routing is unavailable."))))
-                     ((not (openrouter-valid-model-id-p model-id))
-                      (http-response 400 "application/json; charset=utf-8"
-                                     (json-encode (jobj "error" "Expected a valid OpenRouter model ID."))))
-                     (t
-                      (handler-case
-                          (let* ((now (get-universal-time))
-                                 (cached (sb-thread:with-mutex (routing-lock)
-                                           (let ((hit (gethash model-id routing-cache)))
-                                             (when (and hit (< (- now (car hit)) 60))
-                                               (cdr hit)))))
-                                 (summary (or cached
-                                              (let ((fresh (funcall load-routing model-id)))
-                                                (setf (gethash "model" fresh) model-id)
-                                                (sb-thread:with-mutex (routing-lock)
-                                                  (setf (gethash model-id routing-cache)
-                                                        (cons now fresh)))
-                                                fresh))))
-                            (http-response 200 "application/json; charset=utf-8"
-                                           (json-encode summary)))
-                        (error ()
-                          (http-response 502 "application/json; charset=utf-8"
-                                         (json-encode (jobj "error" "Could not load OpenRouter routing options.")))))))))
-                ((and (string= method "GET") (string= path "/api/model-prefs"))
-                 (let ((prefs (sb-thread:with-mutex (prefs-lock)
-                                (web-read-model-prefs prefs-path))))
-                   (http-response 200 "application/json; charset=utf-8" (json-encode prefs))))
-                ((and (string= method "POST") (string= path "/api/model-prefs"))
-                 (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
-                   (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
-                       (web-update-model-prefs prefs-path prefs-lock headers body)
-                       (http-response 403 "application/json; charset=utf-8"
-                                      (json-encode (jobj "error" "Cross-origin request rejected"))))))
-                ((and (string= method "GET") (string= path "/api/models"))
-                 (handler-case
-                     (let ((catalog
-                             (sb-thread:with-mutex (catalog-load-lock)
-                               (or (sb-thread:with-mutex (catalog-lock) models)
-                                   (let ((loaded (funcall load-models)))
-                                     (sb-thread:with-mutex (catalog-lock)
-                                       (setf models loaded)))))))
-                       (http-response
-                        200 "application/json; charset=utf-8"
-                        (json-encode (jobj "provider" provider
-                                           "providers" (coerce providers 'vector)
-                                           "provider_name" label
-                                           "models" catalog "default_model" model
-                                           "default_effort" +openrouter-default-effort+
-                                           "efforts" +openrouter-efforts+))))
-                   (error ()
-                     (http-response 502 "application/json; charset=utf-8"
-                                    (json-encode (jobj "error"
-                                                       (format nil "Could not load ~A models. Reload to try again."
-                                                               label)))))))
-                ((and (string= method "POST") (string= path "/api/prompts"))
-                 (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
-                   (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
-                       (web-accept-prompt session queue model
-                                          (sb-thread:with-mutex (catalog-lock) models)
-                                          headers body provider providers)
-                       (http-response 403 "application/json; charset=utf-8"
-                                      (json-encode (jobj "error" "Cross-origin request rejected"))))))
-                ((and (string= method "GET") (string= path "/api/benchmarks"))
-                 (let ((active-id (sb-thread:with-mutex ((benchmark-manager-lock bench-mgr))
-                                    (benchmark-manager-active-id bench-mgr))))
-                   (http-response
-                    200 "application/json; charset=utf-8"
-                    (json-encode (jobj "suites" (benchmark-suite-catalog bench-mgr)
-                                       "active_run_id" (or active-id :null)
-                                       "runs" (benchmark-list-runs bench-mgr))))))
-                ((and (string= method "POST") (string= path "/api/benchmarks/runs"))
-                 (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
-                   (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
-                       (web-start-benchmark bench-mgr model
-                                            (sb-thread:with-mutex (catalog-lock) models)
-                                            headers body provider providers)
-                       (http-response 403 "application/json; charset=utf-8"
-                                      (json-encode (jobj "error" "Cross-origin request rejected"))))))
-                ((multiple-value-bind (run-id action) (web-benchmark-run-route path)
-                   (when action
-                     (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
-                       (cond
-                         ((not (benchmark-valid-id-p run-id))
-                          (http-response 400 "application/json; charset=utf-8"
-                                         (json-encode (jobj "error" "Invalid benchmark run ID."))))
-                         ((and (eq action :item) (string= method "GET"))
-                          (let ((run (benchmark-get-run bench-mgr run-id)))
-                            (if run
-                                (http-response 200 "application/json; charset=utf-8" (json-encode run))
-                                (http-response 404 "application/json; charset=utf-8"
-                                               (json-encode (jobj "error" "Benchmark run not found."))))))
-                         ((and (eq action :stop) (string= method "POST"))
-                          (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
-                              (multiple-value-bind (run err) (benchmark-stop-run bench-mgr run-id)
-                                (cond
-                                  ((eq err :not-found)
-                                   (http-response 404 "application/json; charset=utf-8"
-                                                  (json-encode (jobj "error" "Benchmark run not found."))))
-                                  (t (http-response 200 "application/json; charset=utf-8" (json-encode run)))))
-                              (http-response 403 "application/json; charset=utf-8"
-                                             (json-encode (jobj "error" "Cross-origin request rejected")))))
-                         ((and (eq action :item) (string= method "DELETE"))
-                          (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
-                              (multiple-value-bind (ok err) (benchmark-delete-run bench-mgr run-id)
-                                (declare (ignore ok))
-                                (cond
-                                  ((eq err :busy)
-                                   (http-response 409 "application/json; charset=utf-8"
-                                                  (json-encode (jobj "error" "Stop the running benchmark before deleting it."))))
-                                  ((eq err :not-found)
-                                   (http-response 404 "application/json; charset=utf-8"
-                                                  (json-encode (jobj "error" "Benchmark run not found."))))
-                                  (t (http-response 200 "application/json; charset=utf-8"
-                                                    (json-encode (jobj "deleted" :true "id" run-id))))))
-                              (http-response 403 "application/json; charset=utf-8"
-                                             (json-encode (jobj "error" "Cross-origin request rejected")))))
-                         (t (http-response 405 "text/plain; charset=utf-8" "Method not allowed")))))))
-                ((string= method "GET")
-                 (http-response 404 "text/plain; charset=utf-8" "Not found"))
-                (t (http-response 405 "text/plain; charset=utf-8" "Method not allowed"))))))))
+  (let* ((bench-mgr (or benchmark-manager
+                        (make-benchmark-manager benchmarks-dir :runner benchmark-runner)))
+         (ctx (make-web-viewer-context
+               :session session
+               :queue queue
+               :model model
+               :port port
+               :load-models load-models
+               :load-routing load-routing
+               :prefs-path prefs-path
+               :bench-mgr bench-mgr
+               :task-controller task-controller
+               :provider provider
+               :providers providers
+               :label (web-providers-label providers)))
+         (server (start-http-server
+                  port
+                  (lambda (method path headers body)
+                    (web-handle-request ctx method path headers body)))))
+    (setf (web-viewer-context-server ctx) server)
+    server))

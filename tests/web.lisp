@@ -261,6 +261,22 @@
                       (and (= 1 (length rev-rows))
                            (equal "r2" (gethash "revision" (aref rev-rows 0)))
                            (eql (sb-posix:getpid) (gethash "pid" snap)))))
+             ;; 2b. assistant.reset clears aborted narrated draft deltas in web-visible-events
+             (let ((ctx (list "task_id" "foreground" "turn_id" "u-reset"
+                              "message_id" "u-reset-reply" "revision" *body-revision*
+                              "model" "some/model" "reasoning" :null)))
+               (apply #'record-event session "assistant.delta" "text" "Narrated draft [[lisp]]{...}" ctx)
+               (let ((reset-ev (apply #'record-event session "assistant.reset" ctx)))
+                 (apply #'record-event session "assistant.delta" "text" "Clean streaming reply" ctx)
+                 (let* ((events (web-visible-events session))
+                        (row (web-test-row events "u-reset-reply")))
+                   (check "assistant.reset is public and clears discarded draft deltas before later chunks"
+                          (and (web-public-event-p reset-ev)
+                               row
+                               (equal "Clean streaming reply" (gethash "text" row)))))))
+             ;; 2c. Live HTTP routes dispatch through named web-handle-request (hot-patchable without restart)
+             (check "web-handle-request is a named live function for hot-patching HTTP routes"
+                    (fboundp 'web-handle-request))
              ;; 3. POST /api/tasks/stop rejects cross-origin and cancels an active foreground turn
              (check "POST /api/tasks/stop rejects cross-origin requests"
                     (search "HTTP/1.1 403 Forbidden"

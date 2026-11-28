@@ -47,13 +47,54 @@
                         (check "orchestrator-system-prompt dynamically advertises the agent's grown Lisp function"
                                (and (search "eco-square" (orchestrator-system-prompt))
                                     (search "Return N squared." (orchestrator-system-prompt))))
-                        ;; 2. Calling the function in a later eval increments its reuse count and last_used_at
-                        (let ((ev2 (dispatch-lisp-call
-                                    (concatenate 'string +lisp-tool-prefix+
-                                                 (json-encode (jobj "op" "eval" "code" "(eco-square 9)"))))))
-                          (check "calling the grown function returns 81"
-                                 (and (eq :true (gethash "ok" ev2))
-                                      (equalp #("81") (gethash "values" ev2)))))
+                        ;; 2. Calling the function in a later eval increments its reuse count and last_used_at,
+                        ;;    while keeping orchestrator-system-prompt stable for prompt caching & warm workers.
+                        (let ((prompt-before-use (orchestrator-system-prompt)))
+                          (let ((ev2 (dispatch-lisp-call
+                                      (concatenate 'string +lisp-tool-prefix+
+                                                   (json-encode (jobj "op" "eval" "code" "(eco-square 9)"))))))
+                            (check "calling the grown function returns 81"
+                                   (and (eq :true (gethash "ok" ev2))
+                                        (equalp #("81") (gethash "values" ev2)))))
+                          (check "incrementing use_count does not churn orchestrator-system-prompt"
+                                 (string= prompt-before-use (orchestrator-system-prompt))))
+                        ;; Same-eval define + call counts as 1 use, while self-recursion does not self-count.
+                        (dispatch-lisp-call
+                         (concatenate 'string +lisp-tool-prefix+
+                                      (json-encode (jobj "op" "eval"
+                                                         "code" "(defun eco-rec (n) (if (<= n 0) 0 (eco-rec (1- n)))) (defun eco-cube (x) (* x x x)) (eco-cube 3)"))))
+                        (let* ((snap-se (ecosystem-snapshot))
+                               (rec-e (find "eco-rec" (gethash "entries" snap-se)
+                                            :key (lambda (e) (gethash "name" e)) :test #'string=))
+                               (cube-e (find "eco-cube" (gethash "entries" snap-se)
+                                             :key (lambda (e) (gethash "name" e)) :test #'string=)))
+                          (check "same-eval define-then-call counts usage while self-recursion does not"
+                                 (and rec-e cube-e
+                                      (eql 0 (gethash "use_count" rec-e))
+                                      (eql 1 (gethash "use_count" cube-e)))))
+                        ;; Unreadable form + block comment + in-package do not drop subsequent definitions.
+                        (let ((defs (ecosystem-extract-definitions
+                                     "#| block comment |#
+(in-package :cl-user)
+(defun bad-ref () (nonexistent-pkg-xyz:boom))
+(defun after-bad-ref (a) \"Still parsed.\" a)")))
+                          (check "ecosystem parser survives unreadable forms and block comments"
+                                 (and (find "after-bad-ref" defs :key (lambda (d) (getf d :name)) :test #'string=)
+                                      (equal "Still parsed."
+                                             (getf (find "after-bad-ref" defs :key (lambda (d) (getf d :name)) :test #'string=) :doc)))))
+                        ;; Writing an unactivated draft under src/extensions/ must NOT show as persisted before activate.
+                        (dispatch-file-call
+                         (concatenate 'string +file-tool-prefix+
+                                      (json-encode (jobj "op" "write"
+                                                         "path" "src/extensions/unactivated-draft.lisp"
+                                                         "content" "(defun eco-draft-only () :draft)"))))
+                        (let ((snap-draft (ecosystem-snapshot)))
+                          (check "unactivated draft file is not prematurely marked persisted by ecosystem-snapshot"
+                                 (null (find "eco-draft-only" (gethash "entries" snap-draft)
+                                             :key (lambda (e) (gethash "name" e)) :test #'string=))))
+                        (dispatch-file-call
+                         (concatenate 'string +file-tool-prefix+
+                                      (json-encode (jobj "op" "delete" "path" "src/extensions/unactivated-draft.lisp"))))
                         (let* ((snap2 (ecosystem-snapshot))
                                (used-entry (find "eco-square" (gethash "entries" snap2)
                                                  :key (lambda (e) (gethash "name" e)) :test #'string=)))
@@ -136,21 +177,25 @@
                                             :key (lambda (e) (gethash "event" e)) :test #'string=)
                                       (not (find "ecosystem.updated" (web-visible-events session)
                                                  :key (lambda (e) (gethash "event" e)) :test #'string=))))
-                          ;; 7. Rollback removes persisted extension entries cleanly
+                          ;; 7. Rollback removes persisted extension entries cleanly and unbinds live symbols
                           (dispatch-lisp-call
                            (concatenate 'string +lisp-tool-prefix+
                                         (json-encode (jobj "op" "rollback" "revision" "r1"))))
                           (let ((after-rb (ecosystem-snapshot)))
-                            (check "rollback removes rolled-back persisted extension definitions from ecosystem"
+                            (check "rollback removes rolled-back persisted extension definitions and unbinds them from RAM"
                                    (and (null (find "eco-square" (gethash "entries" after-rb)
                                                     :key (lambda (e) (gethash "name" e)) :test #'string=))
                                         (null (find "eco_math" (gethash "entries" after-rb)
-                                                    :key (lambda (e) (gethash "name" e)) :test #'string=))))))))
+                                                    :key (lambda (e) (gethash "name" e)) :test #'string=))
+                                        (not (fboundp 'eco-square))
+                                        (not (macro-function 'with-eco-double))))))))
                  (stop-http-server server)
                  (close-session session))))
         (ignore-errors (unregister-command "eco_math"))
         (ignore-errors (fmakunbound 'eco-square))
         (ignore-errors (fmakunbound 'with-eco-double))
+        (ignore-errors (fmakunbound 'eco-rec))
+        (ignore-errors (fmakunbound 'eco-cube))
         (setf *body-revision* saved-rev
               *initial-source-snapshot* saved-snap)
         (sb-thread:with-mutex (*ecosystem-lock*)
