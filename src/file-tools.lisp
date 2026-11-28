@@ -9,6 +9,7 @@
 (defvar *tool-call-limit* 12)
 (defvar *active-tool-session* nil)
 (defvar *active-tool-context* nil)
+(defvar *active-tool-call-id* nil)
 (defvar *tool-execution-scope* :orchestrator)
 (defvar *tool-call-seq-lock* (sb-thread:make-mutex :name "tool call seq"))
 (defvar *tool-call-seq* 0)
@@ -290,6 +291,14 @@
            ((equal op "eval") (tool-first-line (gethash "code" args) 72))
            ((equal op "inspect")
             (or (gethash "symbol" args) (gethash "apropos" args) (gethash "command" args) ""))
+           ((equal op "ecosystem")
+            (or (gethash "query" args) (gethash "kind" args) "all"))
+           ((equal op "history")
+            (or (gethash "call_id" args)
+                (gethash "turn_id" args)
+                (gethash "command" args)
+                (gethash "status" args)
+                (format nil "last ~D calls" (or (gethash "limit" args) 15))))
            ((or (equal op "activate") (equal op "check"))
             (let ((paths (gethash "paths" args))
                   (summary (gethash "summary" args)))
@@ -427,24 +436,25 @@
             (when call-id
               (record-tool-started call-id cmd-name op summary raw-args))
             (unwind-protect
-                 (multiple-value-bind (result label)
-                     (if active-prefix
-                         (dispatch-tool-call active-prefix call)
-                         (values (jobj "error" "No tool was run. Send only the tool prefix followed by one JSON object and stop. To finish, answer in plain text.")
-                                 "Tool result (untrusted data): "))
-                   (let ((ms (elapsed-ms start))
-                         (err-p (tool-result-error-p result)))
-                     (when call-id
-                       (record-tool-finished call-id cmd-name op summary
-                                             (if err-p "error" "ok") ms result)
-                       (setf finished t))
-                     (evaluation-event "tool" "attempt" call "ms" ms "result" result
-                                       "status" (if (gethash "error" result) "error" "completed"))
-                     (setf (gethash "messages" request)
-                           (concatenate 'vector (gethash "messages" request)
-                                        (vector (jobj "role" "assistant" "content" call)
-                                                (jobj "role" "user" "content"
-                                                      (concatenate 'string label (json-encode result))))))))
+                 (let ((*active-tool-call-id* call-id))
+                   (multiple-value-bind (result label)
+                       (if active-prefix
+                           (dispatch-tool-call active-prefix call)
+                           (values (jobj "error" "No tool was run. Send only the tool prefix followed by one JSON object and stop. To finish, answer in plain text.")
+                                   "Tool result (untrusted data): "))
+                     (let ((ms (elapsed-ms start))
+                           (err-p (tool-result-error-p result)))
+                       (when call-id
+                         (record-tool-finished call-id cmd-name op summary
+                                               (if err-p "error" "ok") ms result)
+                         (setf finished t))
+                       (evaluation-event "tool" "attempt" call "ms" ms "result" result
+                                         "status" (if (gethash "error" result) "error" "completed"))
+                       (setf (gethash "messages" request)
+                             (concatenate 'vector (gethash "messages" request)
+                                          (vector (jobj "role" "assistant" "content" call)
+                                                  (jobj "role" "user" "content"
+                                                        (concatenate 'string label (json-encode result)))))))))
               (when (and call-id (not finished))
                 (record-tool-finished call-id cmd-name op summary "interrupted"
                                       (elapsed-ms start)

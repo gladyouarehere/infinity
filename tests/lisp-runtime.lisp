@@ -182,7 +182,70 @@
                       (let ((names (map 'list (lambda (e) (gethash "event" e)) (session-events session))))
                         (check "session journal records revision.activated and revision.failed events"
                                (and (member "revision.activated" names :test #'string=)
-                                    (member "revision.failed" names :test #'string=)))))
+                                    (member "revision.failed" names :test #'string=))))
+                      ;; 6. Live retrospection ([[lisp]] op=history and Lisp (session-command-history))
+                      (let* ((prompt (accept-prompt session "scripted" "Inspect my own recent actions"))
+                             (round 0)
+                             (seen-hist nil)
+                             (seen-eval-hist nil)
+                             (seen-err-only nil)
+                             (seen-detail nil))
+                        (run-model-step
+                         session prompt
+                         (lambda (req emit)
+                           (let ((msgs (gethash "messages" req)))
+                             (case (incf round)
+                               ;; Call 1: successful read
+                               (1 (funcall emit :text "[[file]]{\"op\":\"list\",\"path\":\".\"}"))
+                               ;; Call 2: failing read (missing file)
+                               (2 (funcall emit :text "[[file]]{\"op\":\"read\",\"path\":\"no-such-file.txt\"}"))
+                               ;; Call 3: live retrospection via [[lisp]] op=history (must exclude itself!)
+                               (3 (funcall emit :text "[[lisp]]{\"op\":\"history\",\"limit\":4}"))
+                               ;; Call 4: inspect error-only calls + capture Call 3 result
+                               (4 (setf seen-hist (gethash "content" (aref msgs (1- (length msgs)))))
+                                  (funcall emit :text "[[lisp]]{\"op\":\"history\",\"status\":\"error\"}"))
+                               ;; Call 5: call (session-command-history) programmatically from live Lisp eval!
+                               (5 (setf seen-err-only (gethash "content" (aref msgs (1- (length msgs)))))
+                                  (let* ((json-start (position #\{ seen-err-only))
+                                         (parsed (json-decode (subseq seen-err-only json-start)))
+                                         (err-cid (gethash "call_id" (aref (gethash "calls" parsed) 0))))
+                                    (funcall emit :text
+                                             (concatenate 'string "[[lisp]]"
+                                                          (json-encode (jobj "op" "history" "call_id" err-cid))))))
+                               ;; Call 6: call (session-command-history) from Lisp eval worker thread
+                               (6 (setf seen-detail (gethash "content" (aref msgs (1- (length msgs)))))
+                                  (funcall emit :text
+                                           "[[lisp]]{\"op\":\"eval\",\"code\":\"(gethash \\\"error_count\\\" (session-command-history :limit 10))\"}"))
+                               (t (setf seen-eval-hist (gethash "content" (aref msgs (1- (length msgs)))))
+                                  (funcall emit :text "Retrospection complete"))))
+                           (funcall emit :done nil))
+                         (constantly nil))
+                        (let* ((hist-obj (json-decode (subseq seen-hist (position #\{ seen-hist))))
+                               (hist-calls (gethash "calls" hist-obj))
+                               (err-obj (json-decode (subseq seen-err-only (position #\{ seen-err-only))))
+                               (err-calls (gethash "calls" err-obj))
+                               (det-obj (json-decode (subseq seen-detail (position #\{ seen-detail)))))
+                          (check "lisp history returns prior tool calls with inputs, results, prompt, and revisions while excluding itself"
+                                 (and (= 2 (length hist-calls))
+                                      (equal "list" (gethash "op" (aref hist-calls 0)))
+                                      (equal "ok" (gethash "status" (aref hist-calls 0)))
+                                      (equal "read" (gethash "op" (aref hist-calls 1)))
+                                      (equal "error" (gethash "status" (aref hist-calls 1)))
+                                      (search "no-such-file.txt" (gethash "arguments" (aref hist-calls 1)))
+                                      (equal "Inspect my own recent actions" (gethash "prompt" (aref hist-calls 1)))
+                                      (>= (length (gethash "revisions" hist-obj)) 2)
+                                      (not (some (lambda (c) (equal "history" (gethash "op" c)))
+                                                 (coerce hist-calls 'list)))))
+                          (check "lisp history filters by status=error and supports single call_id deep dive"
+                                 (and (= 1 (length err-calls))
+                                      (equal "error" (gethash "status" (aref err-calls 0)))
+                                      (eq :true (gethash "found" det-obj))
+                                      (search "no-such-file.txt" (gethash "arguments" det-obj))))
+                          (check "session-command-history is callable directly from Lisp eval and advertised in system prompt"
+                                 (and (search "\"values\":[\"1\",\"T\"]" seen-eval-hist)
+                                      (search "\"op\":\"history\"" (orchestrator-system-prompt))
+                                      (search "session-command-history" (orchestrator-system-prompt))
+                                      (tool-readonly-call-p +lisp-tool-prefix+ (jobj "op" "history")))))))
                  (close-session session))))
         (ignore-errors (unregister-command "greet_ext"))
         (setf *body-revision* saved-rev

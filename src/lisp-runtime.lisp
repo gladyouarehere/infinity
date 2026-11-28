@@ -20,7 +20,7 @@
 (defvar *initial-source-snapshot* nil)
 
 (defparameter +lisp-tool-help+
-  "To connect to and grow your live SBCL Lisp image, send only [[lisp]] followed by one JSON object and stop. Ops: status (inspect PID, active revision, registered commands, extensions, saved revisions), ecosystem (optional query, kind, limit, include_source; browse/search all functions, macros, structs, and custom tools you have built, with creation times and reuse counts), inspect (symbol + optional package, or apropos substring, or command name), eval (code string, optional package default CL-USER, timeout 1-60s; evaluates forms live in the running SBCL image and returns values/stdout/stderr/warnings/backtrace; automatically tracks new definitions and reuse of existing functions), check (optional paths array under src/, optional test_code, timeout; compiles and smoke-tests in an isolated fresh SBCL child without mutating the live image), activate (optional paths array under src/ or src/extensions/, optional summary, test_code, timeout; validates in a fresh SBCL child, snapshots a numbered revision with diffs, compiles and loads changes live into the running SBCL image without restarting, and updates the UI), rollback (optional revision ID like r1, default parent; restores files and live image safely). Persist reusable functions, macros, helpers, and tools under src/extensions/<topic>.lisp and call activate. ")
+  "To connect to, retrospect on, and grow your live SBCL Lisp image, send only [[lisp]] followed by one JSON object and stop. Ops: status (inspect PID, active revision, registered commands, extensions, saved revisions), history (live retrospection over past and current-turn tool calls, inputs, results, errors, timings, diffs, and revisions; optional limit default 15 max 100, call_id for full single-call detail, turn_id, command, status=ok|error|running|interrupted, include_details boolean, include_revisions boolean; also callable in Lisp as (session-command-history)), ecosystem (optional query, kind, limit, include_source; browse/search all functions, macros, structs, and custom tools you have built, with creation times and reuse counts), inspect (symbol + optional package, or apropos substring, or command name), eval (code string, optional package default CL-USER, timeout 1-60s; evaluates forms live in the running SBCL image and returns values/stdout/stderr/warnings/backtrace; automatically tracks new definitions and reuse of existing functions), check (optional paths array under src/, optional test_code, timeout; compiles and smoke-tests in an isolated fresh SBCL child without mutating the live image), activate (optional paths array under src/ or src/extensions/, optional summary, test_code, timeout; validates in a fresh SBCL child, snapshots a numbered revision with diffs, compiles and loads changes live into the running SBCL image without restarting, and updates the UI), rollback (optional revision ID like r1, default parent; restores files and live image safely). Persist reusable functions, macros, helpers, and tools under src/extensions/<topic>.lisp and call activate. ")
 
 ;;; --- Revision storage and baseline snapshot ---
 
@@ -374,6 +374,9 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
     (error "code must be a nonempty Lisp source string."))
   (let* ((pkg (lisp-resolve-package package))
          (start (get-internal-real-time))
+         (active-session *active-tool-session*)
+         (active-context *active-tool-context*)
+         (active-call-id *active-tool-call-id*)
          (done-lock (sb-thread:make-mutex :name "lisp eval"))
          (done-sem (sb-thread:make-semaphore :name "lisp eval"))
          (finished nil)
@@ -392,6 +395,9 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                      (err-msg nil)
                      (bt #()))
                 (let ((*package* pkg)
+                      (*active-tool-session* active-session)
+                      (*active-tool-context* active-context)
+                      (*active-tool-call-id* active-call-id)
                       (*standard-output* stdout)
                       (*error-output* stderr)
                       (*trace-output* stdout)
@@ -763,6 +769,179 @@ and compile/load them live into the running SBCL image without restarting."
     (dolist (file (sort files #'string<))
       (load (sb-ext:parse-native-namestring file) :external-format :utf-8 :verbose nil :print nil))))
 
+;;; --- Live Retrospection: Session Tool-Call & Revision History ---
+
+(defun lisp-read-journal-events-fallback ()
+  "Fallback reader for .infinity/journal.jsonl when no live session struct is bound."
+  (let ((path (ecosystem-abs-pathname ".infinity/journal.jsonl"))
+        (events (make-array 0 :adjustable t :fill-pointer 0))
+        (sid nil))
+    (when (ignore-errors (sb-posix:lstat (sb-ext:native-namestring path :as-file t)))
+      (ignore-errors
+        (with-open-file (in path :direction :input :external-format :utf-8)
+          (loop for line = (read-line in nil nil) while line do
+            (let ((ev (ignore-errors (json-decode line))))
+              (when (hash-table-p ev)
+                (when (and (null sid) (stringp (gethash "session_id" ev)))
+                  (setf sid (gethash "session_id" ev)))
+                (vector-push-extend ev events)))))))
+    (values events sid)))
+
+(defun session-command-history (&key session call-id turn-id command status
+                                     (limit 15) (include-details t) (include-revisions t))
+  "Inspect past and in-flight tool calls, inputs, results, diffs, errors, and revisions
+from the active session journal (or .infinity/journal.jsonl fallback).
+Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
+  (multiple-value-bind (events session-id)
+      (let ((target (or session *active-tool-session*)))
+        (if target
+            (sb-thread:with-mutex ((session-mutex target))
+              (values (copy-seq (session-events target)) (session-id target)))
+            (lisp-read-journal-events-fallback)))
+    (let ((prompts (make-hash-table :test #'equal))
+          (call-map (make-hash-table :test #'equal))
+          (call-order '())
+          (revisions '())
+          (current-turn (and *active-tool-context*
+                             (getf (loop for (k v) on *active-tool-context* by #'cddr
+                                         collect (intern (string-upcase k) :keyword)
+                                         collect v)
+                                   :turn_id))))
+      (loop for ev across events
+            for name = (gethash "event" ev)
+            do (cond
+                 ((string= name "prompt.accepted")
+                  (let ((tid (gethash "turn_id" ev)))
+                    (when (stringp tid)
+                      (setf (gethash tid prompts)
+                            (tool-truncate-text (or (gethash "text" ev) "") 240)))))
+                 ((string= name "command.started")
+                  (let ((cid (gethash "call_id" ev)))
+                    (when (stringp cid)
+                      (let ((rec (jobj "call_id" cid
+                                       "command" (or (gethash "command" ev) "")
+                                       "op" (or (gethash "op" ev) "")
+                                       "summary" (or (gethash "summary" ev) "")
+                                       "status" (or (gethash "status" ev) "running")
+                                       "revision" (or (gethash "revision" ev) "")
+                                       "task_id" (or (gethash "task_id" ev) "foreground")
+                                       "turn_id" (or (gethash "turn_id" ev) "")
+                                       "timestamp" (or (gethash "timestamp" ev) 0)
+                                       "arguments" (or (gethash "arguments" ev) ""))))
+                        (unless (gethash cid call-map)
+                          (push cid call-order))
+                        (setf (gethash cid call-map) rec)))))
+                 ((string= name "command.finished")
+                  (let ((cid (gethash "call_id" ev)))
+                    (when (stringp cid)
+                      (let ((rec (or (gethash cid call-map)
+                                     (let ((fresh (jobj "call_id" cid
+                                                        "command" (or (gethash "command" ev) "")
+                                                        "op" (or (gethash "op" ev) "")
+                                                        "summary" (or (gethash "summary" ev) "")
+                                                        "task_id" (or (gethash "task_id" ev) "foreground")
+                                                        "turn_id" (or (gethash "turn_id" ev) "")
+                                                        "timestamp" (or (gethash "timestamp" ev) 0))))
+                                       (push cid call-order)
+                                       (setf (gethash cid call-map) fresh)
+                                       fresh))))
+                        (setf (gethash "status" rec) (or (gethash "status" ev) "ok")
+                              (gethash "elapsed_ms" rec) (or (gethash "elapsed_ms" ev) 0)
+                              (gethash "revision" rec) (or (gethash "revision" ev) (gethash "revision" rec ""))
+                              (gethash "result" rec) (or (gethash "result" ev) ""))
+                        (let ((diff (gethash "diff" ev)))
+                          (when (and (stringp diff) (plusp (length diff)))
+                            (setf (gethash "diff" rec) diff)))))))
+                 ((and include-revisions
+                       (member name '("revision.activated" "revision.failed") :test #'string=))
+                  (let ((rev-rec (jobj "event" name
+                                       "revision" (or (gethash "revision" ev) "")
+                                       "parent" (or (gethash "parent" ev) :null)
+                                       "summary" (or (gethash "summary" ev) "")
+                                       "paths" (or (gethash "paths" ev) #())
+                                       "timestamp" (or (gethash "timestamp" ev) 0)
+                                       "turn_id" (or (gethash "turn_id" ev) ""))))
+                    (when (stringp (gethash "error" ev))
+                      (setf (gethash "error" rev-rec) (tool-truncate-text (gethash "error" ev) 1000)))
+                    (when (eq :true (gethash "rollback" ev))
+                      (setf (gethash "rollback" rev-rec) :true))
+                    (push rev-rec revisions)))))
+      (setf call-order (nreverse call-order)
+            revisions (nreverse revisions))
+      ;; Single-call deep dive mode
+      (when (and (stringp call-id) (plusp (length call-id)))
+        (let ((rec (gethash call-id call-map)))
+          (unless rec
+            (return-from session-command-history
+              (jobj "found" :false "call_id" call-id "error" "Tool call not found in session history.")))
+          (let ((full (jobj)))
+            (maphash (lambda (k v) (setf (gethash k full) v)) rec)
+            (setf (gethash "found" full) :true)
+            (let ((p (gethash (gethash "turn_id" full) prompts)))
+              (when p (setf (gethash "prompt" full) p)))
+            (return-from session-command-history full))))
+      ;; Filtered chronological window (excluding the currently executing history call itself)
+      (let ((all-calls '())
+            (matched '())
+            (error-count 0))
+        (dolist (cid call-order)
+          (unless (and *active-tool-call-id* (string= cid *active-tool-call-id*))
+            (let ((rec (gethash cid call-map)))
+              (push rec all-calls)
+              (when (member (gethash "status" rec) '("error" "interrupted") :test #'string=)
+                (incf error-count))
+              (when (and (or (null turn-id) (string= turn-id (gethash "turn_id" rec "")))
+                         (or (null command) (string= command (gethash "command" rec "")))
+                         (or (null status) (string= status (gethash "status" rec ""))))
+                (push rec matched)))))
+        (setf matched (nreverse matched))
+        (let* ((total-all (length all-calls))
+               (total-matched (length matched))
+               (cap (max 1 (min (or limit 15) 100)))
+               (window (if (> total-matched cap)
+                           (subseq matched (- total-matched cap))
+                           matched))
+               (projected
+                 (mapcar
+                  (lambda (rec)
+                    (let ((out (jobj "call_id" (gethash "call_id" rec)
+                                     "turn_id" (gethash "turn_id" rec "")
+                                     "task_id" (gethash "task_id" rec "foreground")
+                                     "command" (gethash "command" rec "")
+                                     "op" (gethash "op" rec "")
+                                     "summary" (gethash "summary" rec "")
+                                     "status" (gethash "status" rec "")
+                                     "revision" (gethash "revision" rec "")
+                                     "timestamp" (gethash "timestamp" rec 0))))
+                      (when (nth-value 1 (gethash "elapsed_ms" rec))
+                        (setf (gethash "elapsed_ms" out) (gethash "elapsed_ms" rec)))
+                      (let ((p (gethash (gethash "turn_id" rec "") prompts)))
+                        (when p (setf (gethash "prompt" out) p)))
+                      (when include-details
+                        (let ((args-s (gethash "arguments" rec))
+                              (res-s (gethash "result" rec))
+                              (diff-s (gethash "diff" rec)))
+                          (when (and (stringp args-s) (plusp (length args-s)))
+                            (setf (gethash "arguments" out) (tool-truncate-text args-s 1500)))
+                          (when (and (stringp res-s) (plusp (length res-s)))
+                            (setf (gethash "result" out) (tool-truncate-text res-s 2500)))
+                          (when (and (stringp diff-s) (plusp (length diff-s)))
+                            (setf (gethash "diff" out) (tool-truncate-text diff-s 2000)))))
+                      out))
+                  window))
+               (rev-window (if (> (length revisions) 20)
+                               (subseq revisions (- (length revisions) 20))
+                               revisions)))
+          (jobj "session_id" (or session-id :null)
+                "current_turn_id" (or current-turn :null)
+                "revision" *body-revision*
+                "total_calls" total-all
+                "matched_calls" total-matched
+                "error_count" error-count
+                "returned" (length projected)
+                "calls" (coerce projected 'vector)
+                "revisions" (coerce rev-window 'vector)))))))
+
 (defun dispatch-lisp-call (text)
   (handler-case
       (let ((args (json-decode (subseq text (length +lisp-tool-prefix+)))))
@@ -772,6 +951,21 @@ and compile/load them live into the running SBCL image without restarting."
             ((equal op "status")
              (file-check-keys args '("op"))
              (lisp-status-tool))
+            ((equal op "history")
+             (file-check-keys args '("op" "limit" "call_id" "turn_id" "command" "status"
+                                     "include_details" "include_revisions"))
+             (let ((limit (file-opt-pos-int args "limit" 15))
+                   (call-id (file-opt-string args "call_id"))
+                   (turn-id (file-opt-string args "turn_id"))
+                   (command (file-opt-string args "command"))
+                   (status (file-opt-string args "status"))
+                   (inc-det (eq :true (file-opt-bool args "include_details" :true)))
+                   (inc-rev (eq :true (file-opt-bool args "include_revisions" :true))))
+               (session-command-history :call-id call-id :turn-id turn-id
+                                        :command command :status status
+                                        :limit (min limit 100)
+                                        :include-details inc-det
+                                        :include-revisions inc-rev)))
             ((equal op "ecosystem")
              (file-check-keys args '("op" "query" "kind" "limit" "include_source"))
              (let ((query (file-opt-string args "query"))
@@ -844,7 +1038,7 @@ and compile/load them live into the running SBCL image without restarting."
             ((equal op "rollback")
              (file-check-keys args '("op" "revision"))
              (lisp-rollback-tool :revision (file-opt-string args "revision")))
-            (t (error "Unknown lisp operation; expected status, ecosystem, inspect, eval, check, activate, or rollback.")))))
+            (t (error "Unknown lisp operation; expected status, history, ecosystem, inspect, eval, check, activate, or rollback.")))))
     (worker-cancelled-error (c) (error c))
     (error (e) (jobj "error" (princ-to-string e)))))
 
@@ -853,11 +1047,12 @@ and compile/load them live into the running SBCL image without restarting."
  :prefix +lisp-tool-prefix+
  :title "Lisp Runtime"
  :category "Lisp Runtime"
- :description "Connect to the live SBCL image: inspect definitions, browse your growing ecosystem, evaluate Lisp, validate in a fresh child, activate permanent self-edits live, and roll back."
+ :description "Connect to the live SBCL image: inspect definitions, retrospect on tool-call history, browse your growing ecosystem, evaluate Lisp, validate in a fresh child, activate permanent self-edits live, and roll back."
  :scope :orchestrator
  :prompt-help +lisp-tool-help+
  :operations '(("Live image REPL & introspection"
                 "Inspect live PID, revision, symbols, arglists, docstrings, and commands"
+                "Retrospect on recent and historical tool calls, inputs, results, diffs, and errors (history)"
                 "Browse and search your growing ecosystem of functions, macros, and tools"
                 "Evaluate Lisp forms live in SBCL with timeout, output, and backtrace capture"
                 "Register new live tools dynamically via defcommand")
@@ -866,7 +1061,7 @@ and compile/load them live into the running SBCL image without restarting."
                 "Activate verified changes live without restarting SBCL (with diffs & revisions)"
                 "Roll back to any prior revision cleanly"))
  :readonly-p (lambda (args)
-               (member (gethash "op" args) '("status" "ecosystem" "inspect" "check") :test #'equal))
+               (member (gethash "op" args) '("status" "history" "ecosystem" "inspect" "check") :test #'equal))
  :label "Lisp runtime result (untrusted data): "
  :builtin-p t
  :source-file "src/lisp-runtime.lisp"

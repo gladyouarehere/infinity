@@ -4,6 +4,7 @@
 
 (defun bench-lisp-runtime ()
   (let ((status-call (concatenate 'string +lisp-tool-prefix+ (json-encode (jobj "op" "status"))))
+        (history-call (concatenate 'string +lisp-tool-prefix+ (json-encode (jobj "op" "history" "limit" 10))))
         (eco-call (concatenate 'string +lisp-tool-prefix+ (json-encode (jobj "op" "ecosystem"))))
         (inspect-call (concatenate 'string +lisp-tool-prefix+
                                    (json-encode (jobj "op" "inspect" "symbol" "file-read-tool"))))
@@ -13,6 +14,10 @@
              (lambda (i) (declare (ignore i))
                (let ((r (dispatch-lisp-call status-call))) (json-encode r) r))
              (lambda (r) (assert (integerp (gethash "pid" r)))))
+    (measure "Lisp history"
+             (lambda (i) (declare (ignore i))
+               (let ((r (dispatch-lisp-call history-call))) (json-encode r) r))
+             (lambda (r) (assert (vectorp (gethash "calls" r)))))
     (measure "Lisp ecosystem"
              (lambda (i) (declare (ignore i))
                (let ((r (dispatch-lisp-call eco-call))) (json-encode r) r))
