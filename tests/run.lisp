@@ -19,8 +19,10 @@
 (handler-case
     (progn
       (load (merge-pathnames "../src/load.lisp" *tests-directory*))
-      (let ((suites '("file-pattern" "file-walk" "file-search" "file-edit" "file-tools" "executable-tools"
-                      "decision" "json" "journal" "provider" "body" "http" "web")))
+      (let ((suites '("file-pattern" "file-walk" "file-search" "file-edit" "file-ops" "file-tools"
+                      "git-tools" "executable-tools" "process-tools" "lisp-runtime"
+                      "decision" "json" "journal" "provider" "cli-transports" "body" "http"
+                      "benchmark" "web")))
         (dolist (name suites)
           (load (merge-pathnames (concatenate 'string name ".lisp") *tests-directory*)))
         (dolist (name (or (uiop:command-line-arguments) suites))

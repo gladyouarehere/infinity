@@ -1,7 +1,8 @@
 (in-package #:cl-user)
 
 ;; POSIX primitives are used for exact native paths, mkstemp and rename(2).
-(require :sb-posix)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
 
 (defparameter *file-edit-preview-lines* 50)
 (defparameter *file-edit-preview-chars* 400)
@@ -180,6 +181,8 @@ Return (values matches changed-lines eol final-newline output-bytes source-bytes
                    (unless (and next (= next 10))
                      (error "Unsupported bare carriage return in file."))
                    (incf input-bytes)
+                   (when (> input-bytes *file-edit-max-input-bytes*)
+                     (error "File exceeds the input size limit."))
                    (vector-push-extend next source)
                    (note-ending :crlf)
                    (flush :crlf)))
@@ -198,10 +201,11 @@ Return (values matches changed-lines eol final-newline output-bytes source-bytes
 
 (defun file-edit-canonical-name (namestring)
   "Stable pathname for serialization; our own rename does not change it."
-  (handler-case
-      (sb-ext:native-namestring (truename namestring))
-    (error ()
-      (sb-ext:native-namestring (sb-ext:parse-native-namestring namestring)))))
+  (let ((parsed (sb-ext:parse-native-namestring namestring)))
+    (handler-case
+        (sb-ext:native-namestring (truename parsed))
+      (error ()
+        (sb-ext:native-namestring parsed)))))
 
 (defun file-edit-file-mutex (key)
   (sb-thread:with-mutex (*file-edit-mutex-table-lock*)
@@ -312,7 +316,10 @@ Return (values matches changed-lines eol final-newline output-bytes source-bytes
                        (unless (and next (= next 10))
                          (error "Unsupported bare carriage return in file."))
                        (flush)))
-                    (t (vector-push-extend byte line)))
+                    (t
+                     (when (>= (fill-pointer line) *file-edit-max-line-bytes*)
+                       (error "Line exceeds the size limit."))
+                     (vector-push-extend byte line)))
               (when (> lineno to)
                 (setf truncated t)
                 (return)))
@@ -426,15 +433,17 @@ Return (values matches changed-lines eol final-newline output-bytes source-bytes
                  (let ((rebased (not (file-edit-same-bytes-p source
                                                              (file-edit-preview-source preview)))))
                    (if (zerop matches)
-                       (progn (delete-file tmp) (setf tmp nil))
+                       (progn (sb-posix:unlink tmp) (setf tmp nil))
                        (progn
                          (sb-posix:chmod tmp mode)
+                         (note-agent-lisp-write namestring)
                          ;; Native rename(2) is atomic and does no pathname merging.
                          (sb-posix:rename tmp namestring)
+                         (note-agent-lisp-write namestring)
                          (setf tmp nil)))
                    (values matches changed eol final rebased))))
           ;; Only a path returned by mkstemp is ever removed here.
-          (when tmp (ignore-errors (delete-file tmp))))))))
+          (when tmp (ignore-errors (sb-posix:unlink tmp))))))))
 
 (defun file-edit-apply (namestring preview matcher replacement log)
   "Serialize one target, then replace it atomically via a restrictive sibling temporary."

@@ -208,14 +208,119 @@
         (stop-http-server server)
         (close-session session)))))
 
+(defun run-web-observability-and-stop-tests ()
+  (with-temp-dir (dir)
+    (let* ((session (open-session dir))
+           (queue (make-prompt-queue))
+           (task-ctrl (make-task-controller))
+           (server (start-web-viewer session queue "some/model" :port 0
+                                     :task-controller task-ctrl))
+           (port (http-server-port server)))
+      (unwind-protect
+           (progn
+             ;; 1. Dynamic capabilities endpoint reflects built-in and live custom commands
+             (let ((caps (http-test-request port "/api/capabilities")))
+               (check "GET /api/capabilities returns built-in tools including file, process, and lisp"
+                      (and (search "HTTP/1.1 200 OK" caps)
+                           (search "\"name\":\"file\"" caps)
+                           (search "\"name\":\"process\"" caps)
+                           (search "\"name\":\"lisp\"" caps)
+                           (search "\"pid\":" caps))))
+             ;; 2. Tool call & revision events project cleanly into /api/session and stream over SSE
+             (let* ((started (record-event session "command.started"
+                                           "call_id" "c99" "command" "file" "op" "replace_text"
+                                           "summary" "src/demo.lisp"
+                                           "arguments" "{\"op\":\"replace_text\",\"path\":\"src/demo.lisp\"}"
+                                           "status" "running" "revision" *body-revision*
+                                           "task_id" "foreground" "turn_id" "u1"))
+                    (finished (record-event session "command.finished"
+                                            "call_id" "c99" "command" "file" "op" "replace_text"
+                                            "summary" "src/demo.lisp" "status" "ok"
+                                            "elapsed_ms" 12
+                                            "result" "{\"applied\":true}"
+                                            "diff" "--- a/src/demo.lisp\n+++ b/src/demo.lisp\n-old\n+new\n"
+                                            "revision" *body-revision*
+                                            "task_id" "foreground" "turn_id" "u1"))
+                    (rev-ev (record-event session "revision.activated"
+                                          "revision" "r2" "parent" "r1"
+                                          "summary" "Improved demo"
+                                          "paths" #("src/demo.lisp")
+                                          "pid" (sb-posix:getpid) "rollback" :false))
+                    (snap (web-test-snapshot port))
+                    (events (gethash "events" snap))
+                    (cmd-rows (remove-if-not (lambda (e) (equal "c99" (gethash "call_id" e))) events))
+                    (rev-rows (remove-if-not (lambda (e) (equal "revision.activated" (gethash "event" e))) events)))
+               (declare (ignore started finished rev-ev))
+               (check "command.started and command.finished merge into one visible row preserving arguments, result, and diff"
+                      (and (= 1 (length cmd-rows))
+                           (equal "ok" (gethash "status" (aref cmd-rows 0)))
+                           (search "replace_text" (gethash "arguments" (aref cmd-rows 0)))
+                           (search "\"applied\":true" (gethash "result" (aref cmd-rows 0)))
+                           (search "+new" (gethash "diff" (aref cmd-rows 0)))))
+               (check "revision.activated appears in session snapshot alongside live PID"
+                      (and (= 1 (length rev-rows))
+                           (equal "r2" (gethash "revision" (aref rev-rows 0)))
+                           (eql (sb-posix:getpid) (gethash "pid" snap)))))
+             ;; 3. POST /api/tasks/stop rejects cross-origin and cancels an active foreground turn
+             (check "POST /api/tasks/stop rejects cross-origin requests"
+                    (search "HTTP/1.1 403 Forbidden"
+                            (http-test-request port "/api/tasks/stop" :method "POST"
+                                               :origin "http://evil.example")))
+             (let* ((entered (sb-thread:make-semaphore))
+                    (prompt (accept-prompt session "some/model" "long running task"))
+                    (worker
+                      (sb-thread:make-thread
+                       (lambda ()
+                         (let ((*active-task-controller* task-ctrl))
+                           (run-model-step
+                            session prompt
+                            (lambda (request emit)
+                              (declare (ignore request emit))
+                              (sb-thread:signal-semaphore entered)
+                              (loop until (worker-cancelled-p *worker-cancellation*)
+                                    do (sleep 0.01))
+                              (worker-cancelled-fail))
+                            (constantly nil))))
+                       :name "test-stop-turn")))
+               (check "Foreground turn starts and exposes active_task in /api/session"
+                      (and (sb-thread:wait-on-semaphore entered :timeout 3)
+                           (hash-table-p (gethash "active_task" (web-test-snapshot port)))))
+               (let ((stop-res (http-test-request port "/api/tasks/stop" :method "POST"
+                                                  :origin (format nil "http://127.0.0.1:~D" port))))
+                 (sb-thread:join-thread worker :timeout 3)
+                 (let ((cancelled (find-if (lambda (e)
+                                             (and (equal "task.status" (gethash "event" e))
+                                                  (equal "cancelled" (gethash "status" e))
+                                                  (equal (gethash "turn_id" prompt) (gethash "turn_id" e))))
+                                           (session-events session))))
+                   (check "POST /api/tasks/stop cancels the running turn and records cancelled status"
+                          (and (search "HTTP/1.1 200 OK" stop-res)
+                               (search "\"stopped\":true" stop-res)
+                               (not (null cancelled))
+                               (eq :null (gethash "active_task" (web-test-snapshot port)))))))))
+        (stop-http-server server)
+        (close-session session)))))
+
 (defun run-web-tests ()
   (run-web-catalog-test)
   (run-web-lifecycle-projection-tests)
+  (run-web-observability-and-stop-tests)
   (with-temp-dir (dir)
     (let* ((session (open-session dir))
            (queue (make-prompt-queue))
            (server (start-web-viewer session queue "some/model" :port 0
-                                     :load-models (lambda () (vector (jobj "id" "worker" "efforts" #("low"))))))
+                                     :load-models (lambda () (vector (jobj "id" "worker" "efforts" #("low"))))
+                                     :load-routing (lambda (model-id)
+                                                     (jobj "endpoint_count" 2
+                                                           "balanced" (jobj "pricing_available" :true
+                                                                            "prompt_min" 0.05d0 "prompt_max" 0.3d0
+                                                                            "completion_min" 0.2d0 "completion_max" 1.2d0)
+                                                           "price" (jobj "endpoint" (format nil "Cheap:~A" model-id)
+                                                                         "prompt" 0.05d0 "completion" 0.2d0
+                                                                         "throughput" :null "pricing_available" :true)
+                                                           "throughput" (jobj "endpoint" "FastHost"
+                                                                              "prompt" 0.3d0 "completion" 1.2d0
+                                                                              "throughput" 180d0 "pricing_available" :true)))))
            (port (http-server-port server)))
       (unwind-protect
            (let ((response
@@ -254,17 +359,62 @@
              (check "A worker can use a different catalog model and effort"
                     (and (search "HTTP/1.1 202"
                                  (http-test-request port "/api/prompts" :method "POST"
-                                                    :data "{\"text\":\"split\",\"subagent_model\":\"worker\",\"subagent_reasoning\":\"low\"}"
+                                                    :data "{\"text\":\"split\",\"routing\":\"price\",\"subagent_model\":\"worker\",\"subagent_reasoning\":\"low\",\"subagent_routing\":\"throughput\"}"
                                                     :content-type "application/json"))
                          (let ((queued (next-prompt queue)))
                            (and (equal "worker" (gethash "subagent_model" queued))
                                 (equal "low" (gethash "subagent_reasoning" queued))
-                                (equal "some/model" (gethash "model" queued))))))
+                                (equal "some/model" (gethash "model" queued))
+                                (equal "price" (gethash "routing" queued))
+                                (equal "throughput" (gethash "subagent_routing" queued))))))
+             (check "POST rejects an invalid OpenRouter routing option"
+                    (search "HTTP/1.1 400"
+                            (http-test-request port "/api/prompts" :method "POST"
+                                               :data "{\"text\":\"bad\",\"routing\":\"fastest\"}"
+                                               :content-type "application/json")))
+             (check "GET /api/models/routing returns routing options for a valid OpenRouter model ID"
+                    (let ((res (http-test-request port "/api/models/routing?model=deepseek%2Fdeepseek-v4")))
+                      (and (search "HTTP/1.1 200 OK" res)
+                           (search "Cheap:deepseek/deepseek-v4" res)
+                           (search "FastHost" res))))
+             (check "GET /api/models/routing rejects invalid model IDs"
+                    (search "HTTP/1.1 400"
+                            (http-test-request port "/api/models/routing?model=..%2Fetc%2Fpasswd")))
+             (check "Model preferences persist per-model routing, reasoning and recent order to disk"
+                    (let* ((post-res (http-test-request
+                                      port "/api/model-prefs" :method "POST"
+                                      :data "{\"models\":{\"openrouter/deepseek/v4\":{\"routing\":\"price\",\"reasoning\":\"max\"}},\"recent\":[\"openrouter/deepseek/v4\"]}"
+                                      :content-type "application/json"))
+                           (get-res (http-test-request port "/api/model-prefs")))
+                      (and (search "HTTP/1.1 200 OK" post-res)
+                           (search "HTTP/1.1 200 OK" get-res)
+                           (search "\"routing\":\"price\"" get-res)
+                           (search "\"reasoning\":\"max\"" get-res)
+                           (search "openrouter/deepseek/v4" get-res)
+                           (probe-file (merge-pathnames "model-prefs.json" dir)))))
              (check "POST rejects a text/plain request that mentions application/json"
                     (search "HTTP/1.1 415"
                             (http-test-request port "/api/prompts" :method "POST"
                                                :data "{\"text\":\"not queued\"}"
                                                :content-type "text/plain; x=application/json")))
+             (check "POST rejects whitespace-only prompts"
+                    (search "HTTP/1.1 400 Bad Request"
+                            (http-test-request port "/api/prompts" :method "POST"
+                                               :data "{\"text\":\"\\n\\t \"}"
+                                               :content-type "application/json")))
+             (check "POST rejects cross-origin browser requests"
+                    (search "HTTP/1.1 403 Forbidden"
+                            (http-test-request port "/api/prompts" :method "POST"
+                                               :data "{\"text\":\"csrf\"}"
+                                               :content-type "application/json"
+                                               :origin "http://evil.example")))
+             (check "POST accepts same-origin loopback browser requests"
+                    (and (search "HTTP/1.1 202 Accepted"
+                                 (http-test-request port "/api/prompts" :method "POST"
+                                                    :data "{\"text\":\"same origin\"}"
+                                                    :content-type "application/json"
+                                                    :origin (format nil "http://127.0.0.1:~D" port)))
+                         (equal "same origin" (gethash "text" (next-prompt queue)))))
              (check "The local UI rejects requests for a non-loopback host"
                     (search "HTTP/1.1 400"
                             (http-test-request port "/api/session" :host "example.test")))

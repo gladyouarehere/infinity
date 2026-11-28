@@ -11,10 +11,11 @@
     --muted: color-mix(in srgb, CanvasText 68%, Canvas);
     --line: color-mix(in srgb, CanvasText 24%, Canvas);
     --tint: color-mix(in srgb, CanvasText 8%, Canvas);
+    --accent: light-dark(#4652ae, #acb5ff);
   }
   body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto .75rem; max-width: 50rem; padding: 0 1rem; }
   .topbar { position: sticky; top: 0; z-index: 2; background: Canvas; border-bottom: 1px solid var(--line); }
-  .page-tabs { display: flex; gap: 1rem; padding: .75rem .25rem .25rem; }
+  .page-tabs { display: flex; gap: 1rem; padding: .25rem; }
   #findbar { display: flex; align-items: center; gap: .5rem; padding: .2rem .5rem .6rem; }
   #findbar[hidden] { display: none; }
   #find-input { flex: 1; min-width: 0; font: inherit; color: CanvasText; background: var(--tint); border: 1px solid var(--line); border-radius: .5rem; padding: .3rem .6rem; }
@@ -32,18 +33,64 @@
   #find-close:hover { color: CanvasText; background: var(--tint); }
   mark { background: color-mix(in srgb, CanvasText 30%, Canvas); border-radius: .15em; }
   mark.find-current { background: Highlight; color: HighlightText; }
-  .page-tabs button { font: inherit; color: var(--muted); padding: .6rem .2rem; background: transparent; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
+  .page-tabs button { font: inherit; color: var(--muted); padding: .35rem .2rem .45rem; background: transparent; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
   .page-tabs button[aria-selected="true"] { color: CanvasText; border-bottom-color: currentColor; }
-  #tools-page { --accent: light-dark(#4652ae, #acb5ff); padding-block: 2rem; }
-  #tools-page h1 { margin: 0 0 1.25rem; font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -.055em; line-height: 1.1; }
-  .tool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1rem; align-items: start; }
-  .tool-grid section { border: 1px solid var(--line); border-radius: 1rem; overflow: hidden; }
-  .tool-grid h2 { margin: 0; padding: .85rem 1.15rem; font-size: 1.15rem; background: color-mix(in srgb, var(--accent) 10%, Canvas); }
-  .tool-grid h3 { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin: 1rem 1.15rem .4rem; font-size: .95rem; }
-  .tool-grid small { padding: .12rem .5rem; border-radius: 2rem; color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, Canvas); font-size: .72rem; font-weight: 600; }
-  .tool-grid ul { margin: 0 1.15rem 1.1rem; padding-inline-start: 1.1rem; font-size: .9rem; }
-  .tool-grid li { padding-block: .16rem; }
-  .tool-grid li::marker { color: var(--accent); }
+  #tools-page { padding-block: 1.75rem 2.5rem; }
+  #tools-page h1 { margin: 0 0 .35rem; font-size: clamp(1.65rem, 3.2vw, 2.15rem); letter-spacing: -.035em; line-height: 1.15; }
+  .tool-subtitle { margin: 0; color: var(--muted); font-size: .92rem; }
+  .tools-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.4rem; }
+  .tools-meta { display: flex; flex-wrap: wrap; gap: .4rem; font-size: .78rem; font-family: ui-monospace, monospace; color: var(--muted); }
+  .tools-meta span { padding: .18rem .55rem; border-radius: 2rem; border: 1px solid var(--line); background: var(--tint); }
+  .tool-grid { display: grid; gap: 1rem; }
+  .tool-card { border: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); border-radius: .9rem; background: color-mix(in srgb, CanvasText 2.5%, Canvas); overflow: hidden; }
+  .tool-card.is-custom { border-color: color-mix(in srgb, var(--accent) 45%, Canvas); }
+  .tool-card-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .75rem 1.15rem; background: color-mix(in srgb, var(--accent) 8%, Canvas); border-bottom: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); }
+  .tool-card-title { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
+  .tool-card-head h2 { margin: 0; font-size: 1.02rem; font-weight: 650; letter-spacing: -.01em; }
+  .tool-card-badges { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .tool-tag { padding: .1rem .45rem; border-radius: .35rem; font-size: .76rem; color: var(--muted); background: color-mix(in srgb, CanvasText 7%, Canvas); }
+  .tool-scope { padding: .16rem .6rem; border-radius: 2rem; border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, Canvas); font-size: .74rem; font-weight: 600; }
+  .tool-badge-custom { padding: .16rem .55rem; border-radius: 2rem; background: var(--accent); color: Canvas; font-size: .72rem; font-weight: 650; }
+  .tool-card-desc { margin: 0; padding: .7rem 1.15rem 0; color: var(--muted); font-size: .88rem; }
+  .tool-card-foot { padding: .5rem 1.15rem .75rem; border-top: 1px solid color-mix(in srgb, CanvasText 8%, Canvas); font-size: .75rem; font-family: ui-monospace, monospace; color: var(--muted); display: flex; gap: .75rem; flex-wrap: wrap; }
+  .tool-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1.15rem 1.75rem; padding: 1rem 1.15rem 1.1rem; }
+  .tool-group h3 { margin: 0 0 .45rem; font-size: .78rem; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  .tool-group ul { margin: 0; padding-inline-start: 1.05rem; font-size: .92rem; line-height: 1.55; }
+  .tool-group li { padding-block: .12rem; }
+  .tool-group li::marker { color: var(--accent); }
+  /* Inline tool-call and live revision rows in chat timeline */
+  .tool-call-row, .revision-row { position: relative; }
+  .tool-call, .revision-card {
+    border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas);
+    border-radius: .7rem;
+    background: color-mix(in srgb, CanvasText 3%, Canvas);
+    overflow: hidden;
+    font-size: .86rem;
+  }
+  .revision-card.is-ok { border-color: color-mix(in srgb, #2e9e5b 45%, Canvas); background: color-mix(in srgb, #2e9e5b 7%, Canvas); }
+  .revision-card.is-error { border-color: color-mix(in srgb, #d44343 50%, Canvas); background: color-mix(in srgb, #d44343 7%, Canvas); }
+  .tool-call > summary, .revision-card > summary {
+    display: flex; align-items: center; gap: .5rem; flex-wrap: wrap;
+    padding: .42rem .75rem; cursor: pointer; list-style: none; user-select: none;
+  }
+  .tool-call > summary::-webkit-details-marker, .revision-card > summary::-webkit-details-marker { display: none; }
+  .tool-call > summary:hover, .revision-card > summary:hover { background: color-mix(in srgb, CanvasText 5%, transparent); }
+  .tool-dot { width: .52rem; height: .52rem; border-radius: 50%; flex: none; background: var(--muted); }
+  .tool-dot.running { background: var(--accent); animation: tool-pulse 1.1s ease-in-out infinite; }
+  .tool-dot.ok { background: #2e9e5b; }
+  .tool-dot.error, .tool-dot.interrupted { background: #d44343; }
+  @keyframes tool-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .tool-call-cmd { font-family: ui-monospace, monospace; font-weight: 650; font-size: .8rem; padding: .08rem .4rem; border-radius: .35rem; background: color-mix(in srgb, CanvasText 8%, Canvas); }
+  .tool-call-author { font-size: .74rem; color: var(--muted); font-weight: 600; }
+  .tool-call-summary { color: var(--muted); font-family: ui-monospace, monospace; font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 10rem; min-width: 0; }
+  .tool-call-meta { margin-inline-start: auto; display: flex; align-items: center; gap: .45rem; font-size: .74rem; font-family: ui-monospace, monospace; color: var(--muted); white-space: nowrap; }
+  .tool-call-body { border-top: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); padding: .6rem .75rem; display: grid; gap: .55rem; }
+  .tool-section-label { font-size: .72rem; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 .2rem; }
+  .tool-pre { margin: 0; padding: .5rem .6rem; border-radius: .45rem; background: color-mix(in srgb, CanvasText 6%, Canvas); font: .78rem/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; overflow: auto; }
+  .diff-line { display: block; }
+  .diff-add { color: light-dark(#15703a, #72e09d); }
+  .diff-del { color: light-dark(#b42318, #ff8f87); }
+  .diff-hunk { color: var(--accent); font-weight: 600; }
   #composer { position: sticky; bottom: .5rem; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .6rem; align-items: center; margin-top: 1.5rem; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: 1rem; background: Canvas; box-shadow: 0 4px 18px #0002; }
   .jump { width: 2.75rem; height: 2.75rem; padding: 0; border-radius: 50%; border: 1px solid var(--line); color: CanvasText; background: var(--tint); cursor: pointer; }
   .jump svg { width: 24px; height: 24px; vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -121,26 +168,724 @@
   .message-markdown blockquote { margin-inline: 0; padding-left: .75rem; border-left: 2px solid var(--line); }
   .message-markdown table { border-collapse: collapse; }
   .message-markdown th, .message-markdown td { border: 1px solid var(--line); padding: .25rem .5rem; }
-  .pickers { grid-row: 1; display: flex; gap: .5rem; align-items: flex-start; font-size: .8rem; }
-  .role-picker { min-width: 0; max-width: 100%; }
-  .role-picker summary { width: fit-content; cursor: pointer; color: var(--muted); border-radius: 1rem; padding: .25rem .65rem; background: var(--tint); }
-  .role-picker summary { white-space: nowrap; }
-  .picker-sheet { position: absolute; bottom: calc(100% + .5rem); inset-inline: 0; z-index: 1; padding: .8rem; background: Canvas; border: 1px solid var(--line); border-radius: .8rem; box-shadow: 0 4px 18px #0002; }
-  .role-tabs { display: flex; gap: .25rem; margin: .125rem 0 .25rem; }
-  .role-tabs button {
+  .pickers-slot { grid-row: 1; grid-column: 1; min-width: 0; }
+  .pickers { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; min-width: 0; font-size: .8rem; }
+  .pickers-down .palette-sheet {
+    top: calc(100% + .45rem);
+    bottom: auto;
+    animation-name: palette-sheet-down;
+  }
+  @keyframes palette-sheet-down {
+    from { opacity: 0; transform: translateY(-4px) scale(.99); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  /* Benchmark tab */
+  #benchmark-page { padding-block: 1.5rem 3rem; display: grid; gap: 1.5rem; }
+  #benchmark-page[hidden] { display: none; }
+  #benchmark-page h1 { margin: 0; font-size: clamp(1.5rem, 3vw, 1.9rem); letter-spacing: -.03em; line-height: 1.2; }
+  .bench-bar {
+    position: relative;
+    display: grid;
+    gap: .75rem;
+    padding: .8rem .9rem;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    background: Canvas;
+  }
+  .bench-bar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem;
+  }
+  .bench-bar-row select,
+  .bench-bar-row input {
+    width: auto;
+    font: inherit;
+    font-size: .86rem;
+    color: CanvasText;
+    background: color-mix(in srgb, CanvasText 4%, Canvas);
+    border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas);
+    border-radius: .55rem;
+    padding: .34rem .6rem;
+  }
+  #bench-suite-select { font-weight: 550; }
+  .bench-options { display: contents; }
+  .bench-spacer { flex: 1; min-width: .5rem; }
+  .bench-agents-rows {
+    display: grid;
+    gap: .48rem;
+    padding-top: .65rem;
+    border-top: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+  }
+  .bench-agents-rows[hidden] { display: none; }
+  .bench-role-row {
+    display: grid;
+    grid-template-columns: 6.2rem minmax(0, 1fr);
+    align-items: center;
+    gap: .35rem .65rem;
+  }
+  .bench-role-label {
+    font-size: .8rem;
+    font-weight: 550;
+    color: var(--muted);
+    user-select: none;
+  }
+  .bench-role-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .42rem;
+    min-width: 0;
+    font-size: .8rem;
+  }
+  .bench-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: .38rem;
+    max-width: 100%;
+    white-space: nowrap;
+    cursor: pointer;
     font: inherit;
     color: var(--muted);
-    background: transparent;
-    border: 1px solid var(--line);
-    border-radius: .375rem;
-    padding: .125rem .5rem;
+    border: 1px solid color-mix(in srgb, CanvasText 12%, Canvas);
+    border-radius: 999px;
+    padding: .28rem .65rem .28rem .72rem;
+    background: color-mix(in srgb, CanvasText 5%, Canvas);
+    transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+  }
+  .bench-pill-btn:hover {
+    color: CanvasText;
+    background: color-mix(in srgb, CanvasText 9%, Canvas);
+    border-color: color-mix(in srgb, CanvasText 24%, Canvas);
+  }
+  .bench-pill-btn[aria-expanded="true"] {
+    color: CanvasText;
+    background: color-mix(in srgb, var(--accent) 14%, Canvas);
+    border-color: color-mix(in srgb, var(--accent) 52%, Canvas);
+  }
+  .bench-pill-btn[aria-expanded="true"] .palette-chevron { transform: rotate(180deg); }
+  .bench-pill-btn[hidden] { display: none; }
+  .bench-sheet-host { height: 0; }
+  .bench-sheet-host .palette-picker > summary { display: none; }
+  @media (max-width: 560px) {
+    .bench-role-row { grid-template-columns: 1fr; gap: .25rem; }
+  }
+  .bench-run-btn {
+    font: inherit;
+    font-size: .88rem;
+    font-weight: 550;
+    color: Canvas;
+    background: CanvasText;
+    border: 0;
+    border-radius: 999px;
+    padding: .38rem 1rem;
     cursor: pointer;
   }
-  .role-tabs button:hover { background: var(--tint); }
-  .role-tabs button[aria-selected="true"] {
-    color: CanvasText;
+  .bench-run-btn:hover:not(:disabled) { opacity: .85; }
+  .bench-run-btn:disabled { opacity: .45; cursor: default; }
+  .bench-link-btn {
+    font: inherit;
+    font-size: .8rem;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-radius: .4rem;
+    padding: .22rem .5rem;
+    cursor: pointer;
+  }
+  .bench-link-btn:hover:not(:disabled) { color: CanvasText; background: var(--tint); }
+  .bench-link-btn:disabled { opacity: .4; cursor: default; }
+  .bench-link-btn.danger { color: light-dark(#b42318, #fda29b); }
+  .bench-link-btn.danger:hover:not(:disabled) { background: light-dark(#b4231814, #fda29b1a); }
+  .bench-stop-btn {
+    font: inherit;
+    font-size: .84rem;
+    font-weight: 550;
+    color: light-dark(#b42318, #fda29b);
+    background: transparent;
+    border: 1px solid light-dark(#b4231844, #fda29b44);
+    border-radius: 999px;
+    padding: .32rem .85rem;
+    cursor: pointer;
+  }
+  .bench-stop-btn:hover { background: light-dark(#b4231814, #fda29b1a); }
+  .bench-warn {
+    margin: 0;
+    font-size: .82rem;
+    color: light-dark(#9a5508, #f5b962);
+  }
+  .bench-warn:empty { display: none; }
+  .bench-error { margin: 0; color: light-dark(#b42318, #fda29b); font-size: .84rem; }
+  .bench-error:empty { display: none; }
+  .bench-progress-wrap { display: grid; gap: .3rem; }
+  .bench-progress-bar {
+    height: 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, CanvasText 10%, Canvas);
+    overflow: hidden;
+  }
+  .bench-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width .25s ease;
+  }
+  .bench-progress-text { font-size: .78rem; color: var(--muted); }
+  .bench-runs-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    margin-bottom: .4rem;
+  }
+  .bench-runs-head h2 { margin: 0; font-size: .95rem; font-weight: 600; color: var(--muted); }
+  .bench-runs-tools { display: flex; align-items: center; gap: .4rem; }
+  .bench-runs-head select {
+    width: auto;
+    font: inherit;
+    font-size: .8rem;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid color-mix(in srgb, CanvasText 15%, Canvas);
+    border-radius: .45rem;
+    padding: .2rem .45rem;
+  }
+  .bench-trash-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .3rem;
+    min-width: 28px;
+    height: 28px;
+    padding: 0 .35rem;
+    font: inherit;
+    font-size: .78rem;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-radius: .4rem;
+    cursor: pointer;
+    transition: color .12s ease, background-color .12s ease, opacity .12s ease;
+  }
+  .bench-trash-btn svg {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.85;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+  .bench-trash-btn:hover:not(:disabled),
+  .bench-trash-btn.is-confirm {
+    color: light-dark(#b42318, #fda29b);
+    background: light-dark(#b4231814, #fda29b1a);
+  }
+  .bench-trash-btn:disabled { opacity: .35; cursor: default; }
+  .bench-trash-btn[hidden] { display: none; }
+  .bench-run-row .bench-trash-btn { opacity: .42; }
+  .bench-run-row:hover .bench-trash-btn,
+  .bench-run-row:focus-within .bench-trash-btn,
+  .bench-run-row.is-selected .bench-trash-btn { opacity: 1; }
+  .bench-runs-list {
+    border-top: 1px solid color-mix(in srgb, CanvasText 12%, Canvas);
+  }
+  .bench-run-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: .25rem 1rem;
+    padding: .55rem .45rem;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+    cursor: pointer;
+    border-radius: .35rem;
+  }
+  .bench-run-row:hover { background: color-mix(in srgb, CanvasText 4%, Canvas); }
+  .bench-run-row.is-selected { background: color-mix(in srgb, var(--accent) 8%, Canvas); }
+  .bench-run-left {
+    display: flex;
+    align-items: baseline;
+    gap: .5rem;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .bench-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; align-self: center; }
+  .bench-dot.completed { background: light-dark(#1c7c4a, #6ee7a8); }
+  .bench-dot.running { background: var(--accent); }
+  .bench-dot.failed { background: light-dark(#b42318, #fda29b); }
+  .bench-dot.stopped, .bench-dot.interrupted { background: light-dark(#b4690e, #f5b962); }
+  .bench-run-name { font-weight: 550; font-size: .92rem; }
+  .bench-run-agents { font-size: .8rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+  .bench-run-right {
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+    flex-shrink: 0;
+    font-size: .82rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .bench-run-score { font-family: ui-monospace, monospace; font-weight: 600; color: CanvasText; }
+  .bench-detail {
+    padding: .9rem .85rem 1.05rem;
+    margin-bottom: .35rem;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);
+    background: color-mix(in srgb, CanvasText 2.5%, Canvas);
+    border-radius: 0 0 .65rem .65rem;
+    display: grid;
+    gap: .75rem;
+  }
+  .bench-detail-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: .4rem .8rem;
+  }
+  .bench-detail-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .25rem .85rem;
+    font-size: .8rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .bench-detail-actions { display: flex; align-items: center; gap: .25rem; }
+  .bench-table-wrap { overflow-x: auto; }
+  .bench-table { width: 100%; border-collapse: collapse; font-size: .84rem; }
+  .bench-table th, .bench-table td {
+    text-align: left;
+    padding: .4rem .5rem;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+    vertical-align: top;
+  }
+  .bench-table th { font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .bench-table td.num, .bench-table th.num { text-align: right; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+  .bench-pill {
+    display: inline-block;
+    font-size: .74rem;
+    font-weight: 550;
+    text-transform: capitalize;
+  }
+  .bench-pill.completed { color: light-dark(#1c7c4a, #6ee7a8); }
+  .bench-pill.running { color: var(--accent); }
+  .bench-pill.failed { color: light-dark(#b42318, #fda29b); }
+  .bench-item-details { margin-top: .3rem; }
+  .bench-item-details summary { cursor: pointer; font-size: .78rem; color: var(--muted); }
+  .bench-item-details summary:hover { color: CanvasText; }
+  .bench-pre {
+    margin: .35rem 0 0;
+    padding: .55rem .65rem;
+    border-radius: .45rem;
     background: var(--tint);
-    border-color: CanvasText;
+    font-family: ui-monospace, monospace;
+    font-size: .75rem;
+    line-height: 1.45;
+    overflow-x: auto;
+    max-height: 20rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .bench-checks { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .22rem; font-family: ui-monospace, monospace; font-size: .72rem; }
+  .bench-checks .pass { color: light-dark(#1c7c4a, #6ee7a8); }
+  .bench-checks .fail { color: light-dark(#b42318, #fda29b); }
+  .bench-empty { margin: 0; padding: 1.5rem .5rem; color: var(--muted); font-size: .88rem; }
+  /* Reusable command-palette picker primitives (documented in web/PICKER-DESIGN.md). */
+  .palette-picker { min-width: 0; max-width: 100%; }
+  .palette-picker > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: .38rem;
+    max-width: 100%;
+    list-style: none;
+    white-space: nowrap;
+    cursor: pointer;
+    color: var(--muted);
+    border: 1px solid color-mix(in srgb, CanvasText 12%, Canvas);
+    border-radius: 999px;
+    padding: .28rem .65rem .28rem .72rem;
+    background: color-mix(in srgb, CanvasText 5%, Canvas);
+    transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+  }
+  .palette-picker > summary::-webkit-details-marker { display: none; }
+  .palette-picker > summary:hover,
+  .palette-picker[open] > summary {
+    color: CanvasText;
+    background: color-mix(in srgb, CanvasText 9%, Canvas);
+    border-color: color-mix(in srgb, CanvasText 24%, Canvas);
+  }
+  .palette-pill-value {
+    min-width: 0;
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: CanvasText;
+    font-weight: 500;
+  }
+  .palette-pill-sep { opacity: .45; }
+  .palette-chevron {
+    flex-shrink: 0;
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: .72;
+    transition: transform .16s ease;
+  }
+  .palette-picker[open] > summary .palette-chevron { transform: rotate(180deg); }
+  .palette-sheet {
+    position: absolute;
+    bottom: calc(100% + .6rem);
+    inset-inline: 0;
+    z-index: 3;
+    overflow: hidden;
+    background: light-dark(#ffffff, #18191e);
+    border: 1px solid color-mix(in srgb, CanvasText 15%, Canvas);
+    border-radius: 1rem;
+    box-shadow: 0 18px 44px light-dark(#0000001f, #00000080), 0 2px 10px light-dark(#00000010, #0000004d);
+    animation: palette-sheet-in .12s ease-out;
+  }
+  @keyframes palette-sheet-in {
+    from { opacity: 0; transform: translateY(4px) scale(.99); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .palette-sheet { animation: none; }
+    .palette-picker > summary, .palette-chevron, .palette-tabs button, .palette-subtabs button, .reasoning-choice { transition: none; }
+  }
+  .palette-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    padding: .6rem .75rem;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+  }
+  .palette-tabs {
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    border-radius: .6rem;
+    background: color-mix(in srgb, CanvasText 7%, Canvas);
+    flex-shrink: 0;
+  }
+  .palette-tabs button {
+    font: inherit;
+    font-size: .88rem;
+    font-weight: 500;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-radius: .42rem;
+    padding: .28rem .68rem;
+    cursor: pointer;
+    transition: background-color .12s ease, color .12s ease, box-shadow .12s ease;
+  }
+  .palette-tabs button:hover { color: CanvasText; }
+  .palette-tabs button[aria-selected="true"] {
+    color: CanvasText;
+    background: light-dark(#ffffff, #272932);
+    box-shadow: 0 1px 3px light-dark(#0000001a, #00000059);
+  }
+  .palette-summary {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-size: .84rem;
+  }
+  .palette-subtabs {
+    display: flex;
+    align-items: center;
+    gap: .15rem;
+    padding: 0 .65rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+    background: color-mix(in srgb, CanvasText 1.5%, transparent);
+  }
+  .palette-subtabs::-webkit-scrollbar { display: none; }
+  .palette-subtabs:empty { display: none; }
+  .palette-subtabs button {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    flex-shrink: 0;
+    font: inherit;
+    font-size: .88rem;
+    font-weight: 500;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    padding: .5rem .65rem .46rem;
+    cursor: pointer;
+    transition: color .12s ease, border-color .12s ease;
+  }
+  .palette-subtabs button:hover { color: CanvasText; }
+  .palette-subtabs button[aria-selected="true"] {
+    color: CanvasText;
+    border-bottom-color: var(--accent);
+  }
+  .palette-subtab-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+  .palette-search {
+    display: flex;
+    align-items: center;
+    gap: .55rem;
+    padding: .58rem .85rem;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+    background: color-mix(in srgb, CanvasText 2.5%, transparent);
+  }
+  .palette-search-icon {
+    flex-shrink: 0;
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .palette-search input {
+    flex: 1;
+    min-width: 0;
+    font: inherit;
+    font-size: .92rem;
+    color: CanvasText;
+    background: transparent;
+    border: 0;
+    padding: .1rem 0;
+    outline: none;
+  }
+  .palette-search input::placeholder { color: var(--muted); opacity: .85; }
+  .palette-search-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.35rem;
+    height: 1.35rem;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    font: inherit;
+    font-size: .9rem;
+    line-height: 1;
+    color: var(--muted);
+    background: color-mix(in srgb, CanvasText 10%, transparent);
+    cursor: pointer;
+  }
+  .palette-search-clear:hover { color: CanvasText; background: color-mix(in srgb, CanvasText 16%, transparent); }
+  .palette-search-clear[hidden] { display: none; }
+  .palette-count {
+    flex-shrink: 0;
+    padding: .12rem .45rem;
+    border-radius: 999px;
+    color: var(--muted);
+    background: color-mix(in srgb, CanvasText 7%, transparent);
+    font-family: ui-monospace, monospace;
+    font-size: .72rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .palette-count:empty { display: none; }
+  .palette-list {
+    position: relative;
+    list-style: none;
+    margin: 0;
+    padding: .35rem;
+    height: min(22.5rem, 44dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, CanvasText 22%, transparent) transparent;
+  }
+  .palette-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    padding: .48rem .65rem;
+    border-radius: .55rem;
+    font-size: .87rem;
+    line-height: 1.35;
+    cursor: pointer;
+    user-select: none;
+  }
+  .palette-option:hover:not(.is-selected) { background: color-mix(in srgb, CanvasText 6%, transparent); }
+  .palette-option.is-selected {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, transparent);
+  }
+  .palette-option-main {
+    display: flex;
+    align-items: center;
+    gap: .48rem;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .palette-option-check {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    color: var(--accent);
+  }
+  .palette-option-check svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.3;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .palette-option-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .palette-option-vendor { color: var(--muted); }
+  .palette-option-name { font-weight: 500; }
+  .palette-option.is-active .palette-option-name { font-weight: 600; color: CanvasText; }
+  .palette-meta {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    font-family: ui-monospace, monospace;
+    font-size: .74rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+  .palette-meta-cost {
+    display: inline-flex;
+    align-items: baseline;
+    gap: .22rem;
+  }
+  .palette-meta-sep { opacity: .45; }
+  .palette-meta-free {
+    padding: .05rem .42rem;
+    border-radius: 999px;
+    font-family: system-ui, sans-serif;
+    font-size: .7rem;
+    font-weight: 600;
+    color: light-dark(#1c7c4a, #6ee7a8);
+    background: light-dark(#1c7c4a14, #6ee7a81c);
+  }
+  .palette-meta-tps {
+    padding: .05rem .38rem;
+    border-radius: .35rem;
+    font-size: .71rem;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .palette-meta-effort {
+    padding: .05rem .42rem;
+    border-radius: 999px;
+    font-size: .7rem;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .palette-empty {
+    padding: 1.5rem .75rem;
+    text-align: center;
+    color: var(--muted);
+    font-size: .85rem;
+  }
+  .palette-section {
+    padding: .42rem .65rem .2rem;
+    font-size: .69rem;
+    font-weight: 600;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+    color: var(--muted);
+    opacity: .8;
+    user-select: none;
+  }
+  .palette-section:first-child { padding-top: .22rem; }
+  .palette-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    padding: .42rem .8rem;
+    border-top: 1px solid color-mix(in srgb, CanvasText 9%, Canvas);
+    background: color-mix(in srgb, CanvasText 2.5%, transparent);
+    color: var(--muted);
+    font-size: .72rem;
+  }
+  .palette-foot-keys { display: inline-flex; align-items: center; gap: .9rem; }
+  .palette-foot-keys span { display: inline-flex; align-items: center; gap: .3rem; }
+  .palette-foot kbd {
+    font-family: ui-monospace, monospace;
+    font-size: .68rem;
+    padding: .06rem .32rem;
+    border-radius: .3rem;
+    border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas);
+    background: color-mix(in srgb, CanvasText 6%, Canvas);
+    color: CanvasText;
+  }
+  .palette-foot-legend { font-family: ui-monospace, monospace; font-size: .7rem; opacity: .85; }
+  .palette-foot-legend:empty { display: none; }
+  .routing-list { outline: none; height: auto; max-height: min(22.5rem, 44dvh); }
+  .palette-meta-unavail {
+    font-family: system-ui, sans-serif;
+    font-size: .73rem;
+    color: var(--muted);
+    opacity: .8;
+  }
+  .palette-picker[hidden] { display: none; }
+  .reasoning-body { padding: .75rem; }
+  .reasoning-choices {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem;
+  }
+  .reasoning-choice {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    font: inherit;
+    font-size: .83rem;
+    font-weight: 500;
+    color: var(--muted);
+    background: color-mix(in srgb, CanvasText 5%, transparent);
+    border: 1px solid color-mix(in srgb, CanvasText 12%, Canvas);
+    border-radius: .6rem;
+    padding: .4rem .72rem;
+    cursor: pointer;
+    transition: background-color .12s ease, border-color .12s ease, color .12s ease;
+  }
+  .reasoning-choice:hover:not(:disabled) {
+    color: CanvasText;
+    background: color-mix(in srgb, CanvasText 9%, transparent);
+    border-color: color-mix(in srgb, CanvasText 24%, Canvas);
+  }
+  .reasoning-choice[aria-checked="true"] {
+    color: CanvasText;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 55%, Canvas);
+  }
+  .reasoning-choice:disabled { opacity: .55; cursor: default; }
+  .reasoning-note { margin: 0; color: var(--muted); font-size: .83rem; }
+  @media (max-width: 560px) {
+    .palette-pill-value { max-width: 8.5rem; }
+    .palette-foot-keys { display: none; }
   }
   select { width: 100%; min-width: 0; font: inherit; }
   .notice { grid-column: 1 / -1; margin: 0; }
@@ -160,9 +905,9 @@
   }
   #resize-composer { position: absolute; inset: -8px .6rem auto; height: 16px; cursor: ns-resize; touch-action: none; }
   #resize-composer:focus-visible { outline: 2px solid CanvasText; border-radius: .5rem; }
+  .composer-actions { grid-column: 1; grid-row: 3; justify-self: start; display: flex; align-items: center; gap: .5rem; }
   #send {
     font: inherit;
-    grid-column: 1; grid-row: 3; justify-self: start;
     color: Canvas; background: CanvasText;
     border: 0; border-radius: 1rem;
     min-height: 2rem; padding: 0 1rem;
@@ -170,6 +915,18 @@
   }
   #send:hover:not(:disabled) { opacity: .85; }
   #send:disabled { opacity: .55; cursor: default; }
+  #stop-turn {
+    font: inherit;
+    color: light-dark(#b42318, #ff8f87);
+    background: color-mix(in srgb, #d44343 12%, Canvas);
+    border: 1px solid color-mix(in srgb, #d44343 40%, Canvas);
+    border-radius: 1rem;
+    min-height: 2rem; padding: 0 .9rem;
+    cursor: pointer;
+  }
+  #stop-turn[hidden] { display: none; }
+  #stop-turn:hover:not(:disabled) { background: color-mix(in srgb, #d44343 20%, Canvas); }
+  #stop-turn:disabled { opacity: .55; cursor: default; }
 </style>
 </head>
 <body>
@@ -178,6 +935,7 @@
   <div class="page-tabs" role="tablist" aria-label="Workspace">
     <button type="button" role="tab" id="chat-tab" aria-controls="chat-page" aria-selected="true">Chat</button>
     <button type="button" role="tab" id="tools-tab" aria-controls="tools-page" aria-selected="false" tabindex="-1">Tools</button>
+    <button type="button" role="tab" id="benchmark-tab" aria-controls="benchmark-page" aria-selected="false" tabindex="-1">Benchmark</button>
   </div>
   <div id="findbar" hidden>
     <input id="find-input" type="search" placeholder="Find in history" autocomplete="off" aria-label="Find in chat history">
@@ -199,43 +957,97 @@
   <ol id="timeline" role="list"></ol>
   <form id="composer">
     <div id="resize-composer" role="separator" tabindex="0" aria-label="Message box height" aria-controls="prompt" aria-valuenow="0"></div>
-    <div class="pickers">
-      <details class="role-picker" name="settings">
-        <summary>Model</summary>
-        <div class="picker-sheet">
-        <div class="role-tabs" role="tablist" aria-label="Model role">
-          <button type="button" role="tab" id="model-orchestrator-tab" aria-controls="model-orchestrator-panel" aria-selected="true">Orchestrator</button>
-          <button type="button" role="tab" id="model-subagents-tab" aria-controls="model-subagents-panel" aria-selected="false" tabindex="-1">Subagents</button>
-        </div>
-        <div role="tabpanel" id="model-orchestrator-panel" aria-labelledby="model-orchestrator-tab">
-          <label class="sr-only" for="model">Orchestrator model</label>
-          <select id="model" disabled><option value="">Configured model</option></select>
-        </div>
-        <div role="tabpanel" id="model-subagents-panel" aria-labelledby="model-subagents-tab" hidden>
-          <label class="sr-only" for="subagent-model">Subagents model</label>
-          <select id="subagent-model" disabled><option value="">Configured model</option></select>
-        </div>
+    <div id="chat-pickers-slot" class="pickers-slot">
+    <div class="pickers" id="agent-pickers">
+      <details class="palette-picker" id="model-picker" name="settings">
+        <summary>
+          <span>Model</span>
+          <span class="palette-pill-sep" aria-hidden="true">·</span>
+          <span id="model-pill-value" class="palette-pill-value">Configured</span>
+          <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="palette-sheet">
+          <div class="palette-head">
+            <div class="palette-tabs" id="model-role-tabs" role="tablist" aria-label="Model role">
+              <button type="button" role="tab" id="model-orchestrator-tab" data-role="orchestrator" aria-controls="model-picker-panel" aria-selected="true">Orchestrator</button>
+              <button type="button" role="tab" id="model-subagents-tab" data-role="subagents" aria-controls="model-picker-panel" aria-selected="false" tabindex="-1">Subagents</button>
+            </div>
+            <span id="model-current-value" class="palette-summary">Configured model</span>
+          </div>
+          <div class="palette-subtabs" id="model-provider-tabs" role="tablist" aria-label="Model provider"></div>
+          <div role="tabpanel" id="model-picker-panel" aria-labelledby="model-orchestrator-tab">
+            <div class="palette-search">
+              <svg class="palette-search-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="model-search" type="text" autocomplete="off" spellcheck="false"
+                     placeholder="Loading models…" disabled
+                     role="combobox" aria-autocomplete="list" aria-expanded="false"
+                     aria-controls="model-listbox" aria-label="Search models">
+              <button type="button" id="model-search-clear" class="palette-search-clear" aria-label="Clear search" hidden>×</button>
+              <span id="model-count" class="palette-count"></span>
+            </div>
+            <ul id="model-listbox" class="palette-list" role="listbox" aria-label="Models"></ul>
+            <div class="palette-foot" aria-hidden="true">
+              <div class="palette-foot-keys">
+                <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+                <span><kbd>↵</kbd> Select</span>
+                <span><kbd>Esc</kbd> Close</span>
+              </div>
+              <span id="model-foot-legend" class="palette-foot-legend"></span>
+            </div>
+          </div>
         </div>
       </details>
-      <details class="role-picker" name="settings">
-        <summary>Reasoning</summary>
-        <div class="picker-sheet">
-        <div class="role-tabs" role="tablist" aria-label="Reasoning role">
-          <button type="button" role="tab" id="reasoning-orchestrator-tab" aria-controls="reasoning-orchestrator-panel" aria-selected="true">Orchestrator</button>
-          <button type="button" role="tab" id="reasoning-subagents-tab" aria-controls="reasoning-subagents-panel" aria-selected="false" tabindex="-1">Subagents</button>
+      <details class="palette-picker" id="routing-picker" name="settings" hidden>
+        <summary>
+          <span>Routing</span>
+          <span class="palette-pill-sep" aria-hidden="true">·</span>
+          <span id="routing-pill-value" class="palette-pill-value">Cheapest</span>
+          <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="palette-sheet">
+          <div class="palette-head">
+            <div class="palette-tabs" id="routing-role-tabs" role="tablist" aria-label="Routing role">
+              <button type="button" role="tab" id="routing-orchestrator-tab" data-role="orchestrator" aria-controls="routing-picker-panel" aria-selected="true">Orchestrator</button>
+              <button type="button" role="tab" id="routing-subagents-tab" data-role="subagents" aria-controls="routing-picker-panel" aria-selected="false" tabindex="-1">Subagents</button>
+            </div>
+            <span id="routing-current-value" class="palette-summary">Balanced</span>
+          </div>
+          <div role="tabpanel" id="routing-picker-panel" aria-labelledby="routing-orchestrator-tab">
+            <ul id="routing-standalone-list" class="palette-list routing-list" role="listbox" tabindex="0" aria-label="OpenRouter routing options"></ul>
+            <div class="palette-foot" aria-hidden="true">
+              <div class="palette-foot-keys">
+                <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+                <span><kbd>↵</kbd> Confirm</span>
+                <span><kbd>Esc</kbd> Close</span>
+              </div>
+              <span id="routing-standalone-legend" class="palette-foot-legend">in / out per 1M</span>
+            </div>
+          </div>
         </div>
-        <div role="tabpanel" id="reasoning-orchestrator-panel" aria-labelledby="reasoning-orchestrator-tab">
-          <label class="sr-only" for="reasoning">Orchestrator reasoning</label>
-          <select id="reasoning" disabled><option value="low">Low</option></select>
-        </div>
-        <div role="tabpanel" id="reasoning-subagents-panel" aria-labelledby="reasoning-subagents-tab" hidden>
-          <label class="sr-only" for="subagent-reasoning">Subagents reasoning</label>
-          <select id="subagent-reasoning" disabled><option value="low">Low</option></select>
-        </div>
+      </details>
+      <details class="palette-picker" id="reasoning-picker" name="settings">
+        <summary>
+          <span>Reasoning</span>
+          <span class="palette-pill-sep" aria-hidden="true">·</span>
+          <span id="reasoning-pill-value" class="palette-pill-value">Low</span>
+          <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="palette-sheet">
+          <div class="palette-head">
+            <div class="palette-tabs" id="reasoning-role-tabs" role="tablist" aria-label="Reasoning role">
+              <button type="button" role="tab" id="reasoning-orchestrator-tab" data-role="orchestrator" aria-controls="reasoning-picker-panel" aria-selected="true">Orchestrator</button>
+              <button type="button" role="tab" id="reasoning-subagents-tab" data-role="subagents" aria-controls="reasoning-picker-panel" aria-selected="false" tabindex="-1">Subagents</button>
+            </div>
+            <span id="reasoning-current-value" class="palette-summary">Low</span>
+          </div>
+          <div role="tabpanel" id="reasoning-picker-panel" class="reasoning-body" aria-labelledby="reasoning-orchestrator-tab">
+            <div id="reasoning-choices" class="reasoning-choices" role="radiogroup" aria-label="Reasoning level"></div>
+          </div>
         </div>
       </details>
     </div>
-    <p id="picker-status" class="notice" role="status">Loading OpenRouter models…</p>
+    </div>
+    <p id="picker-status" class="notice" role="status">Loading models…</p>
     <label class="sr-only" for="prompt">Prompt</label>
     <button id="previous" class="jump" type="button" aria-label="Previous user input" title="Previous user input" disabled>
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 15 7-7 7 7"/></svg>
@@ -244,44 +1056,102 @@
     <button id="next" class="jump" type="button" aria-label="Next user input" title="Next user input" disabled>
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></svg>
     </button>
-    <button id="send" type="submit">Send</button>
+    <div class="composer-actions">
+      <button id="send" type="submit">Send</button>
+      <button id="stop-turn" type="button" hidden>Stop</button>
+    </div>
     <p id="send-error" class="notice" role="alert"></p>
   </form>
   </section>
   <section id="tools-page" role="tabpanel" aria-labelledby="tools-tab" hidden>
-    <h1>Tool library</h1>
-    <div class="tool-grid">
-      <section>
-        <h2>Agents</h2>
-        <h3>Delegation <small>Orchestrator only</small></h3>
-        <ul>
-          <li>Delegate tasks to subagents</li>
-          <li>Collect their reports</li>
-        </ul>
-      </section>
-      <section>
-        <h2>Files</h2>
-        <h3>Browse &amp; search <small>All agents</small></h3>
-        <ul>
-          <li>List directory entries</li>
-          <li>Find paths by name</li>
-          <li>Search file contents</li>
-        </ul>
-        <h3>Edit <small>All agents</small></h3>
-        <ul>
-          <li>Preview line replacements</li>
-          <li>Apply previewed replacements</li>
-        </ul>
-      </section>
-      <section>
-        <h2>Executables</h2>
-        <h3><code>[[executables]]</code> <small>All agents</small></h3>
-        <ul>
-          <li>Find executable files by absolute path</li>
-          <li>Filter paths by substring or regex</li>
-        </ul>
-      </section>
+    <div class="tools-head">
+      <div>
+        <h1>Tool library</h1>
+        <p class="tool-subtitle">Live capabilities registered in the running SBCL image.</p>
+      </div>
+      <div id="tools-meta" class="tools-meta"></div>
     </div>
+    <div id="tools-grid" class="tool-grid"></div>
+  </section>
+  <section id="benchmark-page" role="tabpanel" aria-labelledby="benchmark-tab" hidden>
+    <h1>Benchmarks</h1>
+    <section class="bench-bar" aria-label="Run benchmark">
+      <div class="bench-bar-row">
+        <label class="sr-only" for="bench-suite-select">Suite</label>
+        <select id="bench-suite-select"></select>
+        <div id="bench-options" class="bench-options"></div>
+        <span class="bench-spacer"></span>
+        <button type="button" id="bench-stop-btn" class="bench-stop-btn" hidden>Stop</button>
+        <button type="button" id="bench-run-btn" class="bench-run-btn">Run</button>
+      </div>
+      <div id="bench-agent-box" class="bench-agents-rows">
+        <div class="bench-role-row">
+          <span class="bench-role-label">Orchestrator</span>
+          <div class="bench-role-pills">
+            <button type="button" class="bench-pill-btn" data-bench-picker="model" data-role="orchestrator" aria-expanded="false">
+              <span>Model</span>
+              <span class="palette-pill-sep" aria-hidden="true">·</span>
+              <span id="bench-orch-model" class="palette-pill-value">Configured</span>
+              <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="bench-pill-btn" data-bench-picker="routing" data-role="orchestrator" aria-expanded="false" hidden>
+              <span>Routing</span>
+              <span class="palette-pill-sep" aria-hidden="true">·</span>
+              <span id="bench-orch-routing" class="palette-pill-value">Cheapest</span>
+              <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="bench-pill-btn" data-bench-picker="reasoning" data-role="orchestrator" aria-expanded="false">
+              <span>Reasoning</span>
+              <span class="palette-pill-sep" aria-hidden="true">·</span>
+              <span id="bench-orch-reasoning" class="palette-pill-value">Low</span>
+              <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="bench-role-row">
+          <span class="bench-role-label">Subagents</span>
+          <div class="bench-role-pills">
+            <button type="button" class="bench-pill-btn" data-bench-picker="model" data-role="subagents" aria-expanded="false">
+              <span>Model</span>
+              <span class="palette-pill-sep" aria-hidden="true">·</span>
+              <span id="bench-sub-model" class="palette-pill-value">Configured</span>
+              <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="bench-pill-btn" data-bench-picker="routing" data-role="subagents" aria-expanded="false" hidden>
+              <span>Routing</span>
+              <span class="palette-pill-sep" aria-hidden="true">·</span>
+              <span id="bench-sub-routing" class="palette-pill-value">Cheapest</span>
+              <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="bench-pill-btn" data-bench-picker="reasoning" data-role="subagents" aria-expanded="false">
+              <span>Reasoning</span>
+              <span class="palette-pill-sep" aria-hidden="true">·</span>
+              <span id="bench-sub-reasoning" class="palette-pill-value">Low</span>
+              <svg class="palette-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="benchmark-pickers-slot" class="pickers-slot pickers-down bench-sheet-host"></div>
+      </div>
+      <p id="bench-warn" class="bench-warn"></p>
+      <p id="bench-error" class="bench-error" role="alert"></p>
+    </section>
+
+    <section aria-label="Saved benchmark runs">
+      <div class="bench-runs-head">
+        <h2>Saved runs</h2>
+        <div class="bench-runs-tools">
+          <select id="bench-filter-suite" aria-label="Filter by suite" hidden>
+            <option value="">All suites</option>
+          </select>
+          <button type="button" id="bench-clear-btn" class="bench-trash-btn" aria-label="Clear finished runs" title="Clear finished runs" hidden>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+            <span id="bench-clear-label"></span>
+          </button>
+        </div>
+      </div>
+      <div id="bench-runs-list" class="bench-runs-list"></div>
+    </section>
   </section>
 </main>
 <span id="copy-status" class="sr-only" role="status"></span>
@@ -317,20 +1187,53 @@
     resizePrompt(input.offsetHeight + (event.key === 'ArrowUp' ? 16 : -16));
   };
   const send = document.getElementById('send');
-  const model = document.getElementById('model');
-  const reasoning = document.getElementById('reasoning');
+  const stopTurnBtn = document.getElementById('stop-turn');
+  const toolsMeta = document.getElementById('tools-meta');
+  const toolsGrid = document.getElementById('tools-grid');
+  const model = { value: '', disabled: true };
+  const reasoning = { value: 'low', disabled: true, options: [{ label: 'Low', value: 'low' }] };
+  const routing = { value: 'price' };
   const picker = {
-    orchestrator: { model, reasoning },
+    orchestrator: { model, reasoning, routing },
     subagents: {
-      model: document.getElementById('subagent-model'),
-      reasoning: document.getElementById('subagent-reasoning')
+      model: { value: '', disabled: true },
+      reasoning: { value: 'low', disabled: true, options: [{ label: 'Low', value: 'low' }] },
+      routing: { value: 'price' }
     }
   };
+  const modelPickerDetails = document.getElementById('model-picker');
+  const modelPickerSummary = modelPickerDetails.querySelector('summary');
+  const modelPillValue = document.getElementById('model-pill-value');
+  const modelRoleTabs = document.getElementById('model-role-tabs');
+  const modelProviderTabs = document.getElementById('model-provider-tabs');
+  const modelPickerPanel = document.getElementById('model-picker-panel');
+  const modelCurrentValue = document.getElementById('model-current-value');
+  const modelSearch = document.getElementById('model-search');
+  const modelSearchClear = document.getElementById('model-search-clear');
+  const modelCount = document.getElementById('model-count');
+  const modelList = document.getElementById('model-listbox');
+  const modelFootLegend = document.getElementById('model-foot-legend');
+  const routingPickerDetails = document.getElementById('routing-picker');
+  const routingPickerSummary = routingPickerDetails.querySelector('summary');
+  const routingPillValue = document.getElementById('routing-pill-value');
+  const routingRoleTabs = document.getElementById('routing-role-tabs');
+  const routingPickerPanel = document.getElementById('routing-picker-panel');
+  const routingCurrentValue = document.getElementById('routing-current-value');
+  const routingStandaloneList = document.getElementById('routing-standalone-list');
+  const routingStandaloneLegend = document.getElementById('routing-standalone-legend');
+  const reasoningPickerDetails = document.getElementById('reasoning-picker');
+  const reasoningPickerSummary = reasoningPickerDetails.querySelector('summary');
+  const reasoningPillValue = document.getElementById('reasoning-pill-value');
+  const reasoningRoleTabs = document.getElementById('reasoning-role-tabs');
+  const reasoningPickerPanel = document.getElementById('reasoning-picker-panel');
+  const reasoningCurrentValue = document.getElementById('reasoning-current-value');
+  const reasoningChoices = document.getElementById('reasoning-choices');
   const pickerStatus = document.getElementById('picker-status');
   const sendError = document.getElementById('send-error');
   const previous = document.getElementById('previous');
   const next = document.getElementById('next');
   const bottom = document.getElementById('bottom');
+  const topbar = document.querySelector('.topbar');
   const prompts = timeline.getElementsByClassName('message-user');
   let selectedPrompt = null;
   function markSelectedPrompt() {
@@ -347,10 +1250,11 @@
       return prompts[Array.prototype.indexOf.call(prompts, selectedPrompt) + direction];
     if (bottom.hidden) return direction < 0 ? prompts[prompts.length - 1] : null;
     // Find the prompt on either side of the sticky header without scanning the transcript.
+    const cutoff = topbar.offsetHeight + 4;
     let lo = 0, hi = prompts.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (prompts[mid].getBoundingClientRect().top < 48) lo = mid + 1;
+      if (prompts[mid].getBoundingClientRect().top < cutoff) lo = mid + 1;
       else hi = mid;
     }
     return prompts[direction < 0 ? lo - 1 : lo];
@@ -379,7 +1283,6 @@
   };
   window.addEventListener('scroll', updateNavigation, { passive: true });
   new ResizeObserver(updateNavigation).observe(document.body);
-  const topbar = document.querySelector('.topbar');
   function setTopbarVar() {
     document.documentElement.style.setProperty('--topbar-h', `${topbar.offsetHeight}px`);
   }
@@ -387,6 +1290,7 @@
   setTopbarVar();
 
   // Find in chat history, Firefox style: Ctrl+F/F3 opens, Enter/Shift+Enter or F3/Shift+F3 steps, Esc closes.
+  const chatPage = document.getElementById('chat-page');
   const findbar = document.getElementById('findbar');
   const findInput = document.getElementById('find-input');
   const findCount = document.getElementById('find-count');
@@ -399,8 +1303,9 @@
   function clearFindMarks() {
     for (const mark of findMarks) {
       const parent = mark.parentNode;
-      mark.replaceWith(mark.firstChild);
-      parent?.normalize();
+      if (!parent) continue;
+      mark.replaceWith(...mark.childNodes);
+      parent.normalize();
     }
     findMarks = [];
   }
@@ -412,25 +1317,39 @@
     if (q) {
       // Collect matches first, then wrap: mutating while the walker iterates never terminates.
       for (const root of timeline.querySelectorAll('.message-text')) {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode: node => node.parentElement?.closest('.message-header')
+            ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+        });
         for (let node; (node = walker.nextNode());) {
-          const hay = node.textContent.toLowerCase();
-          for (let at = hay.indexOf(q); at >= 0; at = hay.indexOf(q, at + q.length))
-            findMatches.push({ node, at });
+          const raw = node.textContent;
+          const hay = raw.toLowerCase();
+          if (hay.length !== raw.length) {
+            for (let at = 0; at + q.length <= raw.length; at++) {
+              if (raw.slice(at, at + q.length).toLowerCase() === q) {
+                findMatches.push({ node, at, len: q.length });
+                at += q.length - 1;
+              }
+            }
+          } else {
+            for (let at = hay.indexOf(q); at >= 0; at = hay.indexOf(q, at + q.length))
+              findMatches.push({ node, at, len: q.length });
+          }
         }
       }
-      // Reverse order keeps earlier offsets valid after each split.
+      // Reverse order keeps earlier offsets valid after each split; reverse marks back into document order.
       for (let i = findMatches.length - 1; i >= 0; i--) {
-        const { node, at } = findMatches[i];
+        const { node, at, len } = findMatches[i];
         const mark = document.createElement('mark');
         const range = document.createRange();
         range.setStart(node, at);
-        range.setEnd(node, at + q.length);
+        range.setEnd(node, at + len);
         range.surroundContents(mark);
         findMarks.push(mark);
       }
+      findMarks.reverse();
     }
-    if (findIndex >= findMatches.length) findIndex = -1;
+    findIndex = findMatches.length ? Math.min(Math.max(findIndex, 0), findMatches.length - 1) : -1;
     paintFind();
   }
 
@@ -456,16 +1375,13 @@
   function closeFindbar() {
     findbar.hidden = true;
     clearFindMarks();
-    input.focus();
+    if (!chatPage.hidden) input.focus();
   }
 
   findInput.addEventListener('input', () => {
+    findIndex = 0;
     searchFind();
-    if (findMatches.length) {
-      findIndex = 0;
-      paintFind();
-      findMarks[0].scrollIntoView({ block: 'center' });
-    }
+    if (findMarks.length) findMarks[0].scrollIntoView({ block: 'center' });
   });
   findPrev.onclick = () => stepFind(-1);
   findNext.onclick = () => stepFind(1);
@@ -475,6 +1391,8 @@
     if (event.key === 'Escape' && open) {
       event.preventDefault();
       closeFindbar();
+    } else if (chatPage.hidden) {
+      return;
     } else if (event.key === 'F3'
       || (open && event.key === 'Enter' && document.activeElement === findInput && !event.isComposing)) {
       event.preventDefault();
@@ -486,42 +1404,1210 @@
     }
   });
 
+  const providerLabels = {
+    openrouter: 'OpenRouter',
+    claude: 'Claude',
+    codex: 'Codex',
+    chatgpt: 'ChatGPT',
+    openai: 'ChatGPT',
+    agy: 'Antigravity'
+  };
+  function providerDisplayName(provider) {
+    return providerLabels[provider] || (provider ? provider[0].toUpperCase() + provider.slice(1) : '');
+  }
+  const modelCatalog = new Map();
+  let modelOptions = [];
+  let modelProviders = [];
+  let activeModelRole = 'orchestrator';
+  const activeModelProvider = { orchestrator: '', subagents: '' };
+  let fallbackModelName = 'Configured model';
+  let onModelChanged = () => {};
+
+  function modelKey(provider, id) {
+    return `${provider}\u0000${id}`;
+  }
+
+  function selectedModel(control) {
+    const entry = modelCatalog.get(control.value);
+    if (entry) return { provider: entry.provider, model: entry.id };
+    return { provider: undefined, model: control.value || undefined };
+  }
+
+  // Fuzzy subsequence scorer ported from Nitro's editor/fuzzy.zig:
+  // ignores query whitespace, rewards word/path/camelCase boundaries and
+  // consecutive runs, gives a basename bonus, and penalizes total length.
+  const FUZZY_SCORE_MATCH = 16;
+  const FUZZY_BONUS_BOUNDARY = 8;
+  const FUZZY_BONUS_CAMEL = 7;
+  const FUZZY_BONUS_CONSECUTIVE = 8;
+  const FUZZY_BONUS_FIRST = 12;
+  const FUZZY_BONUS_CASE = 2;
+  const FUZZY_BONUS_BASENAME = 24;
+  const FUZZY_PENALTY_GAP_START = -3;
+  const FUZZY_PENALTY_GAP_EXTEND = -1;
+  const FUZZY_MAX_SCORED_LEN = 512;
+  const FUZZY_UNREACHABLE = -0x20000000;
+  const fuzzyPrev = new Int32Array(FUZZY_MAX_SCORED_LEN);
+  const fuzzyCurr = new Int32Array(FUZZY_MAX_SCORED_LEN);
+
+  function isFuzzyWhitespace(code) {
+    return code === 32 || (code >= 9 && code <= 13);
+  }
+
+  function isFuzzySeparator(code) {
+    return code === 47 || code === 92 || code === 95 || code === 45
+      || code === 46 || code === 32 || code === 58 || code === 64;
+  }
+
+  function fuzzyPositionBonus(candidate, index) {
+    if (index === 0) return FUZZY_BONUS_FIRST;
+    const prev = candidate.charCodeAt(index - 1);
+    if (isFuzzySeparator(prev)) return FUZZY_BONUS_BOUNDARY;
+    const curr = candidate.charCodeAt(index);
+    if (prev >= 97 && prev <= 122 && curr >= 65 && curr <= 90) return FUZZY_BONUS_CAMEL;
+    return 0;
+  }
+
+  function nextQueryIndex(query, start) {
+    let i = start;
+    while (i < query.length && isFuzzyWhitespace(query.charCodeAt(i))) i++;
+    return i < query.length ? i : -1;
+  }
+
+  function fuzzyMatches(query, candidate) {
+    let qi = nextQueryIndex(query, 0);
+    if (qi < 0) return true;
+    let qc = query[qi].toLowerCase();
+    for (let i = 0; i < candidate.length; i++) {
+      if (candidate[i].toLowerCase() === qc) {
+        qi = nextQueryIndex(query, qi + 1);
+        if (qi < 0) return true;
+        qc = query[qi].toLowerCase();
+      }
+    }
+    return false;
+  }
+
+  function fuzzyScoreRun(query, candidate) {
+    if (!fuzzyMatches(query, candidate)) return null;
+    const len = Math.min(candidate.length, FUZZY_MAX_SCORED_LEN);
+    let qi = nextQueryIndex(query, 0);
+    if (qi < 0) return 0;
+    let ordinal = 0;
+    while (qi >= 0) {
+      const qRaw = query[qi];
+      const qc = qRaw.toLowerCase();
+      let bestSoFar = FUZZY_UNREACHABLE;
+      let gap = 0;
+      for (let j = 0; j < len; j++) {
+        if (j > 0) {
+          const prior = ordinal === 0 ? 0 : fuzzyPrev[j - 1];
+          if (prior > FUZZY_UNREACHABLE) {
+            const carried = prior + gap;
+            if (carried > bestSoFar) bestSoFar = carried;
+          }
+          gap = gap === 0 ? FUZZY_PENALTY_GAP_START : Math.max(gap + FUZZY_PENALTY_GAP_EXTEND, -16);
+        } else if (ordinal !== 0) {
+          fuzzyCurr[j] = FUZZY_UNREACHABLE;
+          continue;
+        }
+        const ch = candidate[j];
+        if (ch.toLowerCase() !== qc) {
+          fuzzyCurr[j] = FUZZY_UNREACHABLE;
+          continue;
+        }
+        let cell = (ordinal === 0 && j === 0) ? 0 : bestSoFar;
+        if (ordinal === 0 && j > 0 && cell < 0) cell = 0;
+        if (cell <= FUZZY_UNREACHABLE) {
+          fuzzyCurr[j] = FUZZY_UNREACHABLE;
+          continue;
+        }
+        const posBonus = fuzzyPositionBonus(candidate, j);
+        const caseBonus = ch === qRaw ? FUZZY_BONUS_CASE : 0;
+        cell += FUZZY_SCORE_MATCH + posBonus + caseBonus;
+        if (ordinal > 0 && j > 0 && fuzzyPrev[j - 1] > FUZZY_UNREACHABLE) {
+          const linked = fuzzyPrev[j - 1] + FUZZY_SCORE_MATCH + FUZZY_BONUS_CONSECUTIVE + posBonus + caseBonus;
+          if (linked > cell) cell = linked;
+        }
+        fuzzyCurr[j] = cell;
+        gap = 0;
+      }
+      fuzzyPrev.set(fuzzyCurr.subarray(0, len), 0);
+      ordinal++;
+      qi = nextQueryIndex(query, qi + 1);
+    }
+    let best = FUZZY_UNREACHABLE;
+    for (let j = 0; j < len; j++) {
+      if (fuzzyPrev[j] > best) best = fuzzyPrev[j];
+    }
+    return best <= FUZZY_UNREACHABLE ? null : best;
+  }
+
+  function fuzzyBasename(candidate) {
+    const slash = candidate.lastIndexOf('/');
+    if (slash >= 0) return candidate.slice(slash + 1);
+    const colon = candidate.indexOf(': ');
+    if (colon >= 0) return candidate.slice(colon + 2);
+    return candidate;
+  }
+
+  function fuzzyScore(query, candidate) {
+    if (nextQueryIndex(query, 0) < 0) return 0;
+    const penalty = Math.trunc(Math.min(candidate.length, 255) / 8);
+    const basename = fuzzyBasename(candidate);
+    const whole = fuzzyScoreRun(query, candidate);
+    const nameRaw = fuzzyScoreRun(query, basename);
+    const inName = nameRaw !== null ? nameRaw + FUZZY_BONUS_BASENAME : null;
+    const best = whole !== null
+      ? (inName !== null ? Math.max(whole, inName) : whole)
+      : inName;
+    return best !== null ? best - penalty : null;
+  }
+
+  function scoreModelEntry(query, entry) {
+    if (nextQueryIndex(query, 0) < 0) return 0;
+    let best = fuzzyScore(query, entry.id);
+    if (entry.name !== entry.id) {
+      const nameScore = fuzzyScore(query, entry.name);
+      if (nameScore !== null && (best === null || nameScore > best)) best = nameScore;
+    }
+    if (entry.resolved_model && entry.resolved_model !== entry.id) {
+      const resScore = fuzzyScore(query, entry.resolved_model);
+      if (resScore !== null && (best === null || resScore > best)) best = resScore;
+    }
+    return best;
+  }
+
+  function splitModelName(name) {
+    const cut = name.indexOf(': ');
+    if (cut > 0 && cut + 2 < name.length) {
+      return { vendor: name.slice(0, cut), title: name.slice(cut + 2) };
+    }
+    return { vendor: '', title: name };
+  }
+
+  function formatEffortRange(efforts) {
+    if (!Array.isArray(efforts) || !efforts.length) return null;
+    const short = { none: 'off', minimal: 'min', low: 'low', medium: 'med', high: 'high', xhigh: 'xhigh', max: 'max', ultra: 'ultra' };
+    const first = short[efforts[0]] || efforts[0];
+    const last = short[efforts[efforts.length - 1]] || efforts[efforts.length - 1];
+    return first === last ? first : `${first}–${last}`;
+  }
+
+  function parsePricePerToken(raw) {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  function formatPerMillionValue(perM) {
+    if (!Number.isFinite(perM) || perM < 0) return null;
+    if (perM === 0) return '$0';
+    if (perM < 0.01) return '$' + perM.toFixed(4).replace(/\.?0+$/, '');
+    if (perM < 1) return '$' + perM.toFixed(3).replace(/0$/, '');
+    if (perM < 100) return Number.isInteger(perM) ? `$${perM}` : '$' + perM.toFixed(2).replace(/\.00$/, '');
+    return `$${Math.round(perM)}`;
+  }
+
+  function formatPerMillion(perToken) {
+    return formatPerMillionValue(perToken * 1e6);
+  }
+
+  function formatPriceRange(minM, maxM) {
+    const lo = formatPerMillionValue(minM);
+    const hi = formatPerMillionValue(maxM);
+    if (!lo || !hi) return null;
+    return Math.abs(maxM - minM) < 1e-6 || lo === hi ? lo : `${lo}–${hi}`;
+  }
+
+  function modelPricingInfo(entry) {
+    const p = entry?.pricing;
+    if (!p || typeof p !== 'object') return null;
+    const prompt = parsePricePerToken(p.prompt);
+    const completion = parsePricePerToken(p.completion);
+    if (prompt === null || completion === null) return null;
+    if (prompt === 0 && completion === 0) return { kind: 'free', label: 'Free' };
+    return { kind: 'cost', input: formatPerMillion(prompt), output: formatPerMillion(completion) };
+  }
+
+  function modelTpsLabel(entry) {
+    const tps = Number(entry?.tokens_per_second);
+    if (!Number.isFinite(tps) || tps <= 0) return null;
+    return `${tps >= 100 ? Math.round(tps) : Number(tps.toFixed(1))} t/s`;
+  }
+
+  function formatContextLength(tokens) {
+    if (!Number.isFinite(tokens) || tokens <= 0) return null;
+    if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(tokens % 1000000 === 0 ? 0 : 1)}M ctx`;
+    if (tokens >= 1000) return `${Math.round(tokens / 1000)}k ctx`;
+    return `${tokens} ctx`;
+  }
+
+  function formatModelLabel(entry) {
+    if (!entry) return fallbackModelName;
+    const base = entry.name === entry.id ? entry.id : entry.name;
+    return modelProviders.length > 1 ? `${providerDisplayName(entry.provider)} · ${base}` : base;
+  }
+
+  function formatShortModelLabel(entry) {
+    if (!entry) {
+      const slash = fallbackModelName.lastIndexOf('/');
+      return slash >= 0 ? fallbackModelName.slice(slash + 1) : fallbackModelName;
+    }
+    if (entry.name !== entry.id) return splitModelName(entry.name).title;
+    const slash = entry.id.lastIndexOf('/');
+    return slash >= 0 ? entry.id.slice(slash + 1) : entry.id;
+  }
+
+  function updateModelCurrentDisplay() {
+    const activeKey = picker[activeModelRole].model.value;
+    const entry = modelCatalog.get(activeKey);
+    const text = formatModelLabel(entry);
+    modelCurrentValue.textContent = text;
+    modelCurrentValue.title = entry ? (entry.name === entry.id ? entry.id : `${entry.name} (${entry.id})`) : text;
+    const orchEntry = modelCatalog.get(picker.orchestrator.model.value);
+    const subEntry = modelCatalog.get(picker.subagents.model.value);
+    modelPillValue.textContent = formatShortModelLabel(orchEntry);
+    modelPickerSummary.title = orchEntry
+      ? `Orchestrator: ${formatModelLabel(orchEntry)} · Subagents: ${formatModelLabel(subEntry)}`
+      : fallbackModelName;
+    updateBenchmarkAgentSummary();
+  }
+
+  let activeReasoningRole = 'orchestrator';
+  function reasoningLabel(role) {
+    const control = picker[role].reasoning;
+    const match = control.options.find(opt => opt.value === control.value);
+    return match ? match.label : (control.disabled ? 'Not adjustable' : 'Default');
+  }
+
+  function renderReasoningPicker() {
+    const control = picker[activeReasoningRole].reasoning;
+    const activeLabel = reasoningLabel(activeReasoningRole);
+    reasoningCurrentValue.textContent = activeLabel;
+    reasoningPillValue.textContent = reasoningLabel('orchestrator');
+    reasoningPickerSummary.title = `Orchestrator: ${reasoningLabel('orchestrator')} · Subagents: ${reasoningLabel('subagents')}`;
+
+    const fragment = document.createDocumentFragment();
+    if (control.disabled || control.options.length === 0) {
+      const note = document.createElement('p');
+      note.className = 'reasoning-note';
+      note.textContent = activeLabel;
+      fragment.append(note);
+    } else {
+      for (const opt of control.options) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'reasoning-choice';
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', String(opt.value === control.value));
+        btn.dataset.value = opt.value;
+        btn.textContent = opt.label;
+        fragment.append(btn);
+      }
+    }
+    reasoningChoices.replaceChildren(fragment);
+    updateBenchmarkAgentSummary();
+  }
+
+  reasoningChoices.addEventListener('click', (event) => {
+    const btn = event.target.closest('.reasoning-choice');
+    if (!btn || btn.disabled) return;
+    picker[activeReasoningRole].reasoning.value = btn.dataset.value;
+    saveCurrentModelPref(activeReasoningRole);
+    renderReasoningPicker();
+    reasoningPickerDetails.open = false;
+    if (!chatPage.hidden) input.focus();
+  });
+
+  reasoningPickerDetails.addEventListener('toggle', () => {
+    if (reasoningPickerDetails.open) renderReasoningPicker();
+  });
+
+  // Reusable fuzzy command-palette controller (see web/PICKER-DESIGN.md).
+  function createFuzzyPalette(config) {
+    const {
+      details, searchInput, clearButton, countElement, listElement,
+      optionIdPrefix, getItems, getActiveKey, getKey, scoreItem,
+      renderOption, getSectionLabel, emptyText, onSelect, onOpen, onClose, onAcceptFocus, onAfterRender
+    } = config;
+    let ranked = [];
+    let rowElements = [];
+    let selectedIndex = -1;
+
+    function scrollRow(row, center = false) {
+      if (!row) return;
+      const top = row.offsetTop;
+      const bottom = top + row.offsetHeight;
+      if (center) {
+        listElement.scrollTop = Math.max(0, top - (listElement.clientHeight - row.offsetHeight) / 2);
+      } else if (top < listElement.scrollTop) {
+        listElement.scrollTop = top;
+      } else if (bottom > listElement.scrollTop + listElement.clientHeight) {
+        listElement.scrollTop = bottom - listElement.clientHeight;
+      }
+    }
+
+    function setSelection(index, center = false) {
+      if (selectedIndex >= 0 && rowElements[selectedIndex]) {
+        rowElements[selectedIndex].classList.remove('is-selected');
+        rowElements[selectedIndex].setAttribute('aria-selected', 'false');
+      }
+      selectedIndex = index;
+      const row = index >= 0 ? rowElements[index] : null;
+      if (row) {
+        row.classList.add('is-selected');
+        row.setAttribute('aria-selected', 'true');
+        searchInput.setAttribute('aria-activedescendant', row.id);
+        scrollRow(row, center);
+      } else {
+        searchInput.removeAttribute('aria-activedescendant');
+      }
+    }
+
+    function moveSelection(delta) {
+      if (!ranked.length) return;
+      const base = selectedIndex < 0 ? 0 : selectedIndex;
+      const next = Math.max(0, Math.min(ranked.length - 1, base + delta));
+      setSelection(next, false);
+    }
+
+    function acceptIndex(index) {
+      const hit = ranked[index];
+      if (!hit) return;
+      const keepOpen = onSelect(hit.item) === false;
+      if (!keepOpen) {
+        details.open = false;
+        onAcceptFocus?.();
+      }
+    }
+
+    function refilter(selectActiveWhenEmpty = false) {
+      const items = getItems();
+      const query = searchInput.value;
+      clearButton.hidden = query.length === 0;
+      const queryEmpty = nextQueryIndex(query, 0) < 0;
+      ranked = [];
+      for (let i = 0; i < items.length; i++) {
+        const score = scoreItem(query, items[i]);
+        if (score !== null) ranked.push({ index: i, score, item: items[i] });
+      }
+      if (!queryEmpty) {
+        ranked.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+      }
+      countElement.textContent = items.length ? `${ranked.length} / ${items.length}` : '';
+
+      const activeKey = getActiveKey();
+      const fragment = document.createDocumentFragment();
+      rowElements = new Array(ranked.length);
+      let activeRankedIndex = -1;
+
+      if (!ranked.length) {
+        const empty = document.createElement('li');
+        empty.className = 'palette-empty';
+        empty.textContent = emptyText(items.length);
+        fragment.append(empty);
+      } else {
+        let lastSection = null;
+        for (let i = 0; i < ranked.length; i++) {
+          const item = ranked[i].item;
+          if (getSectionLabel) {
+            const sec = getSectionLabel(item, i, queryEmpty);
+            if (sec && sec !== lastSection) {
+              const heading = document.createElement('li');
+              heading.className = 'palette-section';
+              heading.setAttribute('role', 'presentation');
+              heading.textContent = sec;
+              fragment.append(heading);
+              lastSection = sec;
+            }
+          }
+          const isActive = getKey(item) === activeKey;
+          if (isActive) activeRankedIndex = i;
+          const li = document.createElement('li');
+          li.id = `${optionIdPrefix}-${i}`;
+          li.className = isActive ? 'palette-option is-active' : 'palette-option';
+          li.setAttribute('role', 'option');
+          li.setAttribute('aria-selected', 'false');
+          li.dataset.rankedIndex = String(i);
+          renderOption(li, item, isActive);
+          fragment.append(li);
+          rowElements[i] = li;
+        }
+      }
+
+      listElement.replaceChildren(fragment);
+      selectedIndex = -1;
+      if (ranked.length) {
+        const target = (selectActiveWhenEmpty && queryEmpty && activeRankedIndex >= 0) ? activeRankedIndex : 0;
+        if (target === 0) listElement.scrollTop = 0;
+        setSelection(target, target > 0);
+      } else {
+        searchInput.removeAttribute('aria-activedescendant');
+      }
+      onAfterRender?.(items, ranked);
+    }
+
+    function openView() {
+      onOpen?.();
+      refilter(true);
+      searchInput.setAttribute('aria-expanded', 'true');
+      if (!searchInput.disabled) searchInput.focus();
+    }
+
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        searchInput.value = '';
+        openView();
+      } else {
+        searchInput.value = '';
+        clearButton.hidden = true;
+        searchInput.setAttribute('aria-expanded', 'false');
+        searchInput.removeAttribute('aria-activedescendant');
+        onClose?.();
+      }
+    });
+
+    searchInput.addEventListener('input', () => refilter(false));
+
+    clearButton.addEventListener('click', () => {
+      searchInput.value = '';
+      refilter(true);
+      searchInput.focus();
+    });
+
+    searchInput.addEventListener('keydown', (event) => {
+      const ctrlOnly = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+      if (event.key === 'ArrowDown' || (ctrlOnly && event.key.toLowerCase() === 'n')) {
+        event.preventDefault();
+        moveSelection(1);
+      } else if (event.key === 'ArrowUp' || (ctrlOnly && event.key.toLowerCase() === 'p')) {
+        event.preventDefault();
+        moveSelection(-1);
+      } else if (event.key === 'PageDown') {
+        event.preventDefault();
+        moveSelection(12);
+      } else if (event.key === 'PageUp') {
+        event.preventDefault();
+        moveSelection(-12);
+      } else if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        if (selectedIndex >= 0) acceptIndex(selectedIndex);
+      }
+    });
+
+    listElement.addEventListener('mousedown', (event) => {
+      if (event.target.closest('.palette-option')) event.preventDefault();
+    });
+
+    listElement.addEventListener('click', (event) => {
+      const row = event.target.closest('.palette-option');
+      if (!row) return;
+      const index = Number(row.dataset.rankedIndex);
+      if (Number.isInteger(index) && index >= 0) acceptIndex(index);
+    });
+
+    return { openView, refilter };
+  }
+
+  function syncRoleProvider(role) {
+    const selected = modelCatalog.get(picker[role].model.value);
+    if (selected && modelProviders.includes(selected.provider)) {
+      activeModelProvider[role] = selected.provider;
+    } else if (!modelProviders.includes(activeModelProvider[role])) {
+      activeModelProvider[role] = modelProviders[0] || '';
+    }
+  }
+
+  function renderProviderTabs() {
+    if (!modelProviders.length) {
+      modelProviderTabs.replaceChildren();
+      return;
+    }
+    if (!modelProviders.includes(activeModelProvider[activeModelRole])) {
+      activeModelProvider[activeModelRole] = modelProviders[0] || '';
+    }
+    const currentProv = activeModelProvider[activeModelRole];
+    const selectedProv = modelCatalog.get(picker[activeModelRole].model.value)?.provider || '';
+    const fragment = document.createDocumentFragment();
+    for (const provider of modelProviders) {
+      const selected = provider === currentProv;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.dataset.provider = provider;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+      btn.textContent = providerDisplayName(provider);
+      if (modelProviders.length > 1 && provider === selectedProv) {
+        const dot = document.createElement('span');
+        dot.className = 'palette-subtab-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        btn.append(dot);
+      }
+      fragment.append(btn);
+    }
+    modelProviderTabs.replaceChildren(fragment);
+  }
+
+  function selectProviderTab(provider, focusSearch = false) {
+    if (!provider || !modelProviders.includes(provider)) return;
+    activeModelProvider[activeModelRole] = provider;
+    renderProviderTabs();
+    modelPalette.refilter(true);
+    if (focusSearch && !modelSearch.disabled) modelSearch.focus();
+  }
+
+  modelProviderTabs.addEventListener('click', (event) => {
+    const tab = event.target.closest('[role="tab"]');
+    if (tab) selectProviderTab(tab.dataset.provider, true);
+  });
+
+  modelProviderTabs.addEventListener('keydown', (event) => {
+    const tabs = [...modelProviderTabs.querySelectorAll('[role="tab"]')];
+    const index = tabs.indexOf(document.activeElement);
+    if (index < 0) return;
+    if (event.key === 'ArrowDown' && !modelSearch.disabled) {
+      event.preventDefault();
+      modelSearch.focus();
+      return;
+    }
+    const step = { ArrowRight: 1, ArrowLeft: -1, Home: -index, End: tabs.length - 1 - index }[event.key];
+    if (step === undefined) return;
+    event.preventDefault();
+    const next = tabs[(index + step + tabs.length) % tabs.length];
+    selectProviderTab(next.dataset.provider, false);
+    modelProviderTabs.querySelector(`[data-provider="${CSS.escape(next.dataset.provider)}"]`)?.focus();
+  });
+
+  const ROUTING_OPTIONS = [
+    { value: '', label: 'Balanced', short: 'Balanced', baseSub: 'Default OpenRouter routing' },
+    { value: 'price', label: 'Cheapest', short: 'Cheapest', baseSub: 'Lowest price' },
+    { value: 'throughput', label: 'Fastest generation', short: 'Fastest', baseSub: 'Highest throughput' }
+  ];
+  const routingSummaryCache = new Map();
+  let activeRoutingRole = 'orchestrator';
+  let modelRoutingCursor = 0;
+  let standaloneRoutingCursor = 0;
+
+  function routingLabelFor(value, short = false) {
+    const opt = ROUTING_OPTIONS.find(o => o.value === (value || '')) || ROUTING_OPTIONS[0];
+    return short ? opt.short : opt.label;
+  }
+
+  function isOpenRouterRole(role) {
+    const entry = modelCatalog.get(picker[role].model.value);
+    return entry?.provider === 'openrouter';
+  }
+
+  function updateRoutingPill() {
+    const orchIsOR = isOpenRouterRole('orchestrator');
+    const subIsOR = isOpenRouterRole('subagents');
+    routingPickerDetails.hidden = !(orchIsOR || subIsOR);
+    const orchLabel = orchIsOR ? routingLabelFor(picker.orchestrator.routing.value, true) : 'N/A';
+    const subLabel = subIsOR ? routingLabelFor(picker.subagents.routing.value, true) : 'N/A';
+    routingPillValue.textContent = orchIsOR ? orchLabel : subLabel;
+    routingPickerSummary.title = `Orchestrator: ${orchLabel} · Subagents: ${subLabel}`;
+    const roleIsOR = isOpenRouterRole(activeRoutingRole);
+    routingCurrentValue.textContent = roleIsOR
+      ? `${formatShortModelLabel(modelCatalog.get(picker[activeRoutingRole].model.value))} · ${routingLabelFor(picker[activeRoutingRole].routing.value, true)}`
+      : 'OpenRouter only';
+    updateBenchmarkAgentSummary();
+  }
+
+  async function fetchOpenRouterRouting(modelId) {
+    const cached = routingSummaryCache.get(modelId);
+    if (cached && (Date.now() - cached.at) < 60000) return cached.data;
+    const response = await fetch(`/api/models/routing?model=${encodeURIComponent(modelId)}`);
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    routingSummaryCache.set(modelId, { at: Date.now(), data });
+    return data;
+  }
+
+  function buildRoutingMeta(optValue, info, state) {
+    const meta = document.createElement('span');
+    meta.className = 'palette-meta';
+    if (state === 'loading') {
+      const span = document.createElement('span');
+      span.className = 'palette-meta-unavail';
+      span.textContent = 'Loading…';
+      meta.append(span);
+      return meta;
+    }
+    if (state === 'error' || !info) {
+      const span = document.createElement('span');
+      span.className = 'palette-meta-unavail';
+      span.textContent = 'Pricing unavailable';
+      meta.append(span);
+      return meta;
+    }
+    if (optValue !== '' && Number.isFinite(info.throughput) && info.throughput > 0) {
+      const tps = document.createElement('span');
+      tps.className = 'palette-meta-tps';
+      tps.textContent = `${info.throughput >= 100 ? Math.round(info.throughput) : Number(info.throughput.toFixed(1))} t/s`;
+      meta.append(tps);
+    }
+    if (!info.pricing_available) {
+      const span = document.createElement('span');
+      span.className = 'palette-meta-unavail';
+      span.textContent = 'Pricing unavailable';
+      meta.append(span);
+      return meta;
+    }
+    if (optValue === '') {
+      if (info.prompt_min === 0 && info.prompt_max === 0 && info.completion_min === 0 && info.completion_max === 0) {
+        const free = document.createElement('span');
+        free.className = 'palette-meta-free';
+        free.textContent = 'Free';
+        meta.append(free);
+        return meta;
+      }
+      const inRange = formatPriceRange(info.prompt_min, info.prompt_max);
+      const outRange = formatPriceRange(info.completion_min, info.completion_max);
+      if (inRange && outRange) {
+        const cost = document.createElement('span');
+        cost.className = 'palette-meta-cost';
+        const inSpan = document.createElement('span');
+        inSpan.textContent = inRange;
+        const sep = document.createElement('span');
+        sep.className = 'palette-meta-sep';
+        sep.textContent = '/';
+        const outSpan = document.createElement('span');
+        outSpan.textContent = outRange;
+        cost.append(inSpan, sep, outSpan);
+        meta.append(cost);
+        return meta;
+      }
+    } else {
+      if (info.prompt === 0 && info.completion === 0) {
+        const free = document.createElement('span');
+        free.className = 'palette-meta-free';
+        free.textContent = 'Free';
+        meta.append(free);
+        return meta;
+      }
+      const inText = formatPerMillionValue(info.prompt);
+      const outText = formatPerMillionValue(info.completion);
+      if (inText && outText) {
+        const cost = document.createElement('span');
+        cost.className = 'palette-meta-cost';
+        const inSpan = document.createElement('span');
+        inSpan.textContent = inText;
+        const sep = document.createElement('span');
+        sep.className = 'palette-meta-sep';
+        sep.textContent = '/';
+        const outSpan = document.createElement('span');
+        outSpan.textContent = outText;
+        cost.append(inSpan, sep, outSpan);
+        meta.append(cost);
+        return meta;
+      }
+    }
+    const span = document.createElement('span');
+    span.className = 'palette-meta-unavail';
+    span.textContent = 'Pricing unavailable';
+    meta.append(span);
+    return meta;
+  }
+
+  function renderRoutingList(listEl, legendEl, role, summary, state, cursorIndex) {
+    const entry = modelCatalog.get(picker[role].model.value);
+    if (!entry || entry.provider !== 'openrouter') {
+      const empty = document.createElement('li');
+      empty.className = 'palette-empty';
+      empty.textContent = 'Routing options apply only to OpenRouter models.';
+      listEl.replaceChildren(empty);
+      legendEl.textContent = '';
+      return;
+    }
+    const currentValue = picker[role].routing.value || '';
+    const fragment = document.createDocumentFragment();
+    let anyTps = false;
+    let anyCost = false;
+    ROUTING_OPTIONS.forEach((opt, i) => {
+      const info = summary ? summary[opt.value || 'balanced'] : null;
+      if (info?.pricing_available) anyCost = true;
+      if (opt.value !== '' && Number.isFinite(info?.throughput) && info.throughput > 0) anyTps = true;
+      const isActive = currentValue === opt.value;
+      const isSelected = i === cursorIndex;
+
+      const li = document.createElement('li');
+      li.className = `palette-option routing-option${isActive ? ' is-active' : ''}${isSelected ? ' is-selected' : ''}`;
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(isSelected));
+      li.dataset.routing = opt.value;
+      li.dataset.index = String(i);
+
+      const main = document.createElement('span');
+      main.className = 'palette-option-main';
+      const check = document.createElement('span');
+      check.className = 'palette-option-check';
+      check.setAttribute('aria-hidden', 'true');
+      if (isActive) {
+        check.innerHTML = '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+      }
+      main.append(check);
+
+      const title = document.createElement('span');
+      title.className = 'palette-option-name';
+      title.textContent = opt.label;
+      if (opt.value === '' && summary?.endpoint_count) {
+        li.title = `${summary.endpoint_count} ${summary.endpoint_count === 1 ? 'endpoint' : 'endpoints'}`;
+      } else if (info?.endpoint) {
+        li.title = info.endpoint;
+      }
+      main.append(title);
+      li.append(main, buildRoutingMeta(opt.value, info, state));
+      fragment.append(li);
+    });
+    listEl.replaceChildren(fragment);
+    const legend = [];
+    if (anyTps) legend.push('tok/s');
+    if (anyCost || state === 'loading') legend.push('in / out per 1M');
+    legendEl.textContent = legend.join(' · ');
+  }
+
+  const MODEL_PREFS_KEY = 'infinity-model-prefs';
+  const RECENT_MODELS_KEY = 'infinity-recent-models';
+  const MAX_RECENT_MODELS = 50;
+  let modelPrefs = {};
+  let recentModelKeys = [];
+  let defaultEffortSetting = 'low';
+
+  function prefKeyFor(provider, id) {
+    return `${provider}/${id}`;
+  }
+
+  function prefKeyFromModelKey(key) {
+    const sep = key.indexOf('\u0000');
+    return sep >= 0 ? `${key.slice(0, sep)}/${key.slice(sep + 1)}` : key;
+  }
+
+  function modelKeyFromPrefKey(pkey) {
+    if (typeof pkey !== 'string') return '';
+    if (pkey.includes('\u0000')) return pkey;
+    const slash = pkey.indexOf('/');
+    return slash > 0 ? modelKey(pkey.slice(0, slash), pkey.slice(slash + 1)) : '';
+  }
+
+  try {
+    const rawPrefs = JSON.parse(localStorage.getItem(MODEL_PREFS_KEY) || '{}');
+    if (rawPrefs && typeof rawPrefs === 'object' && !Array.isArray(rawPrefs)) modelPrefs = rawPrefs;
+  } catch { modelPrefs = {}; }
+  try {
+    const rawRecent = JSON.parse(localStorage.getItem(RECENT_MODELS_KEY) || '[]');
+    if (Array.isArray(rawRecent)) recentModelKeys = rawRecent.filter(k => typeof k === 'string');
+  } catch { recentModelKeys = []; }
+
+  function persistLocalPrefs() {
+    try {
+      localStorage.setItem(MODEL_PREFS_KEY, JSON.stringify(modelPrefs));
+      localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(recentModelKeys));
+    } catch {}
+  }
+
+  function syncPrefsToServer(patch) {
+    fetch('/api/model-prefs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    }).catch(() => {});
+  }
+
+  function saveCurrentModelPref(role) {
+    const entry = modelCatalog.get(picker[role].model.value);
+    if (!entry) return;
+    const pkey = prefKeyFor(entry.provider, entry.id);
+    const pref = {
+      routing: entry.provider === 'openrouter' ? (picker[role].routing.value || 'balanced') : null,
+      reasoning: picker[role].reasoning.value || ''
+    };
+    modelPrefs[pkey] = pref;
+    persistLocalPrefs();
+    syncPrefsToServer({ models: { [pkey]: pref } });
+  }
+
+  function defaultRoutingFor(entry) {
+    if (!entry || entry.provider !== 'openrouter') return '';
+    const saved = modelPrefs[prefKeyFor(entry.provider, entry.id)]?.routing;
+    if (saved === 'balanced') return '';
+    if (saved === 'price' || saved === 'throughput') return saved;
+    return 'price';
+  }
+
+  function defaultReasoningFor(entry) {
+    if (!entry) return defaultEffortSetting;
+    const saved = modelPrefs[prefKeyFor(entry.provider, entry.id)]?.reasoning;
+    if (typeof saved === 'string') return saved;
+    return defaultEffortSetting;
+  }
+
+  function commitRoutingChoice(role, value, detailsEl) {
+    picker[role].routing.value = value || '';
+    saveCurrentModelPref(role);
+    updateRoutingPill();
+    updateModelCurrentDisplay();
+    detailsEl.open = false;
+    if (!chatPage.hidden) input.focus();
+  }
+
+  function wireRoutingList(listEl, getRole, getCursor, setCursor, detailsEl) {
+    function highlight(next) {
+      const clamped = Math.max(0, Math.min(ROUTING_OPTIONS.length - 1, next));
+      setCursor(clamped);
+      const rows = [...listEl.querySelectorAll('.routing-option')];
+      rows.forEach((row, idx) => {
+        const selected = idx === clamped;
+        row.classList.toggle('is-selected', selected);
+        row.setAttribute('aria-selected', String(selected));
+      });
+    }
+    listEl.addEventListener('click', (event) => {
+      const row = event.target.closest('.routing-option');
+      if (!row) return;
+      commitRoutingChoice(getRole(), row.dataset.routing, detailsEl);
+    });
+    listEl.addEventListener('keydown', (event) => {
+      const ctrlOnly = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+      if (event.key === 'ArrowDown' || (ctrlOnly && event.key.toLowerCase() === 'n')) {
+        event.preventDefault();
+        highlight(getCursor() + 1);
+      } else if (event.key === 'ArrowUp' || (ctrlOnly && event.key.toLowerCase() === 'p')) {
+        event.preventDefault();
+        highlight(getCursor() - 1);
+      } else if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        const opt = ROUTING_OPTIONS[getCursor()];
+        if (opt && isOpenRouterRole(getRole())) commitRoutingChoice(getRole(), opt.value, detailsEl);
+      } else if (['1', '2', '3'].includes(event.key) && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        const opt = ROUTING_OPTIONS[Number(event.key) - 1];
+        if (opt && isOpenRouterRole(getRole())) commitRoutingChoice(getRole(), opt.value, detailsEl);
+      }
+    });
+  }
+
+  wireRoutingList(
+    routingStandaloneList,
+    () => activeRoutingRole,
+    () => standaloneRoutingCursor,
+    (v) => { standaloneRoutingCursor = v; },
+    routingPickerDetails
+  );
+
+  let standaloneRoutingSeq = 0;
+  function refreshStandaloneRouting(focusList = false) {
+    const role = activeRoutingRole;
+    const seq = ++standaloneRoutingSeq;
+    updateRoutingPill();
+    standaloneRoutingCursor = Math.max(0, ROUTING_OPTIONS.findIndex(o => o.value === (picker[role].routing.value || '')));
+    const entry = modelCatalog.get(picker[role].model.value);
+    if (!entry || entry.provider !== 'openrouter') {
+      renderRoutingList(routingStandaloneList, routingStandaloneLegend, role, null, 'ready', standaloneRoutingCursor);
+      return;
+    }
+    const cached = routingSummaryCache.get(entry.id);
+    if (cached && (Date.now() - cached.at) < 60000) {
+      renderRoutingList(routingStandaloneList, routingStandaloneLegend, role, cached.data, 'ready', standaloneRoutingCursor);
+    } else {
+      renderRoutingList(routingStandaloneList, routingStandaloneLegend, role, null, 'loading', standaloneRoutingCursor);
+      fetchOpenRouterRouting(entry.id).then((data) => {
+        if (seq !== standaloneRoutingSeq || !routingPickerDetails.open) return;
+        renderRoutingList(routingStandaloneList, routingStandaloneLegend, role, data, 'ready', standaloneRoutingCursor);
+      }).catch(() => {
+        if (seq !== standaloneRoutingSeq || !routingPickerDetails.open) return;
+        renderRoutingList(routingStandaloneList, routingStandaloneLegend, role, null, 'error', standaloneRoutingCursor);
+      });
+    }
+    if (focusList) routingStandaloneList.focus();
+  }
+
+  routingPickerDetails.addEventListener('toggle', () => {
+    if (routingPickerDetails.open) refreshStandaloneRouting(true);
+  });
+
+  function recordRecentModel(key, sync = true) {
+    if (!key || !modelCatalog.has(key)) return;
+    recentModelKeys = [key, ...recentModelKeys.filter(k => k !== key)].slice(0, MAX_RECENT_MODELS);
+    persistLocalPrefs();
+    if (sync) syncPrefsToServer({ recent: recentModelKeys.map(prefKeyFromModelKey) });
+  }
+
+  function orderedModelsForProvider(prov) {
+    const base = prov ? modelOptions.filter(entry => entry.provider === prov) : modelOptions;
+    const recentRank = new Map();
+    recentModelKeys.forEach((k, idx) => recentRank.set(k, idx));
+    const recent = [];
+    const rest = [];
+    for (const entry of base) {
+      const key = modelKey(entry.provider, entry.id);
+      if (recentRank.has(key)) recent.push({ entry, rank: recentRank.get(key) });
+      else rest.push(entry);
+    }
+    recent.sort((a, b) => a.rank - b.rank);
+    return { recent: recent.map(x => x.entry), rest };
+  }
+
+  let currentProviderHasRecent = false;
+  let currentProviderRecentSet = new Set();
+
+  const modelPalette = createFuzzyPalette({
+    details: modelPickerDetails,
+    searchInput: modelSearch,
+    clearButton: modelSearchClear,
+    countElement: modelCount,
+    listElement: modelList,
+    optionIdPrefix: 'model-option',
+    getItems: () => {
+      const prov = activeModelProvider[activeModelRole];
+      const { recent, rest } = orderedModelsForProvider(prov);
+      currentProviderHasRecent = recent.length > 0;
+      currentProviderRecentSet = new Set(recent.map(e => modelKey(e.provider, e.id)));
+      return [...recent, ...rest];
+    },
+    getActiveKey: () => picker[activeModelRole].model.value,
+    getKey: (entry) => modelKey(entry.provider, entry.id),
+    scoreItem: scoreModelEntry,
+    getSectionLabel: (entry, _index, queryEmpty) => {
+      if (!queryEmpty || !currentProviderHasRecent) return null;
+      if (currentProviderRecentSet.has(modelKey(entry.provider, entry.id))) return 'Recent';
+      return entry.provider === 'openrouter' ? 'Newest' : 'All models';
+    },
+    emptyText: (total) => total ? 'No matching models' : (modelOptions.length ? 'No models for this provider' : 'Loading models…'),
+    onOpen: () => {
+      syncRoleProvider(activeModelRole);
+      renderProviderTabs();
+      updateModelCurrentDisplay();
+    },
+    onSelect: (entry) => {
+      const key = modelKey(entry.provider, entry.id);
+      activeModelProvider[activeModelRole] = entry.provider;
+      recordRecentModel(key);
+      if (picker[activeModelRole].model.value !== key) {
+        picker[activeModelRole].model.value = key;
+        picker[activeModelRole].routing.value = defaultRoutingFor(entry);
+        onModelChanged(activeModelRole);
+      }
+      updateModelCurrentDisplay();
+      updateRoutingPill();
+    },
+    onAcceptFocus: () => { if (!chatPage.hidden) input.focus(); },
+    renderOption: (li, entry, isActive) => {
+      const pricing = modelPricingInfo(entry);
+      const tps = modelTpsLabel(entry);
+      const effortRange = !pricing && entry.provider !== 'openrouter' ? formatEffortRange(entry.efforts) : null;
+      const ctx = formatContextLength(entry.context_length);
+      const tipParts = [entry.resolved_model || entry.id];
+      if (entry.description) tipParts.push(entry.description);
+      if (pricing?.kind === 'cost') tipParts.push(`${pricing.input} in / ${pricing.output} out per 1M`);
+      else if (pricing?.kind === 'free') tipParts.push('Free');
+      if (tps) tipParts.push(tps);
+      if (ctx) tipParts.push(ctx);
+      li.title = tipParts.join(' · ');
+
+      const main = document.createElement('span');
+      main.className = 'palette-option-main';
+      const check = document.createElement('span');
+      check.className = 'palette-option-check';
+      check.setAttribute('aria-hidden', 'true');
+      if (isActive) {
+        check.innerHTML = '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+      }
+      main.append(check);
+
+      const titleWrap = document.createElement('span');
+      titleWrap.className = 'palette-option-title';
+      const parts = splitModelName(entry.name);
+      if (parts.vendor) {
+        const vendorSpan = document.createElement('span');
+        vendorSpan.className = 'palette-option-vendor';
+        vendorSpan.textContent = `${parts.vendor}: `;
+        titleWrap.append(vendorSpan);
+      }
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'palette-option-name';
+      nameSpan.textContent = parts.title;
+      titleWrap.append(nameSpan);
+      main.append(titleWrap);
+      li.append(main);
+
+      if (pricing || tps || effortRange) {
+        const meta = document.createElement('span');
+        meta.className = 'palette-meta';
+        if (tps) {
+          const tpsSpan = document.createElement('span');
+          tpsSpan.className = 'palette-meta-tps';
+          tpsSpan.textContent = tps;
+          meta.append(tpsSpan);
+        }
+        if (effortRange) {
+          const effSpan = document.createElement('span');
+          effSpan.className = 'palette-meta-effort';
+          effSpan.textContent = effortRange;
+          meta.append(effSpan);
+        }
+        if (pricing?.kind === 'free') {
+          const freeSpan = document.createElement('span');
+          freeSpan.className = 'palette-meta-free';
+          freeSpan.textContent = 'Free';
+          meta.append(freeSpan);
+        } else if (pricing?.kind === 'cost') {
+          const costSpan = document.createElement('span');
+          costSpan.className = 'palette-meta-cost';
+          const inSpan = document.createElement('span');
+          inSpan.textContent = pricing.input;
+          const sep = document.createElement('span');
+          sep.className = 'palette-meta-sep';
+          sep.textContent = '/';
+          const outSpan = document.createElement('span');
+          outSpan.textContent = pricing.output;
+          costSpan.append(inSpan, sep, outSpan);
+          meta.append(costSpan);
+        }
+        li.append(meta);
+      }
+    },
+    onAfterRender: (items) => {
+      const hasCost = items.some(entry => modelPricingInfo(entry)?.kind === 'cost');
+      const hasTps = items.some(entry => modelTpsLabel(entry) !== null);
+      const hasEfforts = !hasCost && items.some(entry => entry.provider !== 'openrouter' && formatEffortRange(entry.efforts) !== null);
+      const legend = [];
+      if (hasTps) legend.push('tok/s');
+      if (hasCost) legend.push('in / out per 1M');
+      if (hasEfforts) legend.push('reasoning');
+      modelFootLegend.textContent = legend.join(' · ');
+    }
+  });
+
+  for (const details of document.querySelectorAll('.palette-picker')) {
+    details.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && details.open) {
+        event.preventDefault();
+        event.stopPropagation();
+        const kind = details === modelPickerDetails ? 'model'
+          : details === routingPickerDetails ? 'routing' : 'reasoning';
+        const role = kind === 'model' ? activeModelRole
+          : kind === 'routing' ? activeRoutingRole : activeReasoningRole;
+        details.open = false;
+        if (details.closest('.bench-sheet-host')) {
+          document.querySelector(`[data-bench-picker="${kind}"][data-role="${role}"]`)?.focus();
+        } else {
+          details.querySelector('summary').focus();
+        }
+      }
+    });
+    details.addEventListener('toggle', () => {
+      if (typeof syncBenchPickerButtons === 'function') syncBenchPickerButtons();
+    });
+  }
+
+  document.addEventListener('pointerdown', (event) => {
+    if (event.target.closest('[data-bench-picker]')) return;
+    for (const details of document.querySelectorAll('.palette-picker[open]')) {
+      if (!details.contains(event.target)) details.open = false;
+    }
+  });
+
   async function loadModels() {
     try {
-      const response = await fetch('/api/models');
+      const [response, prefsResponse] = await Promise.all([
+        fetch('/api/models'),
+        fetch('/api/model-prefs').catch(() => null)
+      ]);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
-      const catalog = new Map(data.models.map((entry) => [entry.id, entry]));
-      if (!catalog.has(data.default_model)) {
-        catalog.set(data.default_model, { id: data.default_model, name: data.default_model, efforts: data.efforts });
+      if (prefsResponse?.ok) {
+        const remote = await prefsResponse.json().catch(() => null);
+        if (remote && typeof remote === 'object') {
+          if (remote.models && typeof remote.models === 'object' && !Array.isArray(remote.models)) {
+            modelPrefs = { ...modelPrefs, ...remote.models };
+          }
+          if (Array.isArray(remote.recent) && remote.recent.length) {
+            const converted = remote.recent.map(modelKeyFromPrefKey).filter(Boolean);
+            const merged = [...converted, ...recentModelKeys.filter(k => !converted.includes(k))];
+            recentModelKeys = merged.slice(0, MAX_RECENT_MODELS);
+          }
+          persistLocalPrefs();
+        }
       }
-      const options = [...catalog.values()].sort((a, b) => a.name.localeCompare(b.name));
+      defaultEffortSetting = data.default_effort || 'low';
+      const defaultProvider = data.provider || 'openrouter';
+      modelCatalog.clear();
+      const providerSet = new Set(Array.isArray(data.providers) ? data.providers : [defaultProvider]);
+      let order = 0;
+      for (const entry of data.models) {
+        const provider = entry.provider || defaultProvider;
+        providerSet.add(provider);
+        modelCatalog.set(modelKey(provider, entry.id), { ...entry, provider, catalogOrder: order++ });
+      }
+      const defaultKey = modelKey(defaultProvider, data.default_model);
+      if (!modelCatalog.has(defaultKey)) {
+        providerSet.add(defaultProvider);
+        modelCatalog.set(defaultKey, {
+          provider: defaultProvider, id: data.default_model,
+          name: data.default_model, efforts: data.efforts, catalogOrder: order++
+        });
+      }
+      modelProviders = [...providerSet];
+      const providerRank = new Map(modelProviders.map((p, idx) => [p, idx]));
+      modelOptions = [...modelCatalog.values()].sort((a, b) => {
+        const pDiff = (providerRank.get(a.provider) ?? 99) - (providerRank.get(b.provider) ?? 99);
+        if (pDiff !== 0) return pDiff;
+        const aCreated = Number.isFinite(a.created) ? a.created : 0;
+        const bCreated = Number.isFinite(b.created) ? b.created : 0;
+        if (aCreated !== bCreated) return bCreated - aCreated;
+        return a.catalogOrder - b.catalogOrder;
+      });
       const labels = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High',
-        xhigh: 'Extra high', max: 'Max' };
+        xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 
       function updateReasoning(role, preferred) {
-        const efforts = catalog.get(picker[role].model.value).efforts || [];
-        const choices = efforts.map((effort) => new Option(labels[effort], effort));
+        const entry = modelCatalog.get(picker[role].model.value);
+        const efforts = entry?.efforts || [];
+        const choices = efforts.map((effort) => ({ label: labels[effort], value: effort }));
         if (!efforts.includes(preferred)) {
-          choices.unshift(new Option(efforts.length ? 'Model default' : 'Not adjustable', ''));
+          choices.unshift({ label: efforts.length ? 'Model default' : 'Not adjustable', value: '' });
         }
-        picker[role].reasoning.replaceChildren(...choices);
+        picker[role].reasoning.options = choices;
         picker[role].reasoning.value = efforts.includes(preferred) ? preferred : '';
         picker[role].reasoning.disabled = efforts.length === 0;
+        renderReasoningPicker();
       }
+      onModelChanged = (role) => {
+        const entry = modelCatalog.get(picker[role].model.value);
+        updateReasoning(role, defaultReasoningFor(entry));
+      };
+
       const saved = JSON.parse(sessionStorage.getItem('reload-pickers') || '{}');
       sessionStorage.removeItem('reload-pickers');
       for (const role of ['orchestrator', 'subagents']) {
-        const select = picker[role].model;
-        select.replaceChildren(...options.map(({ id, name }) => new Option(name === id ? id : `${name} (${id})`, id)));
-        select.value = catalog.has(saved[role]?.model) ? saved[role].model : data.default_model;
-        select.disabled = false;
-        select.addEventListener('change', () => updateReasoning(role, picker[role].reasoning.value));
-        updateReasoning(role, saved[role]?.reasoning ?? data.default_effort);
+        const savedKey = saved[role]?.model;
+        picker[role].model.value = modelCatalog.has(savedKey) ? savedKey : defaultKey;
+        picker[role].model.disabled = false;
+        const entry = modelCatalog.get(picker[role].model.value);
+        const reloadRouting = saved[role]?.routing;
+        if (saved[role] && reloadRouting !== undefined && isOpenRouterRole(role)) {
+          picker[role].routing.value = (reloadRouting === 'price' || reloadRouting === 'throughput') ? reloadRouting : '';
+        } else {
+          picker[role].routing.value = defaultRoutingFor(entry);
+        }
+        syncRoleProvider(role);
+        updateReasoning(role, saved[role]?.reasoning ?? defaultReasoningFor(entry));
       }
+      if (!recentModelKeys.some(k => k.startsWith(`${defaultProvider}\u0000`))) {
+        recordRecentModel(picker.orchestrator.model.value, false);
+      }
+      modelSearch.disabled = false;
+      modelSearch.placeholder = 'Search models…';
+      renderProviderTabs();
+      updateModelCurrentDisplay();
+      updateRoutingPill();
+      if (modelPickerDetails.open) modelPalette.openView();
       pickerStatus.textContent = '';
     } catch (error) {
-      pickerStatus.textContent = error.message || 'Could not load OpenRouter models.';
+      modelSearch.placeholder = 'Could not load models';
+      pickerStatus.textContent = error.message || 'Could not load models.';
     }
   }
 
@@ -532,11 +2618,299 @@
     markdown.utils.escapeHtml(renderer.renderInlineAsText(tokens[index].children, options, env));
 
   const replies = new Map();
+  const toolCallRows = new Map();
   const replyItems = new Set();
   const markdownUpdates = new Map();
   const copyStatus = document.getElementById('copy-status');
   let pending = [];
   let frame = 0;
+  let sessionProviderName = 'OpenRouter';
+  let sessionRevision = 'working-tree';
+  let sessionPid = null;
+  let sessionIdText = '';
+  let sessionConnected = false;
+
+  function formatStatusLine(prefix = '') {
+    const parts = [sessionProviderName, sessionRevision];
+    if (sessionPid) parts.push(`PID ${sessionPid}`);
+    if (sessionIdText) parts.push(`Session ${sessionIdText}`);
+    return prefix ? `${prefix} · ${parts.join(' · ')}` : parts.join(' · ');
+  }
+
+  function setTurnActive(active) {
+    stopTurnBtn.hidden = !active;
+    stopTurnBtn.disabled = false;
+    stopTurnBtn.textContent = 'Stop';
+  }
+
+  stopTurnBtn.addEventListener('click', async () => {
+    stopTurnBtn.disabled = true;
+    stopTurnBtn.textContent = 'Stopping…';
+    try {
+      await fetch('/api/tasks/stop', { method: 'POST' });
+    } catch (err) {
+      sendError.textContent = 'Stop failed: ' + err.message;
+      stopTurnBtn.disabled = false;
+      stopTurnBtn.textContent = 'Stop';
+    }
+  });
+
+  function prettyToolJson(raw) {
+    if (typeof raw !== 'string') return '';
+    try { return JSON.stringify(JSON.parse(raw), null, 2); }
+    catch { return raw; }
+  }
+
+  function renderDiffPre(diffText) {
+    const pre = document.createElement('pre');
+    pre.className = 'tool-pre';
+    for (const line of String(diffText).split('\n')) {
+      const span = document.createElement('span');
+      span.className = 'diff-line';
+      if (line.startsWith('+++') || line.startsWith('---')) span.classList.add('diff-hunk');
+      else if (line.startsWith('@@')) span.classList.add('diff-hunk');
+      else if (line.startsWith('+')) span.classList.add('diff-add');
+      else if (line.startsWith('-')) span.classList.add('diff-del');
+      span.textContent = line;
+      pre.append(span);
+    }
+    return pre;
+  }
+
+  function renderToolSection(label, content, isDiff = false) {
+    const wrap = document.createElement('div');
+    const head = document.createElement('p');
+    head.className = 'tool-section-label';
+    head.textContent = label;
+    wrap.append(head);
+    if (isDiff) {
+      wrap.append(renderDiffPre(content));
+    } else {
+      const pre = document.createElement('pre');
+      pre.className = 'tool-pre';
+      pre.textContent = content;
+      wrap.append(pre);
+    }
+    return wrap;
+  }
+
+  function renderToolCallEvent(event) {
+    const callId = event.call_id || `call-${event.id}`;
+    let row = toolCallRows.get(callId);
+    if (!row) {
+      const li = document.createElement('li');
+      li.className = 'tool-call-row';
+      const details = document.createElement('details');
+      details.className = 'tool-call';
+      const summary = document.createElement('summary');
+      const dot = document.createElement('span');
+      dot.className = 'tool-dot running';
+      const cmd = document.createElement('span');
+      cmd.className = 'tool-call-cmd';
+      const author = document.createElement('span');
+      author.className = 'tool-call-author';
+      const sumText = document.createElement('span');
+      sumText.className = 'tool-call-summary';
+      const meta = document.createElement('span');
+      meta.className = 'tool-call-meta';
+      summary.append(dot, cmd, author, sumText, meta);
+      const body = document.createElement('div');
+      body.className = 'tool-call-body';
+      details.append(summary, body);
+      li.append(details);
+      timeline.append(li);
+      row = { li, details, dot, cmd, author, sumText, meta, body, arguments: '' };
+      toolCallRows.set(callId, row);
+    }
+    if (event.arguments) row.arguments = event.arguments;
+    const st = event.status || (event.event === 'command.finished' ? 'ok' : 'running');
+    row.dot.className = `tool-dot ${st}`;
+    row.dot.title = st;
+    const cmdLabel = [event.command, event.op].filter(Boolean).join(' · ') || 'tool';
+    row.cmd.textContent = cmdLabel;
+    row.author.textContent = event.task_id?.startsWith('subagent-') ? `Subagent ${event.task_id.slice(9)}` : '';
+    row.author.hidden = !row.author.textContent;
+    row.sumText.textContent = event.summary || '';
+    row.sumText.title = event.summary || '';
+    const metaBits = [];
+    if (st === 'running') metaBits.push('running…');
+    else if (st === 'error') metaBits.push('error');
+    else if (st === 'interrupted') metaBits.push('stopped');
+    if (Number.isFinite(event.elapsed_ms)) metaBits.push(formatDurationMs(event.elapsed_ms));
+    if (event.revision) metaBits.push(event.revision);
+    row.meta.textContent = metaBits.join(' · ');
+
+    const bodyNodes = [];
+    if (row.arguments) bodyNodes.push(renderToolSection('Arguments', prettyToolJson(row.arguments)));
+    if (event.diff) bodyNodes.push(renderToolSection('Diff', event.diff, true));
+    if (event.result) bodyNodes.push(renderToolSection('Result', prettyToolJson(event.result)));
+    row.body.replaceChildren(...bodyNodes);
+
+    if (event.event === 'command.finished' && event.command === 'lisp') {
+      loadCapabilities();
+    }
+  }
+
+  function renderRevisionEvent(event) {
+    const activated = event.event === 'revision.activated';
+    const li = document.createElement('li');
+    li.className = 'revision-row';
+    const details = document.createElement('details');
+    details.className = `revision-card ${activated ? 'is-ok' : 'is-error'}`;
+    const summary = document.createElement('summary');
+    const dot = document.createElement('span');
+    dot.className = `tool-dot ${activated ? 'ok' : 'error'}`;
+    const badge = document.createElement('span');
+    badge.className = 'tool-call-cmd';
+    if (activated) {
+      badge.textContent = event.rollback
+        ? `rollback → ${event.revision}`
+        : `${event.parent ? `${event.parent} → ` : ''}${event.revision}`;
+    } else {
+      badge.textContent = `activation failed (${event.revision || sessionRevision})`;
+    }
+    const text = document.createElement('span');
+    text.className = 'tool-call-summary';
+    text.textContent = event.summary || event.error || '';
+    const meta = document.createElement('span');
+    meta.className = 'tool-call-meta';
+    const metaParts = [];
+    if (Array.isArray(event.paths) && event.paths.length) metaParts.push(event.paths.join(', '));
+    if (event.pid) metaParts.push(`PID ${event.pid}`);
+    meta.textContent = metaParts.join(' · ');
+    summary.append(dot, badge, text, meta);
+
+    const body = document.createElement('div');
+    body.className = 'tool-call-body';
+    if (event.error) body.append(renderToolSection('Diagnostic', event.error));
+    if (Array.isArray(event.paths) && event.paths.length) {
+      body.append(renderToolSection('Changed files', event.paths.join('\n')));
+    }
+    if (event.diff) body.append(renderToolSection('Diff', event.diff, true));
+    details.append(summary, body);
+    li.append(details);
+    timeline.append(li);
+
+    if (activated && event.revision) {
+      sessionRevision = event.revision;
+      if (event.pid) sessionPid = event.pid;
+      if (sessionConnected) status.textContent = formatStatusLine();
+      loadCapabilities();
+    }
+  }
+
+  async function loadCapabilities() {
+    if (!toolsGrid) return;
+    try {
+      const res = await fetch('/api/capabilities', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (data.revision) {
+        sessionRevision = data.revision;
+        if (data.pid) sessionPid = data.pid;
+        if (sessionConnected) status.textContent = formatStatusLine();
+      }
+      const metaFrag = document.createDocumentFragment();
+      const cmds = Array.isArray(data.commands) ? data.commands : [];
+      const exts = Array.isArray(data.extensions) ? data.extensions : [];
+      const customCount = cmds.filter(c => !c.builtin).length;
+      for (const chip of [
+        `Revision ${data.revision || sessionRevision}`,
+        data.pid ? `SBCL PID ${data.pid}` : null,
+        `${cmds.length} tools${customCount ? ` (${customCount} live)` : ''}`,
+        `${exts.length} ${exts.length === 1 ? 'extension' : 'extensions'}`
+      ].filter(Boolean)) {
+        const sp = document.createElement('span');
+        sp.textContent = chip;
+        metaFrag.append(sp);
+      }
+      toolsMeta.replaceChildren(metaFrag);
+
+      const gridFrag = document.createDocumentFragment();
+      for (const cmd of cmds) {
+        const card = document.createElement('section');
+        card.className = cmd.builtin ? 'tool-card' : 'tool-card is-custom';
+
+        const head = document.createElement('div');
+        head.className = 'tool-card-head';
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'tool-card-title';
+        const h2 = document.createElement('h2');
+        h2.textContent = cmd.title || cmd.name;
+        const tag = document.createElement('code');
+        tag.className = 'tool-tag';
+        tag.textContent = cmd.prefix || `[[${cmd.name}]]`;
+        titleWrap.append(h2, tag);
+
+        const badges = document.createElement('div');
+        badges.className = 'tool-card-badges';
+        if (!cmd.builtin) {
+          const customBadge = document.createElement('span');
+          customBadge.className = 'tool-badge-custom';
+          customBadge.textContent = `Custom · ${cmd.revision || sessionRevision}`;
+          badges.append(customBadge);
+        }
+        const scope = document.createElement('small');
+        scope.className = 'tool-scope';
+        scope.textContent = cmd.scope === 'orchestrator' ? 'Orchestrator only' : 'All agents';
+        badges.append(scope);
+
+        head.append(titleWrap, badges);
+        card.append(head);
+
+        if (cmd.description) {
+          const desc = document.createElement('p');
+          desc.className = 'tool-card-desc';
+          desc.textContent = cmd.description;
+          card.append(desc);
+        }
+
+        const groups = Array.isArray(cmd.groups) ? cmd.groups : [];
+        if (groups.length) {
+          const groupsDiv = document.createElement('div');
+          groupsDiv.className = 'tool-groups';
+          for (const g of groups) {
+            const gDiv = document.createElement('div');
+            gDiv.className = 'tool-group';
+            const h3 = document.createElement('h3');
+            h3.textContent = g.title || '';
+            const ul = document.createElement('ul');
+            for (const item of (Array.isArray(g.items) ? g.items : [])) {
+              const li = document.createElement('li');
+              li.textContent = item;
+              ul.append(li);
+            }
+            gDiv.append(h3, ul);
+            groupsDiv.append(gDiv);
+          }
+          card.append(groupsDiv);
+        }
+
+        if (cmd.source || cmd.revision) {
+          const foot = document.createElement('div');
+          foot.className = 'tool-card-foot';
+          if (cmd.source) {
+            const src = document.createElement('span');
+            src.textContent = cmd.source;
+            foot.append(src);
+          }
+          if (cmd.revision) {
+            const rev = document.createElement('span');
+            rev.textContent = `rev ${cmd.revision}`;
+            foot.append(rev);
+          }
+          card.append(foot);
+        }
+        gridFrag.append(card);
+      }
+      toolsGrid.replaceChildren(gridFrag);
+    } catch (err) {
+      const p = document.createElement('p');
+      p.className = 'tool-subtitle';
+      p.textContent = `Could not load capabilities: ${err.message}`;
+      toolsGrid.replaceChildren(p);
+    }
+  }
 
   function copyButton(row, kind) {
     const button = document.createElement('button');
@@ -588,12 +2962,25 @@
     header.style.top = `${Math.max(0, top)}px`;
   }
 
-  function render(event) {
+  function render(event, live = false) {
     const name = event.event;
+    if (name === 'command.started' || name === 'command.finished') {
+      renderToolCallEvent(event);
+      return;
+    }
+    if (name === 'revision.activated' || name === 'revision.failed') {
+      renderRevisionEvent(event);
+      return;
+    }
     const prompt = name === 'prompt.accepted';
     const delta = name === 'assistant.delta';
     const status = event.status;
     const terminal = name === 'assistant.completed' || status === 'failed' || status === 'cancelled';
+    const isSubagent = Boolean(event.task_id?.startsWith('subagent-'));
+    if (live) {
+      if (prompt) setTurnActive(true);
+      else if (terminal && !isSubagent) setTurnActive(false);
+    }
     let row = prompt ? null : replies.get(event.message_id);
     if (!row) {
       const item = document.createElement('li');
@@ -648,7 +3035,7 @@
     frame = 0;
     const page = document.scrollingElement;
     const follow = page.scrollHeight - page.clientHeight - page.scrollTop <= 4;
-    for (const event of pending) render(event);
+    for (const item of pending) render(item.event, item.live);
     pending.length = 0;
     const selection = document.getSelection();
     const range = selection && !selection.isCollapsed ? selection.getRangeAt(0) : null;
@@ -658,8 +3045,12 @@
       body.innerHTML = markdown.render(source);
       markdownUpdates.delete(body);
     }
-    for (const row of replyItems)
-      if (row.source.length !== row.posLen) { row.posLen = row.source.length; placeReplyHeader(row); }
+    for (const row of replyItems) {
+      if (!markdownUpdates.has(row.body) && row.source !== row.posSource) {
+        row.posSource = row.source;
+        placeReplyHeader(row);
+      }
+    }
     if (follow) page.scrollTop = page.scrollHeight;
     updateNavigation();
     // Streaming re-renders bodies, which destroys marks; rebuild them.
@@ -679,10 +3070,17 @@
       const response = await fetch('/api/session');
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const state = await response.json();
-      const description = `OpenRouter · ${state.revision} · Session ${state.session_id}`;
-      if (!model.value && model.disabled) model.options[0].textContent = state.model;
-      pending = state.events;
+      sessionProviderName = state.provider_name || 'OpenRouter';
+      sessionRevision = state.revision || 'working-tree';
+      sessionPid = state.pid || null;
+      sessionIdText = state.session_id || '';
+      if (state.model) {
+        fallbackModelName = state.model;
+        updateModelCurrentDisplay();
+      }
+      pending = (state.events || []).map(event => ({ event, live: false }));
       flush();
+      setTurnActive(Boolean(state.active_task));
 
       let cursor = state.cursor;
       let source;
@@ -690,20 +3088,25 @@
         source?.close();
         if (document.hidden) return;
         source = new EventSource(`/api/events?after=${cursor}`);
-        source.onopen = () => { status.textContent = description; };
+        source.onopen = () => {
+          sessionConnected = true;
+          status.textContent = formatStatusLine();
+        };
         source.onerror = () => {
+          sessionConnected = false;
           status.textContent = source.readyState === EventSource.CLOSED
             ? 'Disconnected · reload to reconnect'
-            : `Reconnecting… · ${description}`;
+            : formatStatusLine('Reconnecting…');
         };
-        for (const name of ['prompt.accepted', 'assistant.delta', 'assistant.completed', 'task.status'])
+        for (const name of ['prompt.accepted', 'assistant.delta', 'assistant.completed', 'task.status',
+                            'command.started', 'command.finished', 'revision.activated', 'revision.failed'])
           source.addEventListener(name, receive);
       }
       function receive(message) {
         const id = Number(message.lastEventId);
         if (id <= cursor) return;
         cursor = id;
-        pending.push(JSON.parse(message.data));
+        pending.push({ event: JSON.parse(message.data), live: true });
         scheduleFlush();
       }
       document.addEventListener('visibilitychange', subscribe);
@@ -721,13 +3124,22 @@
     send.disabled = true;
     sendError.textContent = '';
     try {
+      const orch = selectedModel(model);
+      const sub = selectedModel(picker.subagents.model);
+      recordRecentModel(picker.orchestrator.model.value);
+      if (picker.subagents.model.value !== picker.orchestrator.model.value) {
+        recordRecentModel(picker.subagents.model.value);
+      }
       const response = await fetch('/api/prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          text, model: model.value || undefined, reasoning: reasoning.value || null,
-          subagent_model: picker.subagents.model.value || undefined,
-          subagent_reasoning: picker.subagents.reasoning.value || null
+          text,
+          provider: orch.provider, model: orch.model, reasoning: reasoning.value || null,
+          routing: picker.orchestrator.routing.value || null,
+          subagent_provider: sub.provider, subagent_model: sub.model,
+          subagent_reasoning: picker.subagents.reasoning.value || null,
+          subagent_routing: picker.subagents.routing.value || null
         })
       });
       if (!response.ok) throw new Error((await response.json()).error || 'HTTP ' + response.status);
@@ -747,33 +3159,926 @@
     }
   });
   for (const tablist of document.querySelectorAll('[role="tablist"]')) {
+    if (tablist === modelProviderTabs) continue;
+    const isPageTabs = tablist.classList.contains('page-tabs');
+    const isModelRoleTabs = tablist === modelRoleTabs;
+    const isRoutingRoleTabs = tablist === routingRoleTabs;
+    const isReasoningRoleTabs = tablist === reasoningRoleTabs;
+    const isSharedRoleTabs = isModelRoleTabs || isRoutingRoleTabs || isReasoningRoleTabs;
     let chatScroll = 0;
     const tabs = [...tablist.querySelectorAll('[role="tab"]')];
-    function activate(tab) {
-      if (tab.getAttribute('aria-selected') === 'true') return;
+    function activate(tab, fromClick = false) {
+      if (tab.getAttribute('aria-selected') === 'true') {
+        if (isModelRoleTabs && fromClick && !modelSearch.disabled) modelSearch.focus();
+        return;
+      }
+      if (isPageTabs) {
+        if (!chatPage.hidden) chatScroll = window.scrollY;
+        if (tab.id !== 'chat-tab' && !findbar.hidden) closeFindbar();
+      }
       for (const item of tabs) {
         const active = item === tab;
         item.setAttribute('aria-selected', String(active));
         item.tabIndex = active ? 0 : -1;
-        document.getElementById(item.getAttribute('aria-controls')).hidden = !active;
+        if (!isSharedRoleTabs) {
+          document.getElementById(item.getAttribute('aria-controls')).hidden = !active;
+        }
       }
-      window.scrollTo(0, 0);
+      if (isModelRoleTabs) {
+        activeModelRole = tab.dataset.role;
+        modelPickerPanel.setAttribute('aria-labelledby', tab.id);
+        syncRoleProvider(activeModelRole);
+        renderProviderTabs();
+        updateModelCurrentDisplay();
+        modelPalette.refilter(true);
+        if (fromClick && !modelSearch.disabled) modelSearch.focus();
+      } else if (isRoutingRoleTabs) {
+        activeRoutingRole = tab.dataset.role;
+        routingPickerPanel.setAttribute('aria-labelledby', tab.id);
+        refreshStandaloneRouting(fromClick);
+      } else if (isReasoningRoleTabs) {
+        activeReasoningRole = tab.dataset.role;
+        reasoningPickerPanel.setAttribute('aria-labelledby', tab.id);
+        renderReasoningPicker();
+      }
+      if (isSharedRoleTabs && typeof syncBenchPickerButtons === 'function') syncBenchPickerButtons();
+      if (isPageTabs) {
+        for (const openPicker of document.querySelectorAll('.palette-picker[open]')) openPicker.open = false;
+        placePickersForTab(tab.id);
+        if (tab.id === 'tools-tab') loadCapabilities();
+        if (tab.id === 'benchmark-tab') loadBenchmarks();
+        window.scrollTo(0, tab.id === 'chat-tab' ? chatScroll : 0);
+      }
     }
     tablist.addEventListener('click', (event) => {
       const tab = event.target.closest('[role="tab"]');
-      if (tab) activate(tab);
+      if (tab) activate(tab, true);
     });
     tablist.addEventListener('keydown', (event) => {
       const index = tabs.indexOf(document.activeElement);
       if (index < 0) return;
+      if (isModelRoleTabs && event.key === 'ArrowDown' && !modelSearch.disabled) {
+        event.preventDefault();
+        modelSearch.focus();
+        return;
+      }
       const step = { ArrowRight: 1, ArrowLeft: -1, Home: -index, End: tabs.length - 1 - index }[event.key];
       if (step === undefined) return;
       event.preventDefault();
       const next = tabs[(index + step + tabs.length) % tabs.length];
-      activate(next);
+      activate(next, false);
       next.focus();
     });
   }
+
+  // Benchmark tab controller (reuses the Chat Orchestrator/Subagents pickers).
+  const agentPickersEl = document.getElementById('agent-pickers');
+  const chatPickersSlot = document.getElementById('chat-pickers-slot');
+  const benchmarkPickersSlot = document.getElementById('benchmark-pickers-slot');
+  const benchSuiteSelect = document.getElementById('bench-suite-select');
+  const benchAgentBox = document.getElementById('bench-agent-box');
+  const benchOrchModelVal = document.getElementById('bench-orch-model');
+  const benchOrchRoutingVal = document.getElementById('bench-orch-routing');
+  const benchOrchReasoningVal = document.getElementById('bench-orch-reasoning');
+  const benchSubModelVal = document.getElementById('bench-sub-model');
+  const benchSubRoutingVal = document.getElementById('bench-sub-routing');
+  const benchSubReasoningVal = document.getElementById('bench-sub-reasoning');
+  const benchPickerButtons = [...document.querySelectorAll('[data-bench-picker]')];
+  const benchOptionsEl = document.getElementById('bench-options');
+  const benchRunBtn = document.getElementById('bench-run-btn');
+  const benchStopBtn = document.getElementById('bench-stop-btn');
+  const benchWarn = document.getElementById('bench-warn');
+  const benchError = document.getElementById('bench-error');
+  const benchRunsList = document.getElementById('bench-runs-list');
+  const benchFilterSuite = document.getElementById('bench-filter-suite');
+  const benchClearBtn = document.getElementById('bench-clear-btn');
+  const benchClearLabel = document.getElementById('bench-clear-label');
+
+  const TRASH_SVG = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+  let benchClearConfirmTimer = null;
+  let benchClearArmed = false;
+
+  function resetBenchClearConfirm() {
+    clearTimeout(benchClearConfirmTimer);
+    benchClearConfirmTimer = null;
+    benchClearArmed = false;
+    benchClearBtn.classList.remove('is-confirm');
+    benchClearLabel.textContent = '';
+  }
+
+  function deletableVisibleRuns() {
+    const filter = benchFilterSuite.value;
+    const visible = filter ? benchRuns.filter(r => r.suite === filter) : benchRuns;
+    return visible.filter(r => r.status !== 'running');
+  }
+
+  let benchSuites = [];
+  let benchSelectedSuite = 'swe-bench';
+  let benchRuns = [];
+  let benchActiveRunId = null;
+  let benchSelectedRunId = null;
+  let benchSelectedRunData = null;
+  let benchPollTimer = null;
+  const benchOptionValues = {
+    'swe-bench': { limit: 5, token_budget: 100000 },
+    synthetic: { trials: 1 },
+    polyglot: { repo_path: '/tmp/polyglot', token_budget: 100000 }
+  };
+
+  function placePickersForTab(tabId) {
+    if (!agentPickersEl) return;
+    const target = tabId === 'benchmark-tab' ? benchmarkPickersSlot : chatPickersSlot;
+    if (target && agentPickersEl.parentElement !== target) {
+      target.append(agentPickersEl);
+    }
+    if (tabId === 'benchmark-tab') updateBenchmarkAgentSummary();
+  }
+
+  function syncBenchPickerButtons() {
+    if (!benchPickerButtons.length) return;
+    for (const btn of benchPickerButtons) {
+      const kind = btn.dataset.benchPicker;
+      const role = btn.dataset.role;
+      const expanded = (kind === 'model' && modelPickerDetails.open && activeModelRole === role)
+        || (kind === 'routing' && routingPickerDetails.open && activeRoutingRole === role)
+        || (kind === 'reasoning' && reasoningPickerDetails.open && activeReasoningRole === role);
+      btn.setAttribute('aria-expanded', String(expanded));
+    }
+  }
+
+  function updateBenchmarkAgentSummary() {
+    if (!benchOrchModelVal) return;
+    const orchEntry = modelCatalog.get(picker.orchestrator.model.value);
+    const subEntry = modelCatalog.get(picker.subagents.model.value);
+    benchOrchModelVal.textContent = formatShortModelLabel(orchEntry);
+    benchSubModelVal.textContent = formatShortModelLabel(subEntry);
+    benchOrchModelVal.closest('button').title = formatModelLabel(orchEntry);
+    benchSubModelVal.closest('button').title = formatModelLabel(subEntry);
+
+    const orchOR = isOpenRouterRole('orchestrator');
+    const subOR = isOpenRouterRole('subagents');
+    const orchRouteBtn = benchOrchRoutingVal.closest('button');
+    const subRouteBtn = benchSubRoutingVal.closest('button');
+    orchRouteBtn.hidden = !orchOR;
+    subRouteBtn.hidden = !subOR;
+    if (orchOR) benchOrchRoutingVal.textContent = routingLabelFor(picker.orchestrator.routing.value, true);
+    if (subOR) benchSubRoutingVal.textContent = routingLabelFor(picker.subagents.routing.value, true);
+
+    benchOrchReasoningVal.textContent = reasoningLabel('orchestrator');
+    benchSubReasoningVal.textContent = reasoningLabel('subagents');
+    syncBenchPickerButtons();
+  }
+
+  function toggleBenchPicker(kind, role) {
+    const map = {
+      model: { details: modelPickerDetails, tabs: modelRoleTabs, getRole: () => activeModelRole },
+      routing: { details: routingPickerDetails, tabs: routingRoleTabs, getRole: () => activeRoutingRole },
+      reasoning: { details: reasoningPickerDetails, tabs: reasoningRoleTabs, getRole: () => activeReasoningRole }
+    };
+    const target = map[kind];
+    if (!target) return;
+    if (target.details.open && target.getRole() === role) {
+      target.details.open = false;
+      syncBenchPickerButtons();
+      return;
+    }
+    for (const [k, item] of Object.entries(map)) {
+      if (k !== kind && item.details.open) item.details.open = false;
+    }
+    const roleTab = target.tabs.querySelector(`[data-role="${role}"]`);
+    if (roleTab && roleTab.getAttribute('aria-selected') !== 'true') {
+      roleTab.click();
+    }
+    if (!target.details.open) {
+      target.details.open = true;
+    } else if (kind === 'model' && !modelSearch.disabled) {
+      modelSearch.focus();
+    }
+    syncBenchPickerButtons();
+  }
+
+  for (const btn of benchPickerButtons) {
+    btn.addEventListener('click', () => toggleBenchPicker(btn.dataset.benchPicker, btn.dataset.role));
+  }
+
+  function formatDurationMs(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    const s = ms / 1000;
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    const rem = Math.round(s % 60);
+    return `${m}m ${rem}s`;
+  }
+
+  function formatBenchTimestamp(unixSec) {
+    if (!Number.isFinite(unixSec) || unixSec <= 0) return '';
+    try {
+      return new Date(unixSec * 1000).toLocaleString(undefined, {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+      });
+    } catch { return ''; }
+  }
+
+  function formatBenchUsd(usd) {
+    if (!Number.isFinite(usd)) return null;
+    if (usd === 0) return '$0.00';
+    if (usd < 0.01) return `$${usd.toFixed(4)}`;
+    return `$${usd.toFixed(2)}`;
+  }
+
+  function formatBenchTokens(tokens) {
+    if (!Number.isFinite(tokens)) return null;
+    if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(2)}M tok`;
+    if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k tok`;
+    return `${Math.round(tokens)} tok`;
+  }
+
+  function formatSavedAgentSpec(spec) {
+    if (!spec || typeof spec !== 'object') return '—';
+    const modelId = spec.model || 'default';
+    const shortModel = modelId.includes('/') ? modelId.slice(modelId.lastIndexOf('/') + 1) : modelId;
+    const parts = [shortModel];
+    if (spec.reasoning) parts.push(spec.reasoning);
+    return parts.join(' · ');
+  }
+
+  function formatSavedAgentsCompact(agents) {
+    if (!agents || typeof agents !== 'object') return '';
+    const oText = formatSavedAgentSpec(agents.orchestrator);
+    const sText = formatSavedAgentSpec(agents.subagents);
+    if (!agents.subagents || oText === sText) return oText;
+    return `${oText} → ${sText}`;
+  }
+
+  function applyAgentsToPickers(agents) {
+    if (!agents || typeof agents !== 'object') return;
+    let applied = 0;
+    for (const [role, spec] of [['orchestrator', agents.orchestrator], ['subagents', agents.subagents || agents.orchestrator]]) {
+      if (!spec || !spec.model) continue;
+      const key = modelKey(spec.provider || 'openrouter', spec.model);
+      if (modelCatalog.has(key)) {
+        picker[role].model.value = key;
+        const entry = modelCatalog.get(key);
+        activeModelProvider[role] = entry.provider;
+        picker[role].routing.value = (entry.provider === 'openrouter' && (spec.routing === 'price' || spec.routing === 'throughput'))
+          ? spec.routing : '';
+        onModelChanged(role);
+        if (spec.reasoning && picker[role].reasoning.options.some(o => o.value === spec.reasoning)) {
+          picker[role].reasoning.value = spec.reasoning;
+        }
+        applied++;
+      }
+    }
+    if (applied > 0) {
+      renderProviderTabs();
+      updateModelCurrentDisplay();
+      updateRoutingPill();
+      renderReasoningPicker();
+      benchError.textContent = '';
+    } else {
+      benchError.textContent = 'Saved agent models are not in the active catalog.';
+    }
+  }
+
+  function currentSuiteSpec() {
+    return benchSuites.find(s => s.id === benchSelectedSuite) || benchSuites[0] || null;
+  }
+
+  function renderBenchSuites() {
+    const frag = document.createDocumentFragment();
+    const groups = [
+      ['Agent suites', benchSuites.filter(s => s.uses_agents)],
+      ['Local suites', benchSuites.filter(s => !s.uses_agents)]
+    ];
+    for (const [label, list] of groups) {
+      if (!list.length) continue;
+      const og = document.createElement('optgroup');
+      og.label = label;
+      for (const suite of list) {
+        const opt = document.createElement('option');
+        opt.value = suite.id;
+        opt.textContent = suite.name;
+        og.append(opt);
+      }
+      frag.append(og);
+    }
+    benchSuiteSelect.replaceChildren(frag);
+    benchSuiteSelect.value = benchSelectedSuite;
+
+    const spec = currentSuiteSpec();
+    if (!spec) {
+      benchAgentBox.hidden = true;
+      benchWarn.textContent = '';
+      benchOptionsEl.replaceChildren();
+      return;
+    }
+    benchAgentBox.hidden = !spec.uses_agents;
+    benchWarn.textContent = spec.ready ? '' : (spec.ready_note || 'Setup required');
+    renderBenchOptions(spec);
+    updateBenchFilterOptions();
+  }
+
+  function updateBenchFilterOptions() {
+    const prev = benchFilterSuite.value;
+    const frag = document.createDocumentFragment();
+    const allOpt = document.createElement('option');
+    allOpt.value = '';
+    allOpt.textContent = 'All suites';
+    frag.append(allOpt);
+    for (const suite of benchSuites) {
+      const opt = document.createElement('option');
+      opt.value = suite.id;
+      opt.textContent = suite.name;
+      frag.append(opt);
+    }
+    benchFilterSuite.replaceChildren(frag);
+    if ([...benchFilterSuite.options].some(o => o.value === prev)) benchFilterSuite.value = prev;
+  }
+
+  function renderBenchOptions(spec) {
+    const frag = document.createDocumentFragment();
+    const vals = benchOptionValues[spec.id] || {};
+    if (spec.id === 'swe-bench') {
+      const s1 = document.createElement('select');
+      s1.setAttribute('aria-label', 'Issues');
+      for (const [val, label] of [[1, '1 issue'], [3, '3 issues'], [5, '5 issues'], [10, '10 issues'], [20, '20 issues']]) {
+        const opt = document.createElement('option');
+        opt.value = String(val);
+        opt.textContent = label;
+        s1.append(opt);
+      }
+      s1.value = String(vals.limit ?? 5);
+      s1.addEventListener('change', () => { benchOptionValues['swe-bench'].limit = Number(s1.value); });
+
+      const s2 = document.createElement('select');
+      s2.setAttribute('aria-label', 'Token budget');
+      for (const [val, label] of [[50000, '50k tok'], [100000, '100k tok'], [200000, '200k tok'], [0, 'No token cap']]) {
+        const opt = document.createElement('option');
+        opt.value = String(val);
+        opt.textContent = label;
+        s2.append(opt);
+      }
+      s2.value = String(vals.token_budget ?? 100000);
+      s2.addEventListener('change', () => { benchOptionValues['swe-bench'].token_budget = Number(s2.value); });
+      frag.append(s1, s2);
+    } else if ('trials' in (spec.defaults || {})) {
+      const s1 = document.createElement('select');
+      s1.setAttribute('aria-label', 'Trials');
+      for (const [val, label] of [[1, '1 trial'], [2, '2 trials'], [3, '3 trials']]) {
+        const opt = document.createElement('option');
+        opt.value = String(val);
+        opt.textContent = label;
+        s1.append(opt);
+      }
+      s1.value = String(vals.trials ?? 1);
+      s1.addEventListener('change', () => { (benchOptionValues[spec.id] ??= {}).trials = Number(s1.value); });
+      frag.append(s1);
+    } else if (spec.id === 'polyglot') {
+      const i1 = document.createElement('input');
+      i1.type = 'text';
+      i1.setAttribute('aria-label', 'Polyglot repo path');
+      i1.value = vals.repo_path || '/tmp/polyglot';
+      i1.placeholder = '/tmp/polyglot';
+      i1.size = 18;
+      i1.addEventListener('input', () => { benchOptionValues.polyglot.repo_path = i1.value; });
+
+      const s2 = document.createElement('select');
+      s2.setAttribute('aria-label', 'Token budget');
+      for (const [val, label] of [[100000, '100k tok'], [200000, '200k tok'], [0, 'No token cap']]) {
+        const opt = document.createElement('option');
+        opt.value = String(val);
+        opt.textContent = label;
+        s2.append(opt);
+      }
+      s2.value = String(vals.token_budget ?? 100000);
+      s2.addEventListener('change', () => { benchOptionValues.polyglot.token_budget = Number(s2.value); });
+      frag.append(i1, s2);
+    }
+    benchOptionsEl.replaceChildren(frag);
+  }
+
+  benchSuiteSelect.addEventListener('change', () => {
+    benchSelectedSuite = benchSuiteSelect.value;
+    benchError.textContent = '';
+    renderBenchSuites();
+  });
+
+  function updateBenchControls() {
+    const running = Boolean(benchActiveRunId);
+    benchRunBtn.disabled = running;
+    benchRunBtn.textContent = running ? 'Running…' : 'Run';
+    benchStopBtn.hidden = !running;
+    benchFilterSuite.hidden = benchRuns.length < 2;
+  }
+
+  function buildBenchDetailElement(run, openKeys) {
+    const panel = document.createElement('div');
+    panel.className = 'bench-detail';
+    panel.dataset.runId = run.id;
+
+    const bar = document.createElement('div');
+    bar.className = 'bench-detail-bar';
+    const meta = document.createElement('div');
+    meta.className = 'bench-detail-meta';
+    const bits = [];
+    if (run.uses_agents && run.agents) {
+      const o = formatSavedAgentSpec(run.agents.orchestrator);
+      const s = formatSavedAgentSpec(run.agents.subagents || run.agents.orchestrator);
+      bits.push(o === s ? `Agents: ${o}` : `Orch: ${o} · Sub: ${s}`);
+    }
+    if (run.revision) bits.push(run.branch ? `${run.revision} (${run.branch})` : run.revision);
+    if (Number.isFinite(run.duration_ms)) bits.push(formatDurationMs(run.duration_ms));
+    const tok = formatBenchTokens(run.summary?.tokens);
+    if (tok) bits.push(tok);
+    const usd = formatBenchUsd(run.summary?.usd);
+    if (usd) bits.push(usd);
+    if (run.uses_agents && run.summary?.subagent_calls) bits.push(`${run.summary.subagent_calls} subagent calls`);
+    for (const bit of bits) {
+      const sp = document.createElement('span');
+      sp.textContent = bit;
+      meta.append(sp);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'bench-detail-actions';
+    if (run.uses_agents && run.agents) {
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = 'bench-link-btn';
+      useBtn.textContent = 'Use agents';
+      useBtn.onclick = () => applyAgentsToPickers(run.agents);
+      actions.append(useBtn);
+    }
+    if (run.status === 'running') {
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'bench-link-btn danger';
+      stopBtn.textContent = 'Stop';
+      stopBtn.onclick = () => stopBenchmark(run.id);
+      actions.append(stopBtn);
+    } else {
+      const rerunBtn = document.createElement('button');
+      rerunBtn.type = 'button';
+      rerunBtn.className = 'bench-link-btn';
+      rerunBtn.textContent = 'Re-run';
+      rerunBtn.disabled = Boolean(benchActiveRunId);
+      rerunBtn.onclick = () => startBenchmark(run.suite, run.options || {}, run.uses_agents ? run.agents : null);
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'bench-link-btn danger';
+      delBtn.textContent = 'Delete';
+      delBtn.onclick = () => deleteBenchmark(run.id);
+      actions.append(rerunBtn, delBtn);
+    }
+    bar.append(meta, actions);
+    panel.append(bar);
+
+    if (run.status === 'running' && run.progress) {
+      const pw = document.createElement('div');
+      pw.className = 'bench-progress-wrap';
+      const pBar = document.createElement('div');
+      pBar.className = 'bench-progress-bar';
+      const fill = document.createElement('div');
+      fill.className = 'bench-progress-fill';
+      const pct = run.progress.total > 0
+        ? Math.min(100, Math.round((100 * (run.progress.completed || 0)) / run.progress.total))
+        : 15;
+      fill.style.width = `${pct}%`;
+      pBar.append(fill);
+      const pt = document.createElement('span');
+      pt.className = 'bench-progress-text';
+      pt.textContent = run.progress.total
+        ? `${run.progress.completed || 0}/${run.progress.total} · ${run.progress.current || 'Running…'}`
+        : (run.progress.current || 'Running…');
+      pw.append(pBar, pt);
+      panel.append(pw);
+    }
+
+    if (run.error) {
+      const err = document.createElement('p');
+      err.className = 'bench-error';
+      err.textContent = run.error;
+      panel.append(err);
+    }
+
+    const items = Array.isArray(run.items) ? run.items : [];
+    if (items.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'bench-table-wrap';
+      const table = document.createElement('table');
+      table.className = 'bench-table';
+      const thead = document.createElement('thead');
+      const hr = document.createElement('tr');
+      const isLatency = run.suite === 'file-tools' || run.suite === 'git-tools';
+      const cols = isLatency
+        ? [['Operation', ''], ['Median ms', 'num'], ['p95 ms', 'num']]
+        : run.uses_agents
+          ? [['Task', ''], ['Status', ''], ['Time', 'num'], ['Cost', 'num']]
+          : [['Phase', ''], ['Status', '']];
+      for (const [label, cls] of cols) {
+        const th = document.createElement('th');
+        th.textContent = label;
+        if (cls) th.className = cls;
+        hr.append(th);
+      }
+      thead.append(hr);
+      table.append(thead);
+
+      const tbody = document.createElement('tbody');
+      for (const it of items) {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        const titleEl = document.createElement('span');
+        titleEl.textContent = it.trial && run.options?.trials > 1 ? `${it.name || it.id} (#${it.trial})` : (it.name || it.id);
+        tdName.append(titleEl);
+
+        if (it.checks && typeof it.checks === 'object') {
+          const checksDiv = document.createElement('div');
+          checksDiv.className = 'bench-checks';
+          for (const [ck, ok] of Object.entries(it.checks)) {
+            const sp = document.createElement('span');
+            sp.className = ok ? 'pass' : 'fail';
+            sp.textContent = `${ok ? '✓' : '✗'} ${ck}`;
+            checksDiv.append(sp);
+          }
+          tdName.append(checksDiv);
+        }
+        if (it.error) {
+          const errLine = document.createElement('div');
+          errLine.className = 'bench-error';
+          errLine.textContent = it.error;
+          tdName.append(errLine);
+        }
+        const detailBlocks = [];
+        if (it.patch) detailBlocks.push(['Patch', it.patch]);
+        if (it.diff && typeof it.diff === 'object' && Object.keys(it.diff).length) {
+          detailBlocks.push(['Diff', Object.entries(it.diff).map(([p, d]) => `--- ${p}\n${d}`).join('\n')]);
+        }
+        if (it.test_output) detailBlocks.push(['Tests', it.test_output]);
+        if (it.reply) detailBlocks.push(['Reply', it.reply]);
+        if (detailBlocks.length) {
+          const det = document.createElement('details');
+          det.className = 'bench-item-details';
+          const key = `item:${it.id || it.name}`;
+          det.dataset.detailKey = key;
+          if (openKeys.has(key)) det.open = true;
+          const sum = document.createElement('summary');
+          sum.textContent = detailBlocks.map(([k]) => k).join(' / ');
+          det.append(sum);
+          for (const [heading, content] of detailBlocks) {
+            const pre = document.createElement('pre');
+            pre.className = 'bench-pre';
+            pre.textContent = `${heading}:\n${content}`;
+            det.append(pre);
+          }
+          tdName.append(det);
+        }
+        tr.append(tdName);
+
+        if (isLatency) {
+          const tdMed = document.createElement('td');
+          tdMed.className = 'num';
+          tdMed.textContent = Number.isFinite(it.median_ms) ? it.median_ms.toFixed(3) : '—';
+          const tdP95 = document.createElement('td');
+          tdP95.className = 'num';
+          tdP95.textContent = Number.isFinite(it.p95_ms) ? it.p95_ms.toFixed(3) : '—';
+          tr.append(tdMed, tdP95);
+        } else {
+          const tdSt = document.createElement('td');
+          const stPill = document.createElement('span');
+          const stClass = it.passed ? 'completed' : (it.status === 'patched' ? 'running' : 'failed');
+          stPill.className = `bench-pill ${stClass}`;
+          stPill.textContent = (it.status || (it.passed ? 'passed' : 'failed')).replace('_', ' ');
+          tdSt.append(stPill);
+          tr.append(tdSt);
+
+          if (run.uses_agents) {
+            const tdDur = document.createElement('td');
+            tdDur.className = 'num';
+            tdDur.textContent = formatDurationMs(it.duration_ms);
+            const tdTok = document.createElement('td');
+            tdTok.className = 'num';
+            tdTok.textContent = formatBenchUsd(it.usd) || formatBenchTokens(it.tokens) || '—';
+            tr.append(tdDur, tdTok);
+          }
+        }
+        tbody.append(tr);
+      }
+      table.append(tbody);
+      wrap.append(table);
+      panel.append(wrap);
+    }
+
+    if (run.log) {
+      const logDet = document.createElement('details');
+      logDet.className = 'bench-item-details';
+      logDet.dataset.detailKey = 'runner-log';
+      if (openKeys.has('runner-log')) logDet.open = true;
+      const logSum = document.createElement('summary');
+      logSum.textContent = 'Log';
+      const pre = document.createElement('pre');
+      pre.className = 'bench-pre';
+      pre.textContent = run.log;
+      logDet.append(logSum, pre);
+      panel.append(logDet);
+    }
+
+    return panel;
+  }
+
+  function renderBenchRunsList() {
+    const openKeys = new Set();
+    const existingDetail = benchRunsList.querySelector('.bench-detail');
+    if (existingDetail && existingDetail.dataset.runId === benchSelectedRunId) {
+      for (const det of existingDetail.querySelectorAll('details[open][data-detail-key]')) {
+        openKeys.add(det.dataset.detailKey);
+      }
+    }
+
+    const filter = benchFilterSuite.value;
+    const visible = filter ? benchRuns.filter(r => r.suite === filter) : benchRuns;
+    const deletable = visible.filter(r => r.status !== 'running');
+    benchClearBtn.hidden = deletable.length === 0;
+    if (!deletable.length && benchClearArmed) resetBenchClearConfirm();
+
+    if (!visible.length) {
+      const empty = document.createElement('p');
+      empty.className = 'bench-empty';
+      empty.textContent = benchRuns.length ? 'No runs match this filter.' : 'No saved runs yet.';
+      benchRunsList.replaceChildren(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const run of visible) {
+      const isSelected = run.id === benchSelectedRunId;
+      const row = document.createElement('div');
+      row.className = `bench-run-row${isSelected ? ' is-selected' : ''}`;
+      row.setAttribute('role', 'button');
+      row.tabIndex = 0;
+
+      const left = document.createElement('div');
+      left.className = 'bench-run-left';
+      const dot = document.createElement('span');
+      dot.className = `bench-dot ${run.status || 'unknown'}`;
+      dot.title = run.status || 'unknown';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'bench-run-name';
+      nameEl.textContent = run.suite_name || run.suite;
+      left.append(dot, nameEl);
+
+      const agentLine = formatSavedAgentsCompact(run.agents);
+      if (agentLine) {
+        const ag = document.createElement('span');
+        ag.className = 'bench-run-agents';
+        ag.textContent = agentLine;
+        left.append(ag);
+      }
+
+      const right = document.createElement('div');
+      right.className = 'bench-run-right';
+      const scoreText = run.summary?.headline
+        || (run.status === 'running'
+          ? (run.progress?.total ? `${run.progress.completed || 0}/${run.progress.total}` : 'Running…')
+          : (run.status || ''));
+      if (scoreText) {
+        const score = document.createElement('span');
+        score.className = 'bench-run-score';
+        score.textContent = scoreText;
+        right.append(score);
+      }
+      if (Number.isFinite(run.duration_ms)) {
+        const dur = document.createElement('span');
+        dur.textContent = formatDurationMs(run.duration_ms);
+        right.append(dur);
+      }
+      if (run.created_at) {
+        const ts = document.createElement('span');
+        ts.textContent = formatBenchTimestamp(run.created_at);
+        right.append(ts);
+      }
+      if (run.status !== 'running') {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'bench-trash-btn';
+        delBtn.setAttribute('aria-label', `Delete ${run.suite_name || run.suite} run`);
+        delBtn.title = 'Delete run';
+        delBtn.innerHTML = TRASH_SVG;
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          deleteBenchmark(run.id);
+        });
+        right.append(delBtn);
+      }
+
+      row.append(left, right);
+      const toggle = () => {
+        if (benchSelectedRunId === run.id) {
+          benchSelectedRunId = null;
+          benchSelectedRunData = null;
+          renderBenchRunsList();
+        } else {
+          selectBenchmarkRun(run.id);
+        }
+      };
+      row.addEventListener('click', toggle);
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggle();
+        }
+      });
+      frag.append(row);
+
+      if (isSelected && benchSelectedRunData && benchSelectedRunData.id === run.id) {
+        frag.append(buildBenchDetailElement(benchSelectedRunData, openKeys));
+      }
+    }
+    benchRunsList.replaceChildren(frag);
+  }
+
+  async function selectBenchmarkRun(runId) {
+    benchSelectedRunId = runId;
+    renderBenchRunsList();
+    try {
+      const res = await fetch(`/api/benchmarks/runs/${encodeURIComponent(runId)}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (benchSelectedRunId === runId) {
+        benchSelectedRunData = data;
+        renderBenchRunsList();
+      }
+    } catch (err) {
+      benchError.textContent = `Could not load run: ${err.message}`;
+    }
+  }
+
+  function scheduleBenchPoll() {
+    clearTimeout(benchPollTimer);
+    benchPollTimer = null;
+    if (benchActiveRunId) {
+      benchPollTimer = setTimeout(() => { loadBenchmarks(true); }, 1500);
+    }
+  }
+
+  async function loadBenchmarks(fromPoll = false) {
+    try {
+      const res = await fetch('/api/benchmarks', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (Array.isArray(data.suites) && data.suites.length) {
+        benchSuites = data.suites;
+        if (!benchSuites.some(s => s.id === benchSelectedSuite)) {
+          benchSelectedSuite = benchSuites[0].id;
+        }
+        if (!fromPoll || !benchSuiteSelect.options.length) renderBenchSuites();
+      }
+      benchActiveRunId = data.active_run_id || null;
+      benchRuns = Array.isArray(data.runs) ? data.runs : [];
+      if (benchSelectedRunId) {
+        const stillExists = benchRuns.some(r => r.id === benchSelectedRunId);
+        if (!stillExists) {
+          benchSelectedRunId = null;
+          benchSelectedRunData = null;
+        } else if (fromPoll || !benchSelectedRunData || benchSelectedRunData.id !== benchSelectedRunId) {
+          const detailRes = await fetch(`/api/benchmarks/runs/${encodeURIComponent(benchSelectedRunId)}`, { cache: 'no-store' });
+          if (detailRes.ok) benchSelectedRunData = await detailRes.json();
+        }
+      }
+      updateBenchControls();
+      renderBenchRunsList();
+      scheduleBenchPoll();
+    } catch (err) {
+      if (!fromPoll) benchError.textContent = 'Could not load benchmarks: ' + err.message;
+    }
+  }
+
+  async function parseBenchResponse(res) {
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch {}
+    if (!res.ok) throw new Error(data?.error || text.trim() || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function startBenchmark(overrideSuite = null, overrideOptions = null, overrideAgents = null) {
+    const suiteId = overrideSuite || benchSelectedSuite;
+    const spec = benchSuites.find(s => s.id === suiteId);
+    if (!spec) return;
+    benchError.textContent = '';
+    const options = overrideOptions || benchOptionValues[suiteId] || {};
+    const payload = { suite: suiteId, options };
+    if (spec.uses_agents) {
+      if (overrideAgents?.orchestrator) {
+        const o = overrideAgents.orchestrator;
+        const s = overrideAgents.subagents || o;
+        Object.assign(payload, {
+          provider: o.provider, model: o.model, reasoning: o.reasoning ?? null, routing: o.routing ?? null,
+          subagent_provider: s.provider, subagent_model: s.model,
+          subagent_reasoning: s.reasoning ?? null, subagent_routing: s.routing ?? null
+        });
+      } else {
+        const orch = selectedModel(model);
+        const sub = selectedModel(picker.subagents.model);
+        recordRecentModel(picker.orchestrator.model.value);
+        if (picker.subagents.model.value !== picker.orchestrator.model.value) {
+          recordRecentModel(picker.subagents.model.value);
+        }
+        Object.assign(payload, {
+          provider: orch.provider, model: orch.model, reasoning: reasoning.value || null,
+          routing: picker.orchestrator.routing.value || null,
+          subagent_provider: sub.provider, subagent_model: sub.model,
+          subagent_reasoning: picker.subagents.reasoning.value || null,
+          subagent_routing: picker.subagents.routing.value || null
+        });
+      }
+    }
+    benchRunBtn.disabled = true;
+    try {
+      const res = await fetch('/api/benchmarks/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await parseBenchResponse(res);
+      benchActiveRunId = data.id;
+      benchSelectedRunId = data.id;
+      benchSelectedRunData = data;
+      await loadBenchmarks();
+    } catch (err) {
+      benchError.textContent = err.message;
+      updateBenchControls();
+    }
+  }
+
+  async function stopBenchmark(runId) {
+    const target = runId || benchActiveRunId;
+    if (!target) return;
+    benchError.textContent = '';
+    try {
+      const res = await fetch(`/api/benchmarks/runs/${encodeURIComponent(target)}/stop`, { method: 'POST' });
+      await parseBenchResponse(res);
+      await loadBenchmarks();
+    } catch (err) {
+      benchError.textContent = err.message;
+    }
+  }
+
+  async function deleteBenchmark(runId) {
+    benchError.textContent = '';
+    try {
+      const res = await fetch(`/api/benchmarks/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
+      await parseBenchResponse(res);
+      if (benchSelectedRunId === runId) {
+        benchSelectedRunId = null;
+        benchSelectedRunData = null;
+      }
+      await loadBenchmarks();
+    } catch (err) {
+      benchError.textContent = err.message;
+    }
+  }
+
+  async function clearFinishedBenchmarks() {
+    const targets = deletableVisibleRuns();
+    if (!targets.length) return;
+    if (!benchClearArmed) {
+      benchClearArmed = true;
+      benchClearBtn.classList.add('is-confirm');
+      benchClearLabel.textContent = `Clear ${targets.length}?`;
+      clearTimeout(benchClearConfirmTimer);
+      benchClearConfirmTimer = setTimeout(resetBenchClearConfirm, 3000);
+      return;
+    }
+    resetBenchClearConfirm();
+    benchClearBtn.disabled = true;
+    benchError.textContent = '';
+    try {
+      for (const run of targets) {
+        const res = await fetch(`/api/benchmarks/runs/${encodeURIComponent(run.id)}`, { method: 'DELETE' });
+        await parseBenchResponse(res);
+        if (benchSelectedRunId === run.id) {
+          benchSelectedRunId = null;
+          benchSelectedRunData = null;
+        }
+      }
+      await loadBenchmarks();
+    } catch (err) {
+      benchError.textContent = err.message;
+      await loadBenchmarks();
+    } finally {
+      benchClearBtn.disabled = false;
+    }
+  }
+
+  benchRunBtn.addEventListener('click', () => startBenchmark());
+  benchStopBtn.addEventListener('click', () => stopBenchmark());
+  benchFilterSuite.addEventListener('change', () => {
+    resetBenchClearConfirm();
+    renderBenchRunsList();
+  });
+  benchClearBtn.addEventListener('click', () => clearFinishedBenchmarks());
 
   let siteVersion;
   async function watchSite() {
@@ -785,8 +4090,10 @@
         if (version !== siteVersion && !input.value && !send.disabled) {
           const saved = {};
           for (const [role, controls] of Object.entries(picker))
-            saved[role] = { model: controls.model.value, reasoning: controls.reasoning.value };
+            saved[role] = { model: controls.model.value, reasoning: controls.reasoning.value, routing: controls.routing.value };
           sessionStorage.setItem('reload-pickers', JSON.stringify(saved));
+          const activeTab = document.querySelector('.page-tabs [aria-selected="true"]');
+          if (activeTab) sessionStorage.setItem('reload-tab', activeTab.id);
           location.reload();
           return;
         }
@@ -801,9 +4108,14 @@
   }, { passive: true });
 
   window.addEventListener('load', () => {
+    const savedTab = sessionStorage.getItem('reload-tab');
+    sessionStorage.removeItem('reload-tab');
+    if (savedTab) document.getElementById(savedTab)?.click();
     watchSite();
     connect();
+    loadCapabilities();
     loadModels();
+    loadBenchmarks();
   }, { once: true });
 </script>
 </body>
