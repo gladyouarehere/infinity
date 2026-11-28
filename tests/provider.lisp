@@ -134,6 +134,7 @@
            (request-ready (sb-thread:make-waitqueue :name "provider test request"))
            (release (sb-thread:make-waitqueue :name "provider test release"))
            (connected nil)
+           (direct-count 0)
            (wire (format nil "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}~%~%"))
            (complete-wire (format nil "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}~%~%data: [DONE]~%~%"))
            (server (start-http-server
@@ -145,7 +146,9 @@
                        (if (string= path "/direct")
                            (lambda (stream)
                              (write-sequence
-                              (sb-ext:string-to-octets complete-wire :external-format :utf-8)
+                              (sb-ext:string-to-octets
+                               (if (= 1 (incf direct-count)) (format nil "data: [DONE]~%~%") complete-wire)
+                               :external-format :utf-8)
                               stream)
                              (finish-output stream))
                            (lambda (stream)
@@ -170,8 +173,8 @@
                                          (push (list kind value) direct-events))
                                        :protocol "=http" :connect-timeout 5 :max-time 60)
                  (error (condition) (setf direct-error condition)))
-               (check "Direct transport completes a local stream without a token"
-                      (and (null direct-error)
+               (check "An empty completion is retried once and only the successful reply is emitted"
+                      (and (null direct-error) (= direct-count 2)
                            (equal '((:done nil) (:text "hello")) direct-events))))
              (let ((token (make-worker-cancellation))
                    (events '())

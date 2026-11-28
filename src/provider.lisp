@@ -40,6 +40,7 @@
     (values key model)))
 
 (define-condition openrouter-error (simple-error) ())
+(define-condition openrouter-empty-reply (openrouter-error) ())
 
 (defstruct (worker-cancellation (:constructor make-worker-cancellation ()))
   (mutex (sb-thread:make-mutex :name "worker cancellation"))
@@ -417,10 +418,10 @@ The owning transport reaps each child in its own cleanup."
          (push (subseq line (if (and (> (length line) 5) (char= (char line 5) #\Space)) 6 5))
                data))))
     (unless (and done (null data)) (openrouter-fail "OpenRouter stream ended without [DONE]."))
-    (unless saw-text (openrouter-fail "OpenRouter returned no reply text."))))
+    (unless saw-text
+      (error 'openrouter-empty-reply :format-control "OpenRouter returned no reply text."))))
 
-(defun provider-transport (url key request emit &key (protocol "=https")
-                                                   (connect-timeout 10) (max-time 120))
+(defun provider-transport-once (url key request emit protocol connect-timeout max-time)
   "Run one curl request, owned by the worker that called it, and reap the child."
   (when *evaluation-observer* (setf *observed-provider-start* (get-internal-real-time)))
   (let ((token *worker-cancellation*))
@@ -469,6 +470,15 @@ The owning transport reaps each child in its own cleanup."
           (ignore-errors (sb-ext:process-kill process 9)))
         (sb-ext:process-wait process)
         (sb-ext:process-close process)))))
+
+(defun provider-transport (url key request emit &key (protocol "=https")
+                                                   (connect-timeout 10) (max-time 120))
+  (flet ((attempt () (provider-transport-once url key request emit protocol connect-timeout max-time)))
+    (handler-case (attempt)
+      (openrouter-empty-reply ()
+        (handler-case (attempt)
+          (openrouter-empty-reply ()
+            (openrouter-fail "OpenRouter returned no reply text on two consecutive attempts.")))))))
 
 (defun openrouter-transport (key request emit)
   (provider-transport "https://openrouter.ai/api/v1/chat/completions" key request emit))
