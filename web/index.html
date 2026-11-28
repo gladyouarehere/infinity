@@ -91,6 +91,51 @@
   .diff-add { color: light-dark(#15703a, #72e09d); }
   .diff-del { color: light-dark(#b42318, #ff8f87); }
   .diff-hunk { color: var(--accent); font-weight: 600; }
+  /* Growth / Ecosystem tab */
+  .tab-count { display: inline-block; margin-inline-start: .3rem; padding: .02rem .4rem; border-radius: 2rem; font-size: .72rem; font-family: ui-monospace, monospace; background: color-mix(in srgb, var(--accent) 16%, Canvas); color: var(--accent); vertical-align: 1px; }
+  .tab-count[hidden] { display: none; }
+  #growth-page { padding-block: 1.75rem 2.75rem; display: grid; gap: 1.25rem; }
+  #growth-page[hidden] { display: none; }
+  #growth-page h1 { margin: 0 0 .35rem; font-size: clamp(1.65rem, 3.2vw, 2.15rem); letter-spacing: -.035em; line-height: 1.15; }
+  .growth-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+  .growth-search { flex: 1 1 14rem; min-width: 0; font: inherit; font-size: .88rem; color: CanvasText; background: var(--tint); border: 1px solid var(--line); border-radius: .6rem; padding: .38rem .65rem; }
+  .growth-pills { display: flex; flex-wrap: wrap; gap: .3rem; }
+  .growth-pill { font: inherit; font-size: .78rem; padding: .24rem .62rem; border-radius: 2rem; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+  .growth-pill:hover { color: CanvasText; background: var(--tint); }
+  .growth-pill[aria-pressed="true"] { color: Canvas; background: CanvasText; border-color: CanvasText; }
+  .growth-view-toggle { display: inline-flex; border: 1px solid var(--line); border-radius: .55rem; overflow: hidden; }
+  .growth-view-toggle button { font: inherit; font-size: .78rem; padding: .26rem .65rem; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+  .growth-view-toggle button[aria-pressed="true"] { background: var(--tint); color: CanvasText; font-weight: 600; }
+  .growth-list { display: grid; gap: .75rem; }
+  .growth-branch { border: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); border-radius: .85rem; overflow: hidden; background: color-mix(in srgb, CanvasText 2%, Canvas); }
+  .growth-branch-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .9rem; background: color-mix(in srgb, var(--accent) 7%, Canvas); border-bottom: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); font-family: ui-monospace, monospace; font-size: .82rem; font-weight: 650; }
+  .growth-branch-body { display: grid; gap: .6rem; padding: .7rem; }
+  .growth-card { border: 1px solid color-mix(in srgb, CanvasText 14%, Canvas); border-radius: .75rem; background: color-mix(in srgb, CanvasText 2.5%, Canvas); padding: .75rem .9rem; display: grid; gap: .42rem; }
+  .growth-card.is-persisted { border-left: 3px solid #2e9e5b; }
+  .growth-card.is-live { border-left: 3px solid #d48c2e; }
+  .growth-card-top { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+  .growth-sig { display: flex; align-items: baseline; gap: .45rem; flex-wrap: wrap; min-width: 0; }
+  .growth-kind { font-family: ui-monospace, monospace; font-size: .72rem; font-weight: 650; padding: .08rem .42rem; border-radius: .35rem; background: color-mix(in srgb, var(--accent) 14%, Canvas); color: var(--accent); }
+  .growth-name { font-family: ui-monospace, monospace; font-size: .95rem; font-weight: 650; overflow-wrap: anywhere; }
+  .growth-args { font-family: ui-monospace, monospace; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+  .growth-badges { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; font-size: .74rem; }
+  .growth-state { padding: .1rem .5rem; border-radius: 2rem; font-weight: 600; font-family: ui-monospace, monospace; }
+  .growth-state.persisted { background: color-mix(in srgb, #2e9e5b 15%, Canvas); color: light-dark(#15703a, #72e09d); }
+  .growth-state.live { background: color-mix(in srgb, #d48c2e 16%, Canvas); color: light-dark(#9a5b08, #f4c06f); }
+  .growth-doc { margin: 0; font-size: .88rem; color: CanvasText; }
+  .growth-meta { display: flex; flex-wrap: wrap; gap: .4rem .85rem; font-size: .78rem; color: var(--muted); font-family: ui-monospace, monospace; align-items: center; }
+  .growth-used { color: light-dark(#15703a, #72e09d); font-weight: 600; }
+  .growth-unused { color: var(--muted); }
+  .growth-source { margin-top: .15rem; }
+  .growth-source > summary { font-size: .78rem; color: var(--muted); cursor: pointer; user-select: none; }
+  .growth-source > summary:hover { color: CanvasText; }
+  .growth-source .tool-pre { margin-top: .4rem; }
+  .growth-empty { margin: 0; padding: 1.5rem 1.1rem; border: 1px dashed var(--line); border-radius: .85rem; color: var(--muted); font-size: .9rem; line-height: 1.6; }
+  .growth-feed { border: 1px solid color-mix(in srgb, CanvasText 14%, Canvas); border-radius: .8rem; padding: .6rem .9rem; background: color-mix(in srgb, CanvasText 2%, Canvas); }
+  .growth-feed > summary { font-size: .84rem; font-weight: 600; cursor: pointer; color: var(--muted); }
+  .growth-feed-list { list-style: none; margin: .6rem 0 0; padding: 0; display: grid; gap: .35rem; font-size: .8rem; font-family: ui-monospace, monospace; }
+  .growth-feed-list li { display: flex; gap: .6rem; flex-wrap: wrap; align-items: baseline; color: var(--muted); }
+  .growth-feed-action { font-weight: 650; color: CanvasText; }
   #composer { position: sticky; bottom: .5rem; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .6rem; align-items: center; margin-top: 1.5rem; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: 1rem; background: Canvas; box-shadow: 0 4px 18px #0002; }
   .jump { width: 2.75rem; height: 2.75rem; padding: 0; border-radius: 50%; border: 1px solid var(--line); color: CanvasText; background: var(--tint); cursor: pointer; }
   .jump svg { width: 24px; height: 24px; vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -935,6 +980,7 @@
   <div class="page-tabs" role="tablist" aria-label="Workspace">
     <button type="button" role="tab" id="chat-tab" aria-controls="chat-page" aria-selected="true">Chat</button>
     <button type="button" role="tab" id="tools-tab" aria-controls="tools-page" aria-selected="false" tabindex="-1">Tools</button>
+    <button type="button" role="tab" id="growth-tab" aria-controls="growth-page" aria-selected="false" tabindex="-1">Growth<span id="growth-tab-count" class="tab-count" hidden>0</span></button>
     <button type="button" role="tab" id="benchmark-tab" aria-controls="benchmark-page" aria-selected="false" tabindex="-1">Benchmark</button>
   </div>
   <div id="findbar" hidden>
@@ -1073,6 +1119,35 @@
     </div>
     <div id="tools-grid" class="tool-grid"></div>
   </section>
+  <section id="growth-page" role="tabpanel" aria-labelledby="growth-tab" hidden>
+    <div class="tools-head">
+      <div>
+        <h1>Growing ecosystem</h1>
+        <p class="tool-subtitle">Functions, macros, structs, and custom tools Infinity has written for itself over time.</p>
+      </div>
+      <div id="growth-meta" class="tools-meta"></div>
+    </div>
+    <div class="growth-controls">
+      <input id="growth-search" class="growth-search" type="search" placeholder="Search functions, docstrings, modules…" autocomplete="off" aria-label="Search grown definitions">
+      <div id="growth-filters" class="growth-pills" role="group" aria-label="Filter grown definitions">
+        <button type="button" class="growth-pill" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="growth-pill" data-filter="persisted" aria-pressed="false">Persisted</button>
+        <button type="button" class="growth-pill" data-filter="live" aria-pressed="false">Live RAM</button>
+        <button type="button" class="growth-pill" data-filter="used" aria-pressed="false">Used</button>
+        <button type="button" class="growth-pill" data-filter="function" aria-pressed="false">Functions</button>
+        <button type="button" class="growth-pill" data-filter="command" aria-pressed="false">Commands</button>
+      </div>
+      <div id="growth-view-toggle" class="growth-view-toggle" role="group" aria-label="Growth view mode">
+        <button type="button" data-view="timeline" aria-pressed="true">Timeline</button>
+        <button type="button" data-view="tree" aria-pressed="false">By module</button>
+      </div>
+    </div>
+    <div id="growth-list" class="growth-list"></div>
+    <details id="growth-feed" class="growth-feed" hidden>
+      <summary id="growth-feed-summary">Recent growth activity</summary>
+      <ul id="growth-feed-list" class="growth-feed-list"></ul>
+    </details>
+  </section>
   <section id="benchmark-page" role="tabpanel" aria-labelledby="benchmark-tab" hidden>
     <h1>Benchmarks</h1>
     <section class="bench-bar" aria-label="Run benchmark">
@@ -1190,6 +1265,15 @@
   const stopTurnBtn = document.getElementById('stop-turn');
   const toolsMeta = document.getElementById('tools-meta');
   const toolsGrid = document.getElementById('tools-grid');
+  const growthTabCount = document.getElementById('growth-tab-count');
+  const growthMeta = document.getElementById('growth-meta');
+  const growthSearch = document.getElementById('growth-search');
+  const growthFilters = document.getElementById('growth-filters');
+  const growthViewToggle = document.getElementById('growth-view-toggle');
+  const growthList = document.getElementById('growth-list');
+  const growthFeed = document.getElementById('growth-feed');
+  const growthFeedSummary = document.getElementById('growth-feed-summary');
+  const growthFeedList = document.getElementById('growth-feed-list');
   const model = { value: '', disabled: true };
   const reasoning = { value: 'low', disabled: true, options: [{ label: 'Low', value: 'low' }] };
   const routing = { value: 'price' };
@@ -2748,6 +2832,7 @@
 
     if (event.event === 'command.finished' && event.command === 'lisp') {
       loadCapabilities();
+      loadEcosystem();
     }
   }
 
@@ -2796,8 +2881,274 @@
       if (event.pid) sessionPid = event.pid;
       if (sessionConnected) status.textContent = formatStatusLine();
       loadCapabilities();
+      loadEcosystem();
     }
   }
+
+  let ecosystemData = null;
+  let growthFilter = 'all';
+  let growthView = 'timeline';
+
+  function formatRelativeTime(unixSec) {
+    if (!Number.isFinite(unixSec) || unixSec <= 0) return '';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+    if (diff < 10) return 'just now';
+    if (diff < 60) return `${diff}s ago`;
+    const mins = Math.floor(diff / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    const days = Math.floor(hours / 24);
+    if (days < 14) return `${days}d ago`;
+    const weeks = Math.floor(days / 7);
+    if (weeks < 8) return `${weeks}w ago`;
+    const months = Math.floor(days / 30);
+    return `${months}mo ago`;
+  }
+
+  function formatAbsoluteTime(unixSec) {
+    if (!Number.isFinite(unixSec) || unixSec <= 0) return '';
+    try { return new Date(unixSec * 1000).toLocaleString(); }
+    catch { return ''; }
+  }
+
+  function kindTagLabel(kind) {
+    return {
+      function: 'defun',
+      macro: 'defmacro',
+      command: 'defcommand',
+      struct: 'defstruct',
+      generic: 'defgeneric',
+      method: 'defmethod',
+      variable: 'defvar'
+    }[kind] || kind || 'def';
+  }
+
+  function buildGrowthCard(entry) {
+    const card = document.createElement('article');
+    card.className = `growth-card ${entry.persisted ? 'is-persisted' : 'is-live'}`;
+
+    const top = document.createElement('div');
+    top.className = 'growth-card-top';
+    const sig = document.createElement('div');
+    sig.className = 'growth-sig';
+    const kind = document.createElement('span');
+    kind.className = 'growth-kind';
+    kind.textContent = kindTagLabel(entry.kind);
+    const name = document.createElement('span');
+    name.className = 'growth-name';
+    name.textContent = entry.kind === 'command' ? `[[${entry.name}]]` : entry.name;
+    sig.append(kind, name);
+    if (entry.arglist) {
+      const args = document.createElement('span');
+      args.className = 'growth-args';
+      args.textContent = entry.arglist;
+      sig.append(args);
+    }
+
+    const badges = document.createElement('div');
+    badges.className = 'growth-badges';
+    const st = document.createElement('span');
+    st.className = `growth-state ${entry.persisted ? 'persisted' : 'live'}`;
+    st.textContent = entry.persisted
+      ? `Persisted${entry.revision ? ` · ${entry.revision}` : ''}`
+      : 'Live RAM';
+    badges.append(st);
+    top.append(sig, badges);
+    card.append(top);
+
+    if (entry.doc) {
+      const doc = document.createElement('p');
+      doc.className = 'growth-doc';
+      doc.textContent = entry.doc;
+      card.append(doc);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'growth-meta';
+    const created = document.createElement('span');
+    created.textContent = `Defined ${formatRelativeTime(entry.created_at)}`;
+    created.title = formatAbsoluteTime(entry.created_at);
+    meta.append(created);
+
+    if (entry.updated_at && entry.updated_at > entry.created_at + 1) {
+      const upd = document.createElement('span');
+      upd.textContent = `Updated ${formatRelativeTime(entry.updated_at)}`;
+      upd.title = formatAbsoluteTime(entry.updated_at);
+      meta.append(upd);
+    }
+
+    const uses = Number(entry.use_count) || 0;
+    const useSpan = document.createElement('span');
+    useSpan.className = uses > 0 ? 'growth-used' : 'growth-unused';
+    useSpan.textContent = uses > 0
+      ? `Used ${uses}×${entry.last_used_at ? ` · ${formatRelativeTime(entry.last_used_at)}` : ''}`
+      : 'Not used yet';
+    if (entry.last_used_at) useSpan.title = `Last used ${formatAbsoluteTime(entry.last_used_at)}`;
+    meta.append(useSpan);
+
+    if (entry.file) {
+      const fileSpan = document.createElement('span');
+      fileSpan.textContent = entry.file;
+      meta.append(fileSpan);
+    }
+    card.append(meta);
+
+    if (entry.source) {
+      const det = document.createElement('details');
+      det.className = 'growth-source';
+      const sum = document.createElement('summary');
+      sum.textContent = 'View Lisp source';
+      const pre = document.createElement('pre');
+      pre.className = 'tool-pre';
+      pre.textContent = entry.source;
+      det.append(sum, pre);
+      card.append(det);
+    }
+    return card;
+  }
+
+  function renderEcosystem() {
+    if (!growthList) return;
+    const data = ecosystemData;
+    const allEntries = Array.isArray(data?.entries) ? data.entries : [];
+    const stats = data?.stats || {};
+    const total = Number(stats.total) || allEntries.length;
+
+    growthTabCount.textContent = String(total);
+    growthTabCount.hidden = total === 0;
+
+    const metaFrag = document.createDocumentFragment();
+    for (const chip of [
+      `${total} ${total === 1 ? 'definition' : 'definitions'}`,
+      `${stats.persisted || 0} persisted`,
+      stats.live_only ? `${stats.live_only} live RAM` : null,
+      `${stats.total_uses || 0} ${stats.total_uses === 1 ? 'reuse' : 'reuses'}`,
+      stats.files ? `${stats.files} ${stats.files === 1 ? 'module' : 'modules'}` : null,
+      data?.revision ? `Rev ${data.revision}` : null
+    ].filter(Boolean)) {
+      const sp = document.createElement('span');
+      sp.textContent = chip;
+      metaFrag.append(sp);
+    }
+    growthMeta.replaceChildren(metaFrag);
+
+    const q = (growthSearch.value || '').trim().toLowerCase();
+    const filtered = allEntries.filter(entry => {
+      if (growthFilter === 'persisted' && !entry.persisted) return false;
+      if (growthFilter === 'live' && entry.persisted) return false;
+      if (growthFilter === 'used' && !(Number(entry.use_count) > 0)) return false;
+      if (growthFilter === 'function' && !['function', 'macro', 'generic', 'method', 'struct', 'variable'].includes(entry.kind)) return false;
+      if (growthFilter === 'command' && entry.kind !== 'command') return false;
+      if (q) {
+        const hay = `${entry.name || ''} ${entry.doc || ''} ${entry.file || ''} ${entry.kind || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      const empty = document.createElement('p');
+      empty.className = 'growth-empty';
+      empty.textContent = total === 0
+        ? 'No agent-grown functions or custom tools yet. As Infinity solves tasks, every reusable Lisp function, macro, struct, and custom command it prototypes in SBCL or persists under src/extensions/ will appear here with creation times and reuse counts.'
+        : 'No grown definitions match your current filter.';
+      growthList.replaceChildren(empty);
+    } else if (growthView === 'tree') {
+      const groups = new Map();
+      for (const entry of filtered) {
+        const branch = entry.file || 'Live SBCL RAM (not yet persisted)';
+        if (!groups.has(branch)) groups.set(branch, []);
+        groups.get(branch).push(entry);
+      }
+      const frag = document.createDocumentFragment();
+      for (const [branchName, items] of groups) {
+        const section = document.createElement('section');
+        section.className = 'growth-branch';
+        const head = document.createElement('div');
+        head.className = 'growth-branch-head';
+        const title = document.createElement('span');
+        title.textContent = branchName;
+        const count = document.createElement('span');
+        count.textContent = `${items.length} ${items.length === 1 ? 'item' : 'items'}`;
+        head.append(title, count);
+        const body = document.createElement('div');
+        body.className = 'growth-branch-body';
+        for (const item of items) body.append(buildGrowthCard(item));
+        section.append(head, body);
+        frag.append(section);
+      }
+      growthList.replaceChildren(frag);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) frag.append(buildGrowthCard(entry));
+      growthList.replaceChildren(frag);
+    }
+
+    const events = Array.isArray(data?.events) ? data.events : [];
+    growthFeed.hidden = events.length === 0;
+    if (events.length) {
+      growthFeedSummary.textContent = `Recent growth activity (${events.length})`;
+      const frag = document.createDocumentFragment();
+      for (const ev of events.slice(0, 40)) {
+        const li = document.createElement('li');
+        const ts = document.createElement('span');
+        ts.textContent = formatRelativeTime(ev.timestamp);
+        ts.title = formatAbsoluteTime(ev.timestamp);
+        const act = document.createElement('span');
+        act.className = 'growth-feed-action';
+        act.textContent = ev.action;
+        const target = document.createElement('span');
+        target.textContent = `${kindTagLabel(ev.kind)} ${ev.name}`;
+        li.append(ts, act, target);
+        if (ev.file) {
+          const fl = document.createElement('span');
+          fl.textContent = ev.file;
+          li.append(fl);
+        }
+        frag.append(li);
+      }
+      growthFeedList.replaceChildren(frag);
+    }
+  }
+
+  async function loadEcosystem() {
+    if (!growthList) return;
+    try {
+      const res = await fetch('/api/ecosystem', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      ecosystemData = await res.json();
+      renderEcosystem();
+    } catch (err) {
+      const p = document.createElement('p');
+      p.className = 'growth-empty';
+      p.textContent = `Could not load growing ecosystem: ${err.message}`;
+      growthList.replaceChildren(p);
+    }
+  }
+
+  growthSearch?.addEventListener('input', () => renderEcosystem());
+  growthFilters?.addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-filter]');
+    if (!btn) return;
+    growthFilter = btn.dataset.filter;
+    for (const b of growthFilters.querySelectorAll('button[data-filter]')) {
+      b.setAttribute('aria-pressed', String(b === btn));
+    }
+    renderEcosystem();
+  });
+  growthViewToggle?.addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-view]');
+    if (!btn) return;
+    growthView = btn.dataset.view;
+    for (const b of growthViewToggle.querySelectorAll('button[data-view]')) {
+      b.setAttribute('aria-pressed', String(b === btn));
+    }
+    renderEcosystem();
+  });
+  setInterval(() => {
+    if (ecosystemData && !document.getElementById('growth-page').hidden) renderEcosystem();
+  }, 30000);
 
   async function loadCapabilities() {
     if (!toolsGrid) return;
@@ -2968,6 +3319,11 @@
       renderToolCallEvent(event);
       return;
     }
+    if (name === 'ecosystem.updated') {
+      loadEcosystem();
+      loadCapabilities();
+      return;
+    }
     if (name === 'revision.activated' || name === 'revision.failed') {
       renderRevisionEvent(event);
       return;
@@ -3099,7 +3455,8 @@
             : formatStatusLine('Reconnecting…');
         };
         for (const name of ['prompt.accepted', 'assistant.delta', 'assistant.completed', 'task.status',
-                            'command.started', 'command.finished', 'revision.activated', 'revision.failed'])
+                            'command.started', 'command.finished', 'revision.activated', 'revision.failed',
+                            'ecosystem.updated'])
           source.addEventListener(name, receive);
       }
       function receive(message) {
@@ -3206,6 +3563,7 @@
         for (const openPicker of document.querySelectorAll('.palette-picker[open]')) openPicker.open = false;
         placePickersForTab(tab.id);
         if (tab.id === 'tools-tab') loadCapabilities();
+        if (tab.id === 'growth-tab') loadEcosystem();
         if (tab.id === 'benchmark-tab') loadBenchmarks();
         window.scrollTo(0, tab.id === 'chat-tab' ? chatScroll : 0);
       }
@@ -4114,6 +4472,7 @@
     watchSite();
     connect();
     loadCapabilities();
+    loadEcosystem();
     loadModels();
     loadBenchmarks();
   }, { once: true });

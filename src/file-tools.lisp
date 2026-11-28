@@ -228,6 +228,9 @@
         (values (jobj "error" (format nil "Tool ~A is only available to the orchestrator."
                                       (command-spec-name spec)))
                 (command-spec-label spec))))
+    (when (and (not (command-spec-builtin-p spec))
+               (fboundp 'ecosystem-record-command-use))
+      (ignore-errors (funcall 'ecosystem-record-command-use (command-spec-name spec))))
     (values (funcall (command-spec-handler spec) call nil)
             (command-spec-label spec))))
 

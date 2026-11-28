@@ -47,36 +47,38 @@
                 (eq :true (gethash "timed_out" to)))))
 
   ;; 3. Dynamic defcommand registration via live eval -> immediately usable in agent loop & prompts & capabilities
-  (unwind-protect
-       (progn
-         (let ((reg (lisp-test-call
-                     (jobj "op" "eval"
-                           "code" "(defcommand \"double_num\" (:title \"Double Num\" :description \"Doubles n\" :help \"Send [[double_num]]{\\\"n\\\":5}\") (args) (jobj \"result\" (* 2 (gethash \"n\" args))))"))))
-           (check "defcommand evaluated live registers a new tool in prefixes, prompts, and capabilities"
-                  (and (eq :true (gethash "ok" reg))
-                       (member "[[double_num]]" (tool-prefixes) :test #'string=)
-                       (search "[[double_num]]" (orchestrator-system-prompt))
-                       (search "[[double_num]]" +subagent-system-prompt+)
-                       (find "double_num" (gethash "commands" (capabilities-json))
-                             :key (lambda (c) (gethash "name" c)) :test #'string=)))
-           ;; Exercise the newly created live tool inside call-with-file-tools!
-           (let ((round 0))
-             (check "agent loop dispatches a freshly defined live command immediately"
-                    (equal "answer=42"
-                           (with-output-to-string (out)
-                             (call-with-file-tools
-                              (lambda (req emit)
-                                (if (= 1 (incf round))
-                                    (funcall emit :text "[[double_num]]{\"n\":21}")
-                                    (let ((content (gethash "content" (aref (gethash "messages" req) 1))))
-                                      (check "live command returned computed JSON result"
-                                             (search "\"result\":42" content))
-                                      (funcall emit :text "answer=42")))
-                                (funcall emit :done nil))
-                              (jobj "messages" #()) (lambda (v) (write-string v out))))))))
-         (check "built-in commands cannot be unregistered"
-                (nth-value 1 (ignore-errors (unregister-command "file")))))
-    (ignore-errors (unregister-command "double_num")))
+  (with-temp-dir (cmd-dir)
+    (uiop:with-current-directory (cmd-dir)
+      (unwind-protect
+           (progn
+             (let ((reg (lisp-test-call
+                         (jobj "op" "eval"
+                               "code" "(defcommand \"double_num\" (:title \"Double Num\" :description \"Doubles n\" :help \"Send [[double_num]]{\\\"n\\\":5}\") (args) (jobj \"result\" (* 2 (gethash \"n\" args))))"))))
+               (check "defcommand evaluated live registers a new tool in prefixes, prompts, and capabilities"
+                      (and (eq :true (gethash "ok" reg))
+                           (member "[[double_num]]" (tool-prefixes) :test #'string=)
+                           (search "[[double_num]]" (orchestrator-system-prompt))
+                           (search "[[double_num]]" +subagent-system-prompt+)
+                           (find "double_num" (gethash "commands" (capabilities-json))
+                                 :key (lambda (c) (gethash "name" c)) :test #'string=)))
+               ;; Exercise the newly created live tool inside call-with-file-tools!
+               (let ((round 0))
+                 (check "agent loop dispatches a freshly defined live command immediately"
+                        (equal "answer=42"
+                               (with-output-to-string (out)
+                                 (call-with-file-tools
+                                  (lambda (req emit)
+                                    (if (= 1 (incf round))
+                                        (funcall emit :text "[[double_num]]{\"n\":21}")
+                                        (let ((content (gethash "content" (aref (gethash "messages" req) 1))))
+                                          (check "live command returned computed JSON result"
+                                                 (search "\"result\":42" content))
+                                          (funcall emit :text "answer=42")))
+                                    (funcall emit :done nil))
+                                  (jobj "messages" #()) (lambda (v) (write-string v out))))))))
+             (check "built-in commands cannot be unregistered"
+                    (nth-value 1 (ignore-errors (unregister-command "file")))))
+        (ignore-errors (unregister-command "double_num")))))
   (check "unregister-command cleans up custom tools from prefixes and prompts"
          (and (not (member "[[double_num]]" (tool-prefixes) :test #'string=))
               (not (search "[[double_num]]" (orchestrator-system-prompt)))))

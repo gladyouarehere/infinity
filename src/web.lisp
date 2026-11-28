@@ -117,6 +117,7 @@
       (web-lifecycle-event-p event)
       (web-command-event-p event)
       (web-revision-event-p event)
+      (string= (gethash "event" event) "ecosystem.updated")
       (member (gethash "event" event) '("prompt.accepted" "assistant.delta") :test #'string=)))
 
 (defun web-public-event (event)
@@ -635,6 +636,11 @@ Returns (values provider model effort routing sub-provider sub-model sub-effort 
                 ((and (string= method "GET") (string= path "/api/capabilities"))
                  (http-response 200 "application/json; charset=utf-8"
                                 (json-encode (capabilities-json))))
+                ((and (string= method "GET") (string= "/api/ecosystem" path :end2 (position #\? path)))
+                 (let ((query (web-query-param path "query"))
+                       (kind (web-query-param path "kind")))
+                   (http-response 200 "application/json; charset=utf-8"
+                                  (json-encode (ecosystem-snapshot :query query :kind kind)))))
                 ((and (string= method "POST") (nth-value 0 (web-task-stop-target path)))
                  (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
                    (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)

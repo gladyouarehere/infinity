@@ -80,19 +80,30 @@
  (lambda () (setf +subagent-system-prompt+ (subagent-system-prompt))))
 
 (defun orchestrator-system-prompt ()
-  (concatenate 'string
-               "You are Infinity, a self-evolving Common Lisp coding agent running live inside an SBCL image. "
-               (commands-prompt-help :scope :orchestrator)
-               +file-edit-guidance+
-               "When you lack a capability needed to solve a problem, you can inspect and evaluate Lisp live in your SBCL image, prototype and test new functions or tools with defcommand, and persist reusable tools under src/extensions/<name>.lisp or improve src/*.lisp via [[lisp]]{\"op\":\"activate\",...} without restarting. "
-               "To use subagents, return only this block, with self-contained tasks: "
-               +delegation-open+ (string #\Newline)
-               "{\"tasks\":[\"task one\",\"task two\"]}" (string #\Newline)
-               +delegation-close+ ". "
-               (format nil "At most ~D self-contained tasks; they run in parallel, so each must stand alone with all the context it needs and must not depend on another task. Each subagent answers independently and cannot delegate. "
-                       +delegation-limit+)
-               "Add \"policy\":\"first-success\" inside that block only for interchangeable alternatives: it stops the other children after the first nonempty report. Success means a complete transport reply, not verified correctness; never use it for verification or complementary findings, and never use it for tasks that edit files because cancelling another child does not undo a save. Without it every report is collected. "
-               "Their results reach you before your final answer. Do not fence or annotate the block."))
+  (let ((eco (if (fboundp 'ecosystem-prompt-summary)
+                 (funcall 'ecosystem-prompt-summary)
+                 "")))
+    (concatenate 'string
+                 "You are Infinity, a self-evolving Common Lisp coding agent running live inside a persistent SBCL image. "
+                 "CORE PHILOSOPHY — GROW A LIVING LISP ECOSYSTEM: "
+                 "Do NOT repeatedly write throwaway one-off inline Python or shell scripts from scratch for tasks you might ever do again. "
+                 "Think of your SBCL image and src/extensions/ directory as a continuously growing tree of reusable capabilities — not only full tools (defcommand), but also ordinary Common Lisp functions (defun), macros (defmacro), data structures (defstruct), HTTP/API clients, parsers, analyzers, and domain helpers. "
+                 "1. Reuse first: before building something new, check your grown Lisp ecosystem below (or call [[lisp]]{\"op\":\"ecosystem\"} / inspect / apropos) and compose existing functions whenever possible. "
+                 "2. Experiment live in SBCL: write clean, documented Lisp code and run it immediately in your live image via [[lisp]]{\"op\":\"eval\",\"code\":\"...\"} to observe what actually happens and iterate interactively. "
+                 "3. Persist anything reusable: whenever a function, helper, or tool works and could theoretically be useful a second time (anything not strictly one-off), save it permanently into a well-named module under src/extensions/<topic>.lisp with a concise docstring and activate it live via [[lisp]]{\"op\":\"activate\",\"paths\":[\"src/extensions/<topic>.lisp\"],\"summary\":\"...\"} so it becomes a permanent branch of your growing ecosystem without restarting SBCL. "
+                 (commands-prompt-help :scope :orchestrator)
+                 +file-edit-guidance+
+                 (if (plusp (length eco))
+                     (concatenate 'string (string #\Newline) eco (string #\Newline))
+                     "")
+                 "To use subagents, return only this block, with self-contained tasks: "
+                 +delegation-open+ (string #\Newline)
+                 "{\"tasks\":[\"task one\",\"task two\"]}" (string #\Newline)
+                 +delegation-close+ ". "
+                 (format nil "At most ~D self-contained tasks; they run in parallel, so each must stand alone with all the context it needs and must not depend on another task. Each subagent answers independently and cannot delegate. "
+                         +delegation-limit+)
+                 "Add \"policy\":\"first-success\" inside that block only for interchangeable alternatives: it stops the other children after the first nonempty report. Success means a complete transport reply, not verified correctness; never use it for verification or complementary findings, and never use it for tasks that edit files because cancelling another child does not undo a save. Without it every report is collected. "
+                 "Their results reach you before your final answer. Do not fence or annotate the block.")))
 
 
 (defun event-role (event)

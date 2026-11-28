@@ -152,7 +152,10 @@
           (setf *command-registry-order*
                 (remove name *command-registry-order* :test #'string=))
           (setf removed t))))
-    (when removed (refresh-command-prompts))
+    (when removed
+      (when (fboundp 'ecosystem-remove-live-command)
+        (ignore-errors (funcall 'ecosystem-remove-live-command name)))
+      (refresh-command-prompts))
     removed))
 
 (defun find-command (name)

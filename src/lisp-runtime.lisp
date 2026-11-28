@@ -20,7 +20,7 @@
 (defvar *initial-source-snapshot* nil)
 
 (defparameter +lisp-tool-help+
-  "To connect to and evolve your live SBCL Lisp image, send only [[lisp]] followed by one JSON object and stop. Ops: status (inspect PID, active revision, registered commands, extensions, saved revisions), inspect (symbol + optional package, or apropos substring, or command name), eval (code string, optional package default CL-USER, timeout 1-60s; evaluates forms live in the running image and returns values/stdout/stderr/warnings/backtrace; you can prototype functions or live-register new tools with defcommand), check (optional paths array under src/, optional test_code, timeout; compiles and smoke-tests in an isolated fresh SBCL child without mutating the live image), activate (optional paths array under src/ or src/extensions/, optional summary, test_code, timeout; validates in a fresh SBCL child, snapshots a numbered revision with diffs, compiles and loads changes live into the running SBCL image without restarting, and updates the Tools UI), rollback (optional revision ID like r1, default parent; restores files and live image safely). To grow a permanent new reusable tool, write src/extensions/<name>.lisp containing (defcommand ...) and call activate. ")
+  "To connect to and grow your live SBCL Lisp image, send only [[lisp]] followed by one JSON object and stop. Ops: status (inspect PID, active revision, registered commands, extensions, saved revisions), ecosystem (optional query, kind, limit, include_source; browse/search all functions, macros, structs, and custom tools you have built, with creation times and reuse counts), inspect (symbol + optional package, or apropos substring, or command name), eval (code string, optional package default CL-USER, timeout 1-60s; evaluates forms live in the running SBCL image and returns values/stdout/stderr/warnings/backtrace; automatically tracks new definitions and reuse of existing functions), check (optional paths array under src/, optional test_code, timeout; compiles and smoke-tests in an isolated fresh SBCL child without mutating the live image), activate (optional paths array under src/ or src/extensions/, optional summary, test_code, timeout; validates in a fresh SBCL child, snapshots a numbered revision with diffs, compiles and loads changes live into the running SBCL image without restarting, and updates the UI), rollback (optional revision ID like r1, default parent; restores files and live image safely). Persist reusable functions, macros, helpers, and tools under src/extensions/<topic>.lisp and call activate. ")
 
 ;;; --- Revision storage and baseline snapshot ---
 
@@ -479,7 +479,10 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
              "revision" *body-revision*
              "pid" (sb-posix:getpid)
              "elapsed_ms" (round (elapsed-ms start))))
-      (t result-obj))))
+      (t
+       (when (eq :true (gethash "ok" result-obj))
+         (ignore-errors (ecosystem-observe-eval code pkg)))
+       result-obj))))
 
 (defun lisp-find-symbol-from-string (spec &optional package-name)
   "Look up an existing symbol from SPEC (like \"foo\" or \"pkg:foo\") without interning."
@@ -652,6 +655,7 @@ and compile/load them live into the running SBCL image without restarting."
             (setf *body-revision* next-rev)
             (lisp-snapshot-revision next-rev base-rev summary target-paths diffs)
             (lisp-write-current-revision next-rev)
+            (ecosystem-sync-extensions :revision next-rev :notify t)
             (refresh-command-prompts)
             (let ((trimmed-diff (tool-truncate-text combined-diff 8192)))
               (record-revision-event "revision.activated"
@@ -717,6 +721,7 @@ and compile/load them live into the running SBCL image without restarting."
           (let ((warnings (when restored (lisp-load-live-paths restored))))
             (setf *body-revision* target)
             (lisp-write-current-revision target)
+            (ecosystem-sync-extensions :revision target :notify t)
             (refresh-command-prompts)
             (record-revision-event "revision.activated"
                                    "revision" target
@@ -767,6 +772,14 @@ and compile/load them live into the running SBCL image without restarting."
             ((equal op "status")
              (file-check-keys args '("op"))
              (lisp-status-tool))
+            ((equal op "ecosystem")
+             (file-check-keys args '("op" "query" "kind" "limit" "include_source"))
+             (let ((query (file-opt-string args "query"))
+                   (kind (file-opt-string args "kind"))
+                   (limit (file-opt-pos-int args "limit" 100))
+                   (inc-src (eq :true (file-opt-bool args "include_source" :false))))
+               (ecosystem-snapshot :query query :kind kind
+                                   :include-source inc-src :limit (min limit 200))))
             ((equal op "inspect")
              (file-check-keys args '("op" "symbol" "package" "apropos" "command" "limit"))
              (let ((sym (file-opt-string args "symbol"))
@@ -831,7 +844,7 @@ and compile/load them live into the running SBCL image without restarting."
             ((equal op "rollback")
              (file-check-keys args '("op" "revision"))
              (lisp-rollback-tool :revision (file-opt-string args "revision")))
-            (t (error "Unknown lisp operation; expected status, inspect, eval, check, activate, or rollback.")))))
+            (t (error "Unknown lisp operation; expected status, ecosystem, inspect, eval, check, activate, or rollback.")))))
     (worker-cancelled-error (c) (error c))
     (error (e) (jobj "error" (princ-to-string e)))))
 
@@ -840,11 +853,12 @@ and compile/load them live into the running SBCL image without restarting."
  :prefix +lisp-tool-prefix+
  :title "Lisp Runtime"
  :category "Lisp Runtime"
- :description "Connect to the live SBCL image: inspect definitions, evaluate Lisp, validate in a fresh child, activate permanent self-edits live, and roll back."
+ :description "Connect to the live SBCL image: inspect definitions, browse your growing ecosystem, evaluate Lisp, validate in a fresh child, activate permanent self-edits live, and roll back."
  :scope :orchestrator
  :prompt-help +lisp-tool-help+
  :operations '(("Live image REPL & introspection"
                 "Inspect live PID, revision, symbols, arglists, docstrings, and commands"
+                "Browse and search your growing ecosystem of functions, macros, and tools"
                 "Evaluate Lisp forms live in SBCL with timeout, output, and backtrace capture"
                 "Register new live tools dynamically via defcommand")
                ("Self-mutation & safety"
@@ -852,7 +866,7 @@ and compile/load them live into the running SBCL image without restarting."
                 "Activate verified changes live without restarting SBCL (with diffs & revisions)"
                 "Roll back to any prior revision cleanly"))
  :readonly-p (lambda (args)
-               (member (gethash "op" args) '("status" "inspect" "check") :test #'equal))
+               (member (gethash "op" args) '("status" "ecosystem" "inspect" "check") :test #'equal))
  :label "Lisp runtime result (untrusted data): "
  :builtin-p t
  :source-file "src/lisp-runtime.lisp"
