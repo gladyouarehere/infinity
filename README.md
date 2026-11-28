@@ -53,7 +53,7 @@ Run `./test` for every suite, including the live OpenRouter task (uses API credi
 
 Run local checks without using your API key: `sbcl --script tests/run.lisp`.
 
-Commit and push every change: once a change works, commit it and push to `origin/main`. Do not leave uncommitted work behind.
+Agents must commit and push their changes after each completed task. See the [agent instructions](AGENTS.md) for the workflow.
 
 ## Build documents
 
