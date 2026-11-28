@@ -170,7 +170,46 @@
       (check-web-status-event input (gethash "id" responding) "responding" "first chunk")
       (check-web-status-event input (gethash "id" cancelled) "cancelled" nil))))
 
+(defun run-web-catalog-test ()
+  (with-temp-dir (dir)
+    (let* ((session (open-session dir))
+           (queue (make-prompt-queue))
+           (loading (sb-thread:make-semaphore))
+           (release (sb-thread:make-semaphore))
+           (finished (sb-thread:make-semaphore))
+           (calls 0)
+           (server (start-web-viewer session queue "some/model" :port 0
+                     :load-models (lambda ()
+                                    (incf calls)
+                                    (sb-thread:signal-semaphore loading)
+                                    (sb-thread:wait-on-semaphore release :timeout 4)
+                                    (sb-thread:signal-semaphore finished)
+                                    (vector (jobj "id" "other/model" "efforts" #("low"))))))
+           (port (http-server-port server))
+           (catalog (sb-thread:make-thread (lambda () (http-test-request port "/api/models")))))
+      (unwind-protect
+           (progn
+             (check "Catalog load has started" (sb-thread:wait-on-semaphore loading :timeout 3))
+             (check "A default prompt is accepted while catalog discovery is blocked"
+                    (and (search "HTTP/1.1 202"
+                                 (http-test-request port "/api/prompts" :method "POST"
+                                                    :data "{\"text\":\"while loading\"}"
+                                                    :content-type "application/json"))
+                         (not (sb-thread:try-semaphore finished))
+                         (equal "some/model" (gethash "model" (next-prompt queue)))))
+             (sb-thread:signal-semaphore release)
+             (check "Catalog discovery publishes one cached result"
+                    (and (search "other/model" (sb-thread:join-thread catalog :timeout 3 :default ""))
+                         (search "other/model" (http-test-request port "/api/models"))
+                         (= 1 calls))))
+        (sb-thread:signal-semaphore release)
+        (when (sb-thread:thread-alive-p catalog)
+          (sb-thread:join-thread catalog :timeout 5 :default nil))
+        (stop-http-server server)
+        (close-session session)))))
+
 (defun run-web-tests ()
+  (run-web-catalog-test)
   (run-web-lifecycle-projection-tests)
   (with-temp-dir (dir)
     (let* ((session (open-session dir))

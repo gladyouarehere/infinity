@@ -2,6 +2,8 @@
 
 (defvar *initial-lookup-p* nil)
 (defparameter +decision-model+ "typesafe/jev-1.14")
+(defparameter *initial-lookup-seconds* 2)
+(defvar *initial-lookup-slot* (sb-thread:make-semaphore :count 1))
 
 (defun lookup-terms (text)
   (let ((terms (jobj)))
@@ -20,9 +22,9 @@
               (json-encode (concatenate 'string "Authorization: Bearer " key))
               (json-encode "Content-Type: application/json") (json-encode (json-encode payload))))
     (multiple-value-bind (body stderr code)
-        (uiop:run-program '("curl" "--disable" "--silent" "--fail" "--config" "-"
-                            "--proto" "=https" "--max-time" "10" "--max-filesize" "262144"
-                            "https://openrouter.ai/api/alpha/decisions")
+        (uiop:run-program (list "curl" "--disable" "--silent" "--fail" "--config" "-"
+                                  "--proto" "=https" "--max-time" (format nil "~F" *initial-lookup-seconds*)
+                                  "--max-filesize" "262144" "https://openrouter.ai/api/alpha/decisions")
                           :input input :output :string :error-output :string :ignore-error-status t)
       (declare (ignore stderr))
       (unless (zerop code) (error "Decision request failed (curl ~D)" code))
@@ -49,6 +51,7 @@
           (evaluation-event "decision" "model" +decision-model+ "questions" questions "answers" answers
                             "usage" (gethash "usage" response :null) "ms" (elapsed-ms start))
           (when (and (member route '("grep" "list") :test #'equal) (gethash term terms))
+            (when (worker-cancelled-p *worker-cancellation*) (worker-cancelled-fail))
             (let* ((call (concatenate 'string +file-tool-prefix+
                                       (json-encode (jobj "op" route "pattern" term "recursive" :true))))
                    (begin (get-internal-real-time))
@@ -65,8 +68,50 @@
         (evaluation-event "decision" "model" +decision-model+ "questions" questions
                           "ms" (elapsed-ms start) "error" (princ-to-string c))))))
 
+(defun timed-initial-file-lookup (key request &optional (decide #'fetch-decision))
+  "Give the optional decision and read-only search one shared time budget."
+  (let ((slot *initial-lookup-slot*))
+    (when (sb-thread:try-semaphore slot)
+      (let* ((token (make-worker-cancellation))
+             (budget *initial-lookup-seconds*)
+             (messages (gethash "messages" request))
+             (observe *evaluation-observer*)
+             (worker
+               (handler-case
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (unwind-protect
+                           (let* ((lookup (jobj "messages" messages))
+                                  (events nil)
+                                  (*initial-lookup-seconds* budget)
+                                  (*worker-cancellation* token)
+                                  (*evaluation-observer* (when observe (lambda (event) (push event events)))))
+                             (initial-file-lookup key lookup decide)
+                             (cons (gethash "messages" lookup) (nreverse events)))
+                        (sb-thread:signal-semaphore slot)))
+                    :name "infinity-initial-lookup")
+                 (error (condition)
+                   (sb-thread:signal-semaphore slot)
+                   (evaluation-event "decision" "model" +decision-model+ "error" (princ-to-string condition))
+                   nil))))
+        (when worker
+          (unwind-protect
+               (multiple-value-bind (result problem)
+                   (sb-thread:join-thread worker :timeout budget :default nil)
+                 (cond (result
+                        (dolist (event (cdr result)) (funcall observe event))
+                        (unless (eq messages (car result))
+                          (setf (gethash "messages" request) (car result))))
+                       (t
+                        (evaluation-event "decision" "model" +decision-model+
+                                          "error" (if (eq problem :timeout)
+                                                      "Initial file lookup timed out."
+                                                      "Initial file lookup worker exited.")))))
+            (when (sb-thread:thread-alive-p worker)
+              (cancel-worker token))))))))
+
 (defun openrouter-transport (key request emit)
   (when *initial-lookup-p*
     (setf *initial-lookup-p* nil)
-    (initial-file-lookup key request))
+    (timed-initial-file-lookup key request))
   (provider-transport "https://openrouter.ai/api/v1/chat/completions" key request emit))

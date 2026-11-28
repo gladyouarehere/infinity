@@ -5,13 +5,16 @@
 ;; The token protocol belongs to provider.lisp; this declaration keeps live body reloads special.
 (defvar *worker-cancellation* nil)
 ;; Monotonic stall window: counted from token registration, refreshed on every child text chunk.
-;; Crossing it cancels only that child; the fan-in deadline below is a separate hard cap.
+;; Crossing it cancels only that child; the group deadline cancels all outstanding children.
 (defparameter *subagent-idle-seconds* 30)
 (defparameter *subagent-deadline-seconds* 180)
+(defparameter *subagent-cancel-grace-seconds* 1)
 
 (defparameter +delegation-open+ "[[delegate]]")
 (defparameter +delegation-close+ "[[/delegate]]")
 (defparameter +delegation-limit+ 3)
+;; A timed-out worker retains its slot until its transport has unwound.
+(defvar *subagent-slots* (sb-thread:make-semaphore :count +delegation-limit+))
 
 (defparameter +subagent-report-limit+ 4000)
 (defparameter +file-edit-guidance+
@@ -103,9 +106,14 @@
   (jobj "status" "failed" "report"
         (format nil "Subagent ~D failed: ~A" index (princ-to-string condition))))
 
-(defun cancelled-payload (index reason)
-  (jobj "status" "cancelled" "reason" reason
-        "report" (format nil "Subagent ~D cancelled (~A)." index reason)))
+(defun cancelled-payload (index reason cleanup-pending)
+  (let ((payload (jobj "status" "cancelled" "reason" reason
+                       "report" (format nil "Subagent ~D cancelled (~A). Check for any file or Git changes before retrying.~@[ ~A~]"
+                                        index reason
+                                        (when cleanup-pending "Cleanup was still pending at the deadline.")))))
+    (when cleanup-pending
+      (setf (gethash "cleanup_pending" payload) :true))
+    payload))
 
 (defun delegation-context (prompt index)
   (let ((turn (format nil "~As~D" (gethash "turn_id" prompt) index)))
@@ -116,10 +124,9 @@
           "model" (gethash "subagent_model" prompt (gethash "model" prompt))
           "reasoning" (gethash "subagent_reasoning" prompt :null))))
 
-(defstruct (worker-mailbox (:constructor make-worker-mailbox (count)))
+(defstruct worker-mailbox
   (mutex (sb-thread:make-mutex :name "worker mailbox"))
   (ready (sb-thread:make-waitqueue :name "worker mailbox"))
-  (pending count)
   (queue nil)
   (tokens (make-hash-table :test 'eql))
   (progress (make-hash-table :test 'eql))
@@ -141,17 +148,29 @@
   (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
     (setf (gethash index (worker-mailbox-progress mailbox)) (get-internal-real-time))))
 
-(defun mailbox-post (mailbox index payload)
+(defun mailbox-enqueue (mailbox index kind payload)
+  ;; Caller holds the mailbox mutex.
+  (push (list index kind payload) (worker-mailbox-queue mailbox))
+  (sb-thread:condition-broadcast (worker-mailbox-ready mailbox)))
+
+(defun mailbox-post-progress (mailbox index status &rest fields)
+  (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
+    (unless (or (gethash index (worker-mailbox-cancelled mailbox))
+                (gethash index (worker-mailbox-results mailbox)))
+      (mailbox-enqueue mailbox index :progress (list* "status" status fields)))))
+
+(defun mailbox-post (mailbox index payload &key cleanup-pending)
   (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
     (unless (gethash index (worker-mailbox-results mailbox))
+      (let ((cancellation (gethash index (worker-mailbox-cancelled mailbox))))
+        (when cancellation
+          (setf payload (cancelled-payload index (car cancellation) cleanup-pending))))
       (setf (gethash index (worker-mailbox-results mailbox)) payload)
-      (decf (worker-mailbox-pending mailbox))
-      (push (cons index payload) (worker-mailbox-queue mailbox))
-      (sb-thread:condition-broadcast (worker-mailbox-ready mailbox)))))
+      (mailbox-enqueue mailbox index :result payload))))
 
 (defun mailbox-drain (mailbox)
   (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
-    (prog1 (worker-mailbox-queue mailbox)
+    (prog1 (nreverse (worker-mailbox-queue mailbox))
       (setf (worker-mailbox-queue mailbox) nil))))
 
 (defun mailbox-active (mailbox count)
@@ -166,142 +185,134 @@
     (let ((token (gethash index (worker-mailbox-tokens mailbox))))
       (when (and (not (gethash index (worker-mailbox-cancelled mailbox)))
                  (not (gethash index (worker-mailbox-results mailbox))))
-        (setf (gethash index (worker-mailbox-cancelled mailbox)) reason)
+        (setf (gethash index (worker-mailbox-cancelled mailbox))
+              (cons reason (+ (get-internal-real-time) (mailbox-ticks *subagent-cancel-grace-seconds*))))
         (when token (cancel-worker token))
         t))))
 
-(defun mailbox-wakeup (mailbox count now idle)
-  "Return stalled children and the next monotonic instant to wake at."
+(defun mailbox-wakeup (mailbox count now idle deadline)
+  "Return stalled children, overdue cancellations and the next wakeup time."
   (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
-    (let ((stalled '()) (wake (+ now idle)))
+    (let ((stalled '()) (overdue '()) (wake (or deadline (+ now idle))))
       (loop for index from 1 to count
-            for progress = (gethash index (worker-mailbox-progress mailbox) now)
             unless (gethash index (worker-mailbox-results mailbox))
-              do (unless (gethash index (worker-mailbox-cancelled mailbox))
-                   (when (>= (- now progress) idle) (push index stalled))
-                   (setf wake (min wake (+ progress idle)))))
-      (values (nreverse stalled) wake))))
-
-(defun mailbox-cancel-reason (mailbox index)
-  (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
-    (or (gethash index (worker-mailbox-cancelled mailbox)) "cancelled")))
+              do (let* ((cancel (gethash index (worker-mailbox-cancelled mailbox)))
+                        (progress (gethash index (worker-mailbox-progress mailbox) now))
+                        (expires (if cancel (cdr cancel) (+ progress idle))))
+                   (if (<= expires now)
+                       (if cancel (push index overdue) (push index stalled))
+                       (setf wake (min wake expires)))))
+      (values stalled overdue wake))))
 
 (defun mailbox-wait (mailbox seconds)
   (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
-    (when (and (or (null seconds) (plusp seconds))
-               (null (worker-mailbox-queue mailbox)))
+    (when (and (plusp seconds) (null (worker-mailbox-queue mailbox)))
       (sb-thread:condition-wait (worker-mailbox-ready mailbox)
                                 (worker-mailbox-mutex mailbox)
                                 :timeout seconds))))
 
-(defun worker-cancel-terminal (session mailbox index context)
-  (let* ((reason (mailbox-cancel-reason mailbox index))
-         (payload (cancelled-payload index reason)))
-    (apply #'record-event session "task.status" "status" "cancelled"
-           "reason" reason context)
-    (mailbox-post mailbox index payload)
-    (cons index payload)))
+(defun record-worker-result (session context payload)
+  (let ((status (gethash "status" payload))
+        (report (gethash "report" payload))
+        (reason (gethash "reason" payload)))
+    (cond ((equal status "completed")
+           (apply #'record-event session "assistant.completed" "text" report context))
+          ((equal status "cancelled")
+           (apply #'record-event session "task.status" "status" status "reason" reason
+                  "error" report "cleanup_pending" (gethash "cleanup_pending" payload :false) context))
+          (t (apply #'record-event session "task.status" "status" status "error" report context)))))
 
-(defun run-delegated-task (session prompt transport task index mailbox)
+(defun run-delegated-task (prompt transport task index mailbox)
   "Run one child with its own token; report lifecycle events as they happen."
-  (let* ((context (delegation-context prompt index))
-         (token (make-worker-cancellation))
+  (let ((token (make-worker-cancellation))
          (responding nil))
     (mailbox-register mailbox index token)
-    (apply #'record-event session "task.status" "status" "running" context)
+    (mailbox-post-progress mailbox index "running")
     (let ((*worker-cancellation* token))
-      (handler-case
-          (let ((reply
-                  (with-output-to-string (out)
-                    (call-with-file-tools transport (delegation-request prompt task)
-                      (lambda (value)
-                        (unless responding
-                          (setf responding t)
-                          (apply #'record-event session "task.status"
-                                 "status" "responding" "text" value context))
-                        (write-string value out))
-                      (lambda () (mailbox-progress mailbox index))))))
-            (when (worker-cancelled-p token)
-              (return-from run-delegated-task
-                (worker-cancel-terminal session mailbox index context)))
-            (apply #'record-event session "assistant.completed" "text" reply context)
-            (let ((payload (jobj "status" "completed" "report" reply)))
-              (mailbox-post mailbox index payload)
-              (cons index payload)))
-        (error (condition)
-          (if (worker-cancelled-p token)
-              (worker-cancel-terminal session mailbox index context)
-              (progn
-                (apply #'record-event session "task.status" "status" "failed"
-                       "error" (princ-to-string condition) context)
-                (let ((payload (subagent-failure index condition)))
-                  (mailbox-post mailbox index payload)
-                  (cons index payload)))))))))
+      (when (worker-cancelled-p token) (worker-cancelled-fail))
+      (let ((out (make-string-output-stream)))
+        (call-with-file-tools transport (delegation-request prompt task)
+          (lambda (value)
+            (unless responding
+              (setf responding t)
+              (mailbox-post-progress mailbox index "responding" "text" value))
+            (write-string value out))
+          (lambda () (mailbox-progress mailbox index)))
+        (jobj "status" "completed" "report" (get-output-stream-string out))))))
 
-(defun collect-delegated-results (tasks policy mailbox)
-  "Consume the mailbox until all children finish or the monotonic deadline expires."
+(defun collect-delegated-results (session prompt tasks policy mailbox)
+  "Collect results up to the group deadline and each cancelled child's grace period."
   (let* ((count (length tasks))
          (deadline (+ (get-internal-real-time) (mailbox-ticks *subagent-deadline-seconds*)))
          (idle (mailbox-ticks *subagent-idle-seconds*))
-         (seen 0)
-         (expired nil))
+         (seen 0))
     (loop
       ;; Parent's only early-stop signal is a mailbox entry: a finished transport reply with text.
       ;; No prose in any reply is parsed as a stop signal.
-      (dolist (entry (mailbox-drain mailbox))
-        (let ((payload (cdr entry)))
-          (incf seen)
-          (when (and (string= policy "first-success")
-                     (equal "completed" (gethash "status" payload))
-                     (plusp (length (or (gethash "report" payload) ""))))
-            (dolist (index (mailbox-active mailbox count))
-              (mailbox-cancel mailbox index "superseded")))))
+      (loop for (index kind payload) in (mailbox-drain mailbox)
+            for context = (delegation-context prompt index)
+            do (ecase kind
+                 (:progress (apply #'record-event session "task.status" (append payload context)))
+                 (:result
+                  (incf seen)
+                  (record-worker-result session context payload)
+                  (when (and (string= policy "first-success")
+                             (equal "completed" (gethash "status" payload))
+                             (plusp (length (gethash "report" payload))))
+                    (dolist (other (mailbox-active mailbox count))
+                      (mailbox-cancel mailbox other "superseded"))))))
       (when (>= seen count) (return))
       (let ((now (get-internal-real-time)))
-        (cond (expired
-               ;; Tokens are already signalled once; wait for each worker's own terminal post.
-               (mailbox-wait mailbox nil))
-              ((>= now deadline)
-               (setf expired t)
-               (dolist (index (mailbox-active mailbox count))
-                 (mailbox-cancel mailbox index "deadline")))
-              (t
-               (multiple-value-bind (stalled wake) (mailbox-wakeup mailbox count now idle)
-                 (dolist (index stalled)
-                   (mailbox-cancel mailbox index "stalled"))
-                 (let ((seconds (/ (max 0 (min (- deadline now) (- wake now)))
-                                   internal-time-units-per-second)))
-                   (mailbox-wait mailbox seconds)))))))
+        (when (and deadline (>= now deadline))
+          (setf deadline nil)
+          (dolist (index (mailbox-active mailbox count))
+            (mailbox-cancel mailbox index "deadline")))
+        (multiple-value-bind (stalled overdue wake) (mailbox-wakeup mailbox count now idle deadline)
+          (dolist (index stalled)
+            (mailbox-cancel mailbox index "stalled"))
+          (dolist (index overdue)
+            (mailbox-post mailbox index nil :cleanup-pending t))
+          (unless (or stalled overdue)
+            (mailbox-wait mailbox (/ (- wake (get-internal-real-time)) internal-time-units-per-second))))))
     (loop for index from 1 to count
-          for payload = (or (gethash index (worker-mailbox-results mailbox))
-                            (cancelled-payload index (mailbox-cancel-reason mailbox index)))
-          collect (cons index payload))))
+          collect (cons index (gethash index (worker-mailbox-results mailbox))))))
 
 (defun run-delegated-tasks (session prompt transport tasks policy)
   "Run children concurrently; return (index . payload) pairs in assignment order."
   (let* ((tasks (subseq tasks 0 (min (length tasks) +delegation-limit+)))
-         (mailbox (make-worker-mailbox (length tasks)))
+         (mailbox (make-worker-mailbox))
+         (slots *subagent-slots*)
          (threads '()))
     (labels ((spawn (task index)
-               ;; Fresh bindings per call: loop variables are not per-iteration bindings.
-               ;; One pass only: children never receive the delegation block instruction.
-               (push (sb-thread:make-thread
-                      (lambda ()
-                        (handler-case (run-delegated-task session prompt transport task index mailbox)
-                          (error (condition)
-                            (mailbox-post mailbox index (subagent-failure index condition))
-                            (cons index (subagent-failure index condition)))))
-                      :name (format nil "infinity-subagent-~D" index))
-                     threads)))
+               (if (sb-thread:try-semaphore slots)
+                   (handler-case
+                       (push (cons index
+                                   (sb-thread:make-thread
+                                    (lambda ()
+                                      (unwind-protect
+                                           (mailbox-post mailbox index
+                                             (handler-case
+                                                 (run-delegated-task prompt transport task index mailbox)
+                                               (error (condition) (subagent-failure index condition))))
+                                        (sb-thread:signal-semaphore slots)))
+                                    :name (format nil "infinity-subagent-~D" index)))
+                             threads)
+                     (error (condition)
+                       (sb-thread:signal-semaphore slots)
+                       (mailbox-post mailbox index (subagent-failure index condition))))
+                   (mailbox-post mailbox index
+                     (subagent-failure index "All subagent slots are busy with unfinished workers.")))))
       (unwind-protect
            (progn
              (loop for task in tasks for index from 1 do (spawn task index))
-             (collect-delegated-results tasks policy mailbox))
-        ;; Threads are reaped here, never used as the coordination mechanism.
+             (collect-delegated-results session prompt tasks policy mailbox))
         (dolist (index (mailbox-active mailbox (length tasks)))
           (mailbox-cancel mailbox index "abandoned"))
-        (dolist (thread threads)
-          (sb-thread:join-thread thread))))))
+        (loop for (index . thread) in threads
+              for payload = (sb-thread:with-mutex ((worker-mailbox-mutex mailbox))
+                              (gethash index (worker-mailbox-results mailbox)))
+              when (and payload (not (gethash "cleanup_pending" payload)))
+                do (sb-thread:join-thread thread :timeout 0.05 :default nil))))))
 
 (defun delegation-continuation (request tasks results)
   (let* ((records

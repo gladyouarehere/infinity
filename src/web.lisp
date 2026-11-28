@@ -232,7 +232,8 @@
                                   "cursor" (gethash "id" prompt))))))))))
 
 (defun start-web-viewer (session queue model &key (port +web-port+) (load-models #'openrouter-models))
-  (let ((models nil) (catalog-lock (sb-thread:make-mutex :name "model catalog")))
+  (let ((models nil) (catalog-lock (sb-thread:make-mutex :name "model catalog"))
+        (catalog-load-lock (sb-thread:make-mutex :name "model catalog load")))
     (start-http-server port
       (lambda (method path headers body)
         (cond
@@ -253,8 +254,12 @@
            (web-events-response session path headers))
           ((and (string= method "GET") (string= path "/api/models"))
            (handler-case
-               (let ((catalog (sb-thread:with-mutex (catalog-lock)
-                                (or models (setf models (funcall load-models))))))
+               (let ((catalog
+                       (sb-thread:with-mutex (catalog-load-lock)
+                         (or (sb-thread:with-mutex (catalog-lock) models)
+                             (let ((loaded (funcall load-models)))
+                               (sb-thread:with-mutex (catalog-lock)
+                                 (setf models loaded)))))))
                  (http-response
                   200 "application/json; charset=utf-8"
                   (json-encode (jobj "models" catalog "default_model" model
@@ -264,7 +269,8 @@
                (http-response 502 "application/json; charset=utf-8"
                               (json-encode (jobj "error" "Could not load OpenRouter models. Reload to try again."))))))
           ((and (string= method "POST") (string= path "/api/prompts"))
-           (web-accept-prompt session queue model models headers body))
+           (web-accept-prompt session queue model
+                              (sb-thread:with-mutex (catalog-lock) models) headers body))
           ((string= method "GET")
            (http-response 404 "text/plain; charset=utf-8" "Not found"))
           (t (http-response 405 "text/plain; charset=utf-8" "Method not allowed")))))))

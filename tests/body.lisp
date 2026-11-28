@@ -106,6 +106,54 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
           (if policy (format nil ",\"policy\":\"~A\"" policy) "")
           +delegation-close+))
 
+(defun run-body-deadline-test ()
+  (with-temp-dir (dir)
+    (let ((session (open-session dir))
+          (release (sb-thread:make-semaphore))
+          (worker nil))
+      (unwind-protect
+           (let* ((*subagent-deadline-seconds* 1)
+                  (*subagent-cancel-grace-seconds* 0.05)
+                  (prompt (accept-prompt session "orch/model" "research" "low" "sub/model" "low"))
+                  (seen (list nil))
+                  (script (body-test-script
+                           (list (cons "research" (body-test-directive "[\"fast\",\"slow\"]"))
+                                 (cons "fast" "ready report") (cons :final "final answer"))
+                           seen))
+                  (result (run-model-step session prompt
+                            (lambda (request emit)
+                              (if (equal "slow" (gethash "content" (aref (gethash "messages" request) 1)))
+                                  (progn
+                                    (setf worker sb-thread:*current-thread*)
+                                    (sb-thread:wait-on-semaphore release :timeout 4)
+                                    (funcall emit :text "late report")
+                                    (funcall emit :done nil))
+                                  (funcall script request emit)))
+                            (constantly nil)))
+                  (messages (gethash "messages" (first (car seen))))
+                  (records (body-test-report-records
+                            (gethash "content" (aref messages (1- (length messages)))))))
+             (check "Synthesis uses available reports while an unresponsive child is still stopping"
+                    (and (equal "final answer" (gethash "text" result))
+                         (equal "ready report" (gethash "report" (aref records 0)))
+                         (equal "cancelled" (gethash "status" (aref records 1)))
+                         (equal "deadline" (gethash "reason" (aref records 1)))
+                         (search "file or Git changes" (gethash "report" (aref records 1)))
+                         worker (sb-thread:thread-alive-p worker)))
+             (sb-thread:signal-semaphore release)
+             (sb-thread:join-thread worker :timeout 3)
+             (check "A late child cannot replace the cancellation or publish another status"
+                    (let* ((turn (format nil "~As2" (gethash "turn_id" prompt)))
+                           (events (remove-if-not (lambda (event) (equal turn (gethash "turn_id" event)))
+                                                  (session-events session))))
+                      (and (equal '("running" "cancelled")
+                                  (map 'list (lambda (event) (gethash "status" event)) events))
+                           (eq :true (gethash "cleanup_pending" (aref events 1)))))))
+        (sb-thread:signal-semaphore release)
+        (when (and worker (sb-thread:thread-alive-p worker))
+          (sb-thread:join-thread worker :timeout 5 :default nil))
+        (close-session session)))))
+
 (defun body-test-contents (session prompt)
   (map 'list (lambda (message) (gethash "content" message))
        (subseq (gethash "messages" (build-request session prompt)) 1)))
@@ -120,6 +168,7 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
 
 
 (defun run-body-tests ()
+  (run-body-deadline-test)
   (with-temp-dir (dir)
     (let ((session (open-session dir)))
       (unwind-protect
