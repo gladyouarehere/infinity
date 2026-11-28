@@ -13,6 +13,38 @@
 (defvar *command-registry-order* '())
 (defvar *prompt-refresh-hooks* '())
 
+;;; Thread failure containment. Under --script SBCL's disabled debugger turns an
+;;; unhandled condition in ANY thread into a process exit, so one failing worker
+;;; (an HTTP client, a reader, or a thread spawned by agent-written code) would
+;;; take down the session. The guard keeps that behavior for the main thread and
+;;; contains the failure to the thread that raised it everywhere else.
+(defvar *infinity-fallback-debugger-hook* nil
+  "The debugger hook that was active before INSTALL-THREAD-FAILURE-GUARD.")
+
+(defun infinity-thread-failure-hook (condition hook &rest more)
+  "Report an unhandled CONDITION from a worker thread and abort only that thread."
+  (declare (ignore hook more))
+  (let ((fallback *infinity-fallback-debugger-hook*)
+        (thread sb-thread:*current-thread*))
+    (when (and fallback (not (eq thread (sb-thread:main-thread))))
+      (ignore-errors
+        (let ((*print-length* 20) (*print-level* 4))
+          (format *error-output* "~&Infinity: contained unhandled ~S in thread ~S: ~A~%"
+                  (type-of condition) (sb-thread:thread-name thread) condition)
+          (sb-debug:print-backtrace :count 15 :stream *error-output*)
+          (finish-output *error-output*)))
+      (sb-thread:abort-thread))
+    ;; Main thread, or an interactive image (no fallback): keep SBCL's own behavior.
+    (when fallback
+      (funcall fallback condition fallback))))
+
+(defun install-thread-failure-guard ()
+  "Contain unhandled worker-thread conditions in non-interactive images. Idempotent."
+  (unless (eq sb-ext:*invoke-debugger-hook* 'infinity-thread-failure-hook)
+    (when sb-ext:*invoke-debugger-hook*
+      (setf *infinity-fallback-debugger-hook* sb-ext:*invoke-debugger-hook*
+            sb-ext:*invoke-debugger-hook* 'infinity-thread-failure-hook))))
+
 ;;; Track agent-managed writes to src/*.lisp so watch-site ignores live self-edits
 ;;; instead of killing the running SBCL image for a cold restart.
 (defvar *agent-lisp-writes-lock* (sb-thread:make-mutex :name "agent lisp writes"))
@@ -212,6 +244,7 @@ BODY returns a JSON hash-table (via JOBJ) and runs inside error protection."
          (raw-var (second lambda-list))
          (call-sym (gensym "CALL-"))
          (parsed-sym (gensym "PARSED-"))
+         (args-sym (gensym "ARGS-"))
          (prefix-str (format nil "[[~A]]" name)))
     `(register-command
       :name ,name
@@ -230,14 +263,13 @@ BODY returns a JSON hash-table (via JOBJ) and runs inside error protection."
       :source-file (or ,source *lisp-loading-source-path* (command-source-relative *load-truename*))
       :handler (lambda (,call-sym ,parsed-sym)
                  (handler-case
-                     (let ((,args-var (or ,parsed-sym
+                     (let ((,args-sym (or ,parsed-sym
                                           (json-decode (subseq ,call-sym ,(length prefix-str))))))
-                       (unless (hash-table-p ,args-var)
+                       (unless (hash-table-p ,args-sym)
                          (error "Expected a JSON object"))
-                       ,(if raw-var
-                            `(let ((,raw-var ,call-sym))
-                               ,@body)
-                            `(progn ,@body)))
+                       (let ((,args-var ,args-sym)
+                             ,@(when raw-var `((,raw-var ,call-sym))))
+                         ,@body))
                    (error (condition)
                      (jobj "error" (princ-to-string condition))))))))
 

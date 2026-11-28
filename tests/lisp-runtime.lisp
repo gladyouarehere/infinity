@@ -3,6 +3,8 @@
 (defun lisp-test-call (obj)
   (dispatch-lisp-call (concatenate 'string +lisp-tool-prefix+ (json-encode obj))))
 
+(defvar *test-live-load-fail* nil)
+
 (defun run-lisp-runtime-tests ()
   ;; 1. Status & introspection in the live image
   (let ((st (lisp-test-call (jobj "op" "status"))))
@@ -32,6 +34,8 @@
   ;; 2. Live eval: values, stdout, warnings, error backtrace, timeout
   (let ((ok (lisp-test-call (jobj "op" "eval" "code" "(progn (format t \"hi-out\") (values (+ 20 22) :ok))")))
         (err (lisp-test-call (jobj "op" "eval" "code" "(error \"boom-test\")")))
+        (brk (lisp-test-call (jobj "op" "eval" "code" "(break \"debugger-test\")")))
+        (input (lisp-test-call (jobj "op" "eval" "code" "(read-line *terminal-io* nil :eof)")))
         (to (lisp-test-call (jobj "op" "eval" "code" "(loop)" "timeout" 1))))
     (check "lisp eval returns multiple values, stdout, and live PID"
            (and (eq :true (gethash "ok" ok))
@@ -41,10 +45,23 @@
     (check "lisp eval catches runtime errors cleanly with backtrace"
            (and (eq :false (gethash "ok" err))
                 (search "boom-test" (gethash "error" err))
-                (vectorp (gethash "backtrace" err))))
+                (plusp (length (gethash "backtrace" err)))))
+    (check "lisp eval reports debugger entries and keeps terminal input private"
+           (and (eq :false (gethash "ok" brk))
+                (search "debugger-test" (gethash "error" brk))
+                (plusp (length (gethash "backtrace" brk)))
+                (equalp #(":EOF" "T") (gethash "values" input))))
     (check "lisp eval enforces timeout on runaway infinite loops"
            (and (eq :false (gethash "ok" to))
                 (eq :true (gethash "timed_out" to)))))
+  (let* ((log (make-string-output-stream))
+         (thread (sb-thread:make-thread (lambda ()
+                                          (let ((*error-output* log))
+                                            (error "worker-failure-test")))
+                                        :name "worker-failure-test")))
+    (check "an unhandled worker error aborts the worker and leaves the script running"
+           (and (eq :aborted (sb-thread:join-thread thread :default :aborted))
+                (search "worker-failure-test" (get-output-stream-string log)))))
 
   ;; 3. Dynamic defcommand registration via live eval -> immediately usable in agent loop & prompts & capabilities
   (with-temp-dir (cmd-dir)
@@ -417,7 +434,10 @@
                                       (not (fboundp 'iso-unselected-draft))
                                       (find "iso-good-v1" entries :key (lambda (e) (gethash "name" e)) :test #'string=)
                                       (null (find "iso-unselected-draft" entries :key (lambda (e) (gethash "name" e)) :test #'string=))))))
-                      ;; Cold boot in a fresh SBCL process succeeds even with broken-draft.lisp on disk!
+                      ;; A draft can also have the same name as an activated extension.
+                      (let ((broken "(defun iso-good-incomplete ("))
+                        (with-open-file (out "src/extensions/good.lisp" :direction :output :if-exists :supersede)
+                          (write-string broken out))
                       (multiple-value-bind (cold-out cold-err cold-code)
                           (uiop:run-program
                            '("sbcl" "--noinform" "--non-interactive" "--disable-debugger"
@@ -426,9 +446,10 @@
                              "--eval" "(format t \"COLD_OK~%\")")
                            :output :string :error-output :string :ignore-error-status t)
                         (declare (ignore cold-err))
-                        (check "cold boot with CURRENT skips unactivated broken and valid drafts"
+                        (check "cold boot uses frozen active extensions even with a broken draft at the same path"
                                (and (eql 0 cold-code)
-                                    (search "COLD_OK" cold-out))))
+                                    (search "COLD_OK" cold-out)
+                                    (equal broken (uiop:read-file-string "src/extensions/good.lisp"))))))
                       ;; Mid-turn activate updates revision on subsequent assistant.delta events
                       (let* ((prompt (accept-prompt session "scripted" "Activate mid-turn"))
                              (round 0))
@@ -438,6 +459,9 @@
                                                          "overwrite" :true
                                                          "content" "(in-package #:cl-user)
 (defun iso-good-v2 () :v2)
+(defun process-program-basename (name) (declare (ignore name)) :overridden)
+(defvar *test-live-load-fail* nil)
+(when *test-live-load-fail* (error \"simulated rollback failure\"))
 "))))
                         (run-model-step
                          session prompt
@@ -460,36 +484,82 @@
                                   (not (fboundp 'iso-good-v1))
                                   (null (find "iso-good-v1" (gethash "entries" (ecosystem-snapshot))
                                               :key (lambda (e) (gethash "name" e)) :test #'string=))))
-                      (let ((rb (lisp-test-call (jobj "op" "rollback" "revision" "r2"))))
-                        (check "rollback restores previous extension definition and unbinds newer definition"
+                      (let* ((draft-path "src/json.lisp")
+                             (draft-bytes (sb-ext:string-to-octets "; preserve this draft" :external-format :utf-8)))
+                        (lisp-write-raw-octets draft-path draft-bytes)
+                        ;; The working extension already matches r2 while RAM still runs r3.
+                        (lisp-write-raw-octets "src/extensions/good.lisp"
+                                               (gethash "src/extensions/good.lisp" (lisp-read-revision-byte-map "r2")))
+                        (let* ((rb (lisp-test-call (jobj "op" "rollback" "revision" "r2")))
+                               (drafts (gethash "drafts_saved" rb)))
+                          (check "rollback uses live revision differences and restores a shadowed core function"
                                (and (eq :true (gethash "rolled_back" rb))
                                     (equal "r2" *body-revision*)
                                     (fboundp 'iso-good-v1)
+                                    (not (fboundp 'iso-good-v2))
+                                    (equal "git" (process-program-basename "/usr/bin/git"))))
+                          (check "rollback preserves a working draft in its reported backup"
+                                 (and (= 1 (length drafts))
+                                      (equal draft-path (gethash "path" (aref drafts 0)))
+                                      (equalp draft-bytes
+                                              (lisp-read-raw-octets (gethash "backup" (aref drafts 0))))))))
+                      (let* ((before (lisp-read-raw-octets "src/extensions/good.lisp"))
+                             (*test-live-load-fail* t)
+                             (rb (lisp-test-call (jobj "op" "rollback" "revision" "r3"))))
+                        (check "failed live rollback preserves previous bindings, working files, and CURRENT"
+                               (and (eq :false (gethash "rolled_back" rb))
+                                    (equal "r2" *body-revision*)
+                                    (equal "r2" (lisp-read-current-revision))
+                                    (equalp before (lisp-read-raw-octets "src/extensions/good.lisp"))
+                                    (equal "git" (process-program-basename "/usr/bin/git"))
+                                    (fboundp 'iso-good-v1)
                                     (not (fboundp 'iso-good-v2)))))
+                      (let ((before (lisp-read-raw-octets "src/extensions/good.lisp"))
+                            (publish (fdefinition 'lisp-write-current-revision)))
+                        (unwind-protect
+                             (progn
+                               (setf (fdefinition 'lisp-write-current-revision)
+                                     (lambda (revision)
+                                       (declare (ignore revision))
+                                       (error "simulated CURRENT write failure")))
+                               (let ((rb (lisp-test-call (jobj "op" "rollback" "revision" "r3"))))
+                                 (check "a failed CURRENT write undoes live and working-file rollback"
+                                        (and (eq :false (gethash "rolled_back" rb))
+                                             (search "simulated CURRENT write failure" (gethash "error" rb))
+                                             (equal "r2" *body-revision*)
+                                             (equal "r2" (lisp-read-current-revision))
+                                             (equalp before (lisp-read-raw-octets "src/extensions/good.lisp"))
+                                             (fboundp 'iso-good-v1)
+                                             (not (fboundp 'iso-good-v2))))))
+                          (setf (fdefinition 'lisp-write-current-revision) publish)))
                       ;; Partial live failure: child passes, parent live load fails on second file -> first file cleaned up
                       (dispatch-file-call
                        (concatenate 'string +file-tool-prefix+
                                     (json-encode (jobj "op" "write" "path" "src/extensions/partial-a.lisp"
                                                        "content" "(in-package #:cl-user)
 (defun partial-live-fn () :ok)
+(defun process-program-basename (name) (declare (ignore name)) :overridden)
 (defcommand \"partial_live_cmd\" (:title \"Partial\" :description \"test\") (args) (declare (ignore args)) (jobj \"ok\" :true))
 "))))
                       (dispatch-file-call
                        (concatenate 'string +file-tool-prefix+
                                     (json-encode (jobj "op" "write" "path" "src/extensions/partial-b.lisp"
                                                        "content" "(in-package #:cl-user)
-(when (and (boundp '*test-live-load-fail*) *test-live-load-fail*) (error \"simulated live failure\"))
+(defvar *test-live-load-fail* nil)
+(when *test-live-load-fail* (error \"simulated live failure\"))
 "))))
-                      (defvar *test-live-load-fail* nil)
-                      (let ((*test-live-load-fail* t))
+                      (let ((*test-live-load-fail* t)
+                            (original (fdefinition 'process-program-basename)))
                         (let ((res (lisp-test-call
                                     (jobj "op" "activate"
                                           "paths" #("src/extensions/partial-a.lisp" "src/extensions/partial-b.lisp")
                                           "summary" "Partial live failure test"))))
                           (check "partial live failure cleans up already-loaded definitions and keeps revision unchanged"
                                  (and (eq :false (gethash "activated" res))
+                                      (search "simulated live failure" (gethash "error" res))
                                       (equal "r2" *body-revision*)
                                       (equal "r2" (lisp-read-current-revision))
+                                      (eq original (fdefinition 'process-program-basename))
                                       (not (fboundp 'partial-live-fn))
                                       (null (find-command "partial_live_cmd"))))))
                       ;; Interrupted partial revision dir r99 (no manifest.json) is ignored and next activate uses r100
@@ -514,7 +584,30 @@
                                (search "recovery mode: booting saved revision r1" boot-out)
                                (search "revision: r1" boot-out)
                                (equal broken-body (uiop:read-file-string "src/body.lisp"))
-                               (equal "r2" (lisp-read-current-revision))))))))
+                               (equal "r2" (lisp-read-current-revision))))))
+               (let* ((map (lisp-read-revision-byte-map "r2"))
+                      (core (concatenate '(vector (unsigned-byte 8))
+                                         (gethash "src/body.lisp" map)
+                                         (sb-ext:string-to-octets (format nil "~%; External core edit~%"))))
+                      (draft "(defun unfinished-extension ("))
+                 (lisp-write-raw-octets "src/body.lisp" core)
+                 (lisp-write-raw-octets "src/extensions/good.lisp" (sb-ext:string-to-octets draft))
+                 (multiple-value-bind (boot-out boot-err boot-code)
+                     (uiop:run-program
+                      '("env" "INFINITY_PORT=0" "INFINITY_PROVIDER=openrouter" "OPENROUTER_API_KEY=test-key"
+                        "sbcl" "--script" "boot.lisp")
+                      :input #P"/dev/null" :output :string :error-output :string :ignore-error-status t)
+                   (declare (ignore boot-err))
+                   (let ((next (lisp-read-revision-byte-map "r100")))
+                     (check "normal boot records external core changes and retains the frozen extension bytes"
+                            (and (eql 0 boot-code)
+                                 (search "revision: r100" boot-out)
+                                 (equal "r100" (lisp-read-current-revision))
+                                 next
+                                 (equalp core (gethash "src/body.lisp" next))
+                                 (equalp (gethash "src/extensions/good.lisp" map)
+                                         (gethash "src/extensions/good.lisp" next))
+                                 (equal draft (uiop:read-file-string "src/extensions/good.lisp")))))))))
         (ignore-errors (fmakunbound 'iso-good-v1))
         (ignore-errors (fmakunbound 'iso-good-v2))
         (ignore-errors (fmakunbound 'iso-unselected-draft))

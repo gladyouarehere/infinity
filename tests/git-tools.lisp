@@ -179,7 +179,14 @@
                 (*git-tool-timeout-seconds* 0.2d0))
             (let ((res (git-test-call "{\"op\":\"status\"}")))
               (check "hung git command is killed on timeout"
-                     (search "timed out" (or (gethash "error" res) ""))))))
+                     (search "timed out" (or (gethash "error" res) ""))))
+            (with-open-file (out slow-git :direction :output :if-exists :overwrite)
+              (format out "#!/bin/sh~%sleep 2 >&2 &~%exit 0~%"))
+            (let* ((start (get-internal-real-time))
+                   (res (git-test-call "{\"op\":\"status\"}")))
+              (check "git times out when a helper holds an output pipe open after git exits"
+                     (and (search "timed out" (or (gethash "error" res) ""))
+                          (< (elapsed-ms start) 1800))))))
 
         ;; Cancellation
         (let ((token (make-worker-cancellation)))

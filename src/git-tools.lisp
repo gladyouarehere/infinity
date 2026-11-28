@@ -285,90 +285,65 @@
     (values (get-output-stream-string out) truncated)))
 
 (defun run-git-command (argv)
-  "Invoke the git binary directly with ARGV, enforcing timeout, output bounds and cancellation."
-  (let ((token *worker-cancellation*)
-        (timeout *git-tool-timeout-seconds*)
-        (max-stdout *git-max-output-chars*)
-        (max-stderr *git-max-stderr-chars*))
+  "Invoke git directly with a shared deadline for the process and both output streams."
+  (let* ((token *worker-cancellation*)
+         (timeout *git-tool-timeout-seconds*)
+         (deadline (when (and timeout (plusp timeout))
+                     (+ (get-internal-real-time) (ceiling (* timeout internal-time-units-per-second)))))
+         (max-stdout *git-max-output-chars*)
+         (max-stderr *git-max-stderr-chars*))
     (when (worker-cancelled-p token) (worker-cancelled-fail))
-    (let* ((full-argv (append '("--no-pager" "-c" "color.ui=false" "-c" "core.quotepath=false") argv))
-           (process
-             (handler-case
-                 (sb-ext:run-program
-                  *git-binary* full-argv
-                  :search t :wait nil :input nil :output :stream :error :stream
-                  :external-format '(:utf-8 :replacement #\Replacement_Character)
-                  :environment (git-child-environment))
-               (error (e)
-                 (error "Cannot start git (~A): ~A" *git-binary* e))))
-           (done-lock (sb-thread:make-mutex :name "git timeout"))
-           (done-wq (sb-thread:make-waitqueue :name "git timeout"))
-           (done nil)
-           (timed-out nil)
-           (stderr-text "")
-           (stderr-truncated nil)
-           (stderr-thread nil)
-           (watchdog-thread nil))
-      (unwind-protect
-           (progn
-             (register-worker-process process)
-             (when (worker-cancelled-p token) (worker-cancelled-fail))
-             (setf stderr-thread
-                   (sb-thread:make-thread
-                    (lambda ()
-                      (multiple-value-bind (text cut)
-                          (git-read-bounded (sb-ext:process-error process) max-stderr)
-                        (setf stderr-text text
-                              stderr-truncated cut)))
-                    :name "infinity-git-stderr"))
-             (when (and timeout (plusp timeout))
-               (setf watchdog-thread
-                     (sb-thread:make-thread
-                      (lambda ()
-                        (let ((deadline (+ (get-internal-real-time)
-                                           (round (* timeout
-                                                     internal-time-units-per-second)))))
-                          (sb-thread:with-mutex (done-lock)
-                            (loop until done
-                                  do (let ((remaining (/ (- deadline (get-internal-real-time))
-                                                         internal-time-units-per-second)))
-                                       (when (<= remaining 0)
-                                         (setf timed-out t)
-                                         (ignore-errors (sb-ext:process-kill process 9))
-                                         (return))
-                                       (sb-thread:condition-wait done-wq done-lock
-                                                                 :timeout remaining))))))
-                      :name "infinity-git-timeout")))
-             (multiple-value-bind (stdout-text stdout-truncated)
-                 (git-read-bounded (sb-ext:process-output process) max-stdout)
-               (sb-ext:process-wait process)
-               (sb-thread:with-mutex (done-lock)
-                 (setf done t)
-                 (sb-thread:condition-broadcast done-wq))
-               (when stderr-thread
-                 (sb-thread:join-thread stderr-thread)
-                 (setf stderr-thread nil))
-               (when watchdog-thread
-                 (sb-thread:join-thread watchdog-thread)
-                 (setf watchdog-thread nil))
-               (when (worker-cancelled-p token) (worker-cancelled-fail))
-               (when timed-out
-                 (error "Git command timed out after ~As." timeout))
-               (let ((code (if (eq (sb-ext:process-status process) :exited)
-                               (sb-ext:process-exit-code process)
-                               (+ 128 (sb-ext:process-exit-code process)))))
-                 (values code stdout-text stderr-text
-                         (or stdout-truncated stderr-truncated)))))
-        (sb-thread:with-mutex (done-lock)
-          (setf done t)
-          (sb-thread:condition-broadcast done-wq))
-        (unregister-worker-process process)
-        (when (sb-ext:process-alive-p process)
-          (ignore-errors (sb-ext:process-kill process 9)))
-        (sb-ext:process-wait process)
-        (when stderr-thread (ignore-errors (sb-thread:join-thread stderr-thread)))
-        (when watchdog-thread (ignore-errors (sb-thread:join-thread watchdog-thread)))
-        (sb-ext:process-close process)))))
+    (let ((process
+            (handler-case
+                (sb-ext:run-program
+                 *git-binary* (append '("--no-pager" "-c" "color.ui=false" "-c" "core.quotepath=false") argv)
+                 :search t :wait nil :input nil :output :stream :error :stream
+                 :external-format '(:utf-8 :replacement #\Replacement_Character)
+                 :environment (git-child-environment))
+              (error (c)
+                (error "Cannot start git (~A): ~A" *git-binary* c))))
+          (stdout nil)
+          (stderr nil))
+      (labels ((wait-budget ()
+                 (when (worker-cancelled-p token) (worker-cancelled-fail))
+                 (let ((remaining (if deadline
+                                      (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)
+                                      0.05d0)))
+                   (unless (plusp remaining)
+                     (error "Git command timed out after ~As." timeout))
+                   (min 0.05d0 remaining)))
+               (read-output (stream limit name)
+                 (sb-thread:make-thread (lambda () (multiple-value-list (git-read-bounded stream limit)))
+                                        :name name))
+               (await-output (thread)
+                 (loop
+                   (multiple-value-bind (output status)
+                       (sb-thread:join-thread thread :timeout (wait-budget) :default nil)
+                     (when output (return (values-list output)))
+                     (unless (eq status :timeout)
+                       (error "Git output reader exited before returning its result."))))))
+        (unwind-protect
+             (progn
+               (register-worker-process process)
+               (setf stdout (read-output (sb-ext:process-output process) max-stdout "infinity-git-stdout")
+                     stderr (read-output (sb-ext:process-error process) max-stderr "infinity-git-stderr"))
+               (multiple-value-bind (stdout-text stdout-truncated) (await-output stdout)
+                 (multiple-value-bind (stderr-text stderr-truncated) (await-output stderr)
+                   (loop while (sb-ext:process-alive-p process) do (sleep (min 0.005d0 (wait-budget))))
+                   (when (worker-cancelled-p token) (worker-cancelled-fail))
+                   (let ((code (if (eq (sb-ext:process-status process) :exited)
+                                   (sb-ext:process-exit-code process)
+                                   (+ 128 (sb-ext:process-exit-code process)))))
+                     (values code stdout-text stderr-text (or stdout-truncated stderr-truncated))))))
+          (unregister-worker-process process)
+          (when (sb-ext:process-alive-p process)
+            (ignore-errors (sb-ext:process-kill process 9)))
+          (dolist (reader (list stdout stderr))
+            (when (and reader (sb-thread:thread-alive-p reader))
+              (ignore-errors (sb-thread:terminate-thread reader))
+              (sb-thread:join-thread reader :timeout 1 :default nil)))
+          (sb-ext:process-wait process)
+          (sb-ext:process-close process))))))
 
 (defun dispatch-git-call (text)
   (handler-case

@@ -76,9 +76,13 @@
                +file-edit-guidance+))
 
 (defvar +subagent-system-prompt+ "")
-(setf +subagent-system-prompt+ (subagent-system-prompt))
-(register-prompt-refresh-hook
- (lambda () (setf +subagent-system-prompt+ (subagent-system-prompt))))
+
+(defun refresh-subagent-system-prompt ()
+  (setf +subagent-system-prompt+ (subagent-system-prompt)))
+
+(refresh-subagent-system-prompt)
+;; A named hook stays a single registration when body.lisp is reloaded live.
+(register-prompt-refresh-hook 'refresh-subagent-system-prompt)
 
 (defun orchestrator-system-prompt ()
   (let ((eco (if (fboundp 'ecosystem-prompt-summary)
@@ -610,11 +614,12 @@ Returns (values default-provider default-model active-providers transport load-m
   (let ((session (open-session #P".infinity/"))
         (queue (make-prompt-queue))
         (task-ctrl (make-task-controller)))
-    (when (ignore-errors (sb-posix:lstat "src/load.lisp"))
-      (ensure-revision-baseline))
     (unwind-protect
          (multiple-value-bind (provider model active-providers transport load-models)
              (configure-providers dotenv (session-id session))
+           (when (ignore-errors (sb-posix:lstat "src/load.lisp"))
+             (ensure-revision-baseline)
+             (lisp-reconcile-boot-revision session))
            (let* ((*active-provider* provider)
                   (*active-task-controller* task-ctrl)
                   (label (format nil "~{~A~^ + ~}" (mapcar #'provider-display-name active-providers)))
@@ -655,12 +660,22 @@ Returns (values default-provider default-model active-providers transport load-m
                     (finish-output)
                     (sb-thread:make-thread
                      (lambda ()
-                       (let ((*active-provider* provider))
+                       (let ((*active-provider* provider)
+                             ;; Undecodable terminal bytes become U+FFFD instead of a decoding
+                             ;; error; only real EOF ends the session.
+                             (terminal (sb-sys:make-fd-stream
+                                        0 :input t :element-type 'character :buffering :full
+                                          :external-format '(:utf-8 :replacement #\Replacement_Character)
+                                          :name "Infinity terminal")))
                          (unwind-protect
-                              (loop for line = (read-line *standard-input* nil nil) while line
+                              (loop for line = (read-line terminal nil nil) while line
                                     for trimmed = (string-trim '(#\Space #\Tab #\Return) line)
                                     when (plusp (length trimmed))
-                                      do (submit-prompt queue session model trimmed))
+                                      do (handler-case (submit-prompt queue session model trimmed)
+                                           (error (condition)
+                                             (format *error-output* "~&Infinity: terminal prompt was not accepted: ~A~%"
+                                                     condition)
+                                             (finish-output *error-output*))))
                            (close-prompt-queue queue))))
                      :name "infinity-terminal")
                     (loop for prompt = (next-prompt queue)
