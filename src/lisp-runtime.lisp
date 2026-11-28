@@ -157,8 +157,8 @@
 
 (defun lisp-make-stage-dir ()
   (loop for attempt from 0 below 64 do
-    (let ((path (format nil "/tmp/infinity-stage-~D-~D-~D"
-                        (sb-posix:getpid) (incf *lisp-stage-seq*)
+    (let ((path (format nil "~A~D-~D-~D"
+                        +lisp-stage-prefix+ (sb-posix:getpid) (incf *lisp-stage-seq*)
                         (mod (get-internal-real-time) 1000000))))
       (handler-case
           (progn (sb-posix:mkdir path #o700) (return path))

@@ -115,6 +115,8 @@
                     (char= ch #\-)))
               name)))
 
+(defparameter +lisp-stage-prefix+ "/tmp/infinity-stage-")
+
 (defun command-source-relative (truename)
   (when truename
     (let* ((native (sb-ext:native-namestring truename :as-file t))
@@ -123,6 +125,11 @@
                             (char= #\/ (char cwd (1- (length cwd)))))
                        cwd
                        (concatenate 'string cwd "/"))))
+      ;; SBCL records the physical LOAD path even after the live staging tree is removed.
+      (when (eql 0 (search +lisp-stage-prefix+ native))
+        (let ((slash (position #\/ native :start (length +lisp-stage-prefix+))))
+          (when (and slash (eql slash (search "/src/" native :start2 slash)))
+            (return-from command-source-relative (subseq native (1+ slash))))))
       (let ((rel (if (and (> (length native) (length prefix))
                           (string= prefix native :end2 (length prefix)))
                      (subseq native (length prefix))

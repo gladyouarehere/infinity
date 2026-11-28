@@ -423,6 +423,10 @@
                                (m2-files (coerce (gethash "files" m2) 'list))
                                (eco (ecosystem-snapshot))
                                (entries (gethash "entries" eco)))
+                          (let ((path (gethash "source_file" (lisp-inspect-symbol "iso-good-v1"))))
+                            (check "inspecting a live extension identifies its readable workspace source"
+                                   (and (equal path "src/extensions/good.lisp")
+                                        (gethash "version" (file-read-tool path)))))
                           (check "selected-path check and activate ignore unselected valid and broken drafts"
                                  (and (eq :true (gethash "ok" chk))
                                       (eq :true (gethash "activated" act))
