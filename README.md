@@ -8,6 +8,8 @@ Boot one SBCL process and open its web UI. Give it a task, then ask it to improv
 
 ## Run Infinity
 
+The loader currently depends on source files that are present in the development workspace. See [fresh checkout status](BOOTSTRAP.md#fresh-checkout-status) for the required files and the reproduced startup failure.
+
 Install SBCL, curl, inotify-tools and util-linux. Put your OpenRouter key in the project-root `.env`:
 
 ```dotenv
@@ -23,9 +25,9 @@ Exported variables take precedence. Keep `.env` private; the server reads it and
 
 The terminal and browser at `http://127.0.0.1:8080/` share one conversation. Enter sends; Shift+Enter inserts a newline in the browser. `INFINITY_PORT` changes the port. Ctrl-D or `./stop.sh` exits; running `./start.sh` again replaces the running instance from this checkout. If an older offline process still owns the port, stop it from its original terminal.
 
-`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. Editing `boot.lisp` or `src/*.lisp` restarts the backend after accepted prompts finish, without opening another tab. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again.
+`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. External edits to `boot.lisp` or `src/*.lisp` restart the backend after accepted prompts finish. Agent-managed Lisp edits use live activation. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again.
 
-The pinned **Tools** tab dynamically reflects every capability registered in the live SBCL image (including custom tools created at runtime via `defcommand`) alongside the active revision and SBCL PID. The **Growth** tab tracks the agent's living Lisp ecosystem over time — every reusable function (`defun`), macro, struct, and custom command Infinity has defined in RAM or persisted under `src/extensions/*.lisp`, complete with relative creation/update timestamps, reuse counts, module tree view, and inspectable Lisp source. In the **Chat** tab, every tool call and live revision activation streams inline as an expandable card with arguments, timing, diffs, and results; a **Stop** button cancels an in-flight turn immediately. The arrows above and below the composer jump between your submitted prompts without changing your draft. Scroll up to reveal the separate jump-to-bottom arrow.
+**Tools** shows registered commands, the active revision and the SBCL PID. **Growth** shows recognized Lisp definitions in memory and on disk, with source, module grouping, timestamps and observed use. **Chat** streams expandable tool and revision cards with arguments, timing, diffs and results. **Stop** requests cancellation of the active turn. The arrows above and below the composer jump between your submitted prompts without changing your draft. Scroll up to reveal the separate jump-to-bottom arrow.
 
 Open **Model** or **Reasoning**, then choose **Orchestrator** for the main reply or **Subagents** for delegated work. Delegation adds up to three parallel, self-contained assignments and one synthesis request. Each child sees its assignment and can read, search, edit files, inspect Git, and run processes, but cannot delegate.
 
@@ -35,7 +37,7 @@ Prompts, completed conversation history **and requested tool results** are sent 
 
 ### Native Lisp file tools
 
-Agents call workspace file operations by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model; up to `*tool-call-limit*` (default 12) calls per response loop.
+Agents call workspace file operations by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model. `*tool-call-limit*` defaults to 48 calls per response loop.
 
 ```text
 [[file]]{"op":"list","path":"src","pattern":"\\.lisp$","recursive":true}
@@ -54,18 +56,20 @@ Saves are serialized per file and written via atomic temp-file rename while pres
 
 ### Process execution
 
-Agents can run local programs directly (no shell, explicit argv vector, provider credentials stripped, bounded stdout/stderr, timeout, and cancellation support) via `[[process]]`:
+`[[process]]` runs local programs directly with an argument vector, a filtered child environment, bounded stdout and stderr, a timeout and cancellation support. The system prompt favors native Lisp for reusable logic and direct execution for project toolchains such as compilers and test runners. Recognized shells, inline scripts and replaceable utilities receive an advisory `lisp_first_hint`.
 
 ```text
 [[process]]{"op":"run","program":"pytest","args":["-q"],"cwd":".","timeout":30}
 ```
 
-### Live SBCL image bridge & self-mutation
+### Live SBCL image, reusable definitions and retrospection
 
-The orchestrator connects directly to its own running SBCL image via `[[lisp]]` to inspect live definitions, evaluate Lisp expressions, prototype tools dynamically with `defcommand`, validate changes in an isolated SBCL child process, activate verified changes live without restarting SBCL, and roll back safely:
+The orchestrator uses `[[lisp]]` to inspect and evaluate code in the running SBCL image, search saved helpers, review prior tool calls and activate or roll back source revisions. Example calls follow.
 
 ```text
 [[lisp]]{"op":"status"}
+[[lisp]]{"op":"ecosystem","query":"port"}
+[[lisp]]{"op":"history","limit":15}
 [[lisp]]{"op":"inspect","symbol":"file-read-tool"}
 [[lisp]]{"op":"eval","code":"(+ 20 22)"}
 [[lisp]]{"op":"check","paths":["src/file-edit.lisp"],"test_code":"(stringp (orchestrator-system-prompt))"}
@@ -73,7 +77,7 @@ The orchestrator connects directly to its own running SBCL image via `[[lisp]]` 
 [[lisp]]{"op":"rollback","revision":"r1"}
 ```
 
-`activate` compiles and smoke-tests candidate files in a fresh SBCL child first; if validation fails, the live image and active revision remain untouched and the compiler diagnostic is returned. On success, Infinity snapshots a numbered revision (`r1`, `r2`, …) with diffs under `.infinity/revisions/`, compiles and loads the changes live inside the same SBCL process (same PID), updates `*body-revision*`, and refreshes the browser **Tools** tab over SSE. Files under `src/extensions/*.lisp` are automatically loaded on cold boots.
+`activate` validates in a fresh SBCL child before loading selected paths in the running process. An activation records a numbered revision and diffs under `.infinity/revisions/`. `rollback` restores saved Lisp files and removes extensions absent from the target revision. `history` is also available in Lisp as `(session-command-history)`. Files under `src/extensions/*.lisp` load on cold boot. See the [bootstrap guide](BOOTSTRAP.md) for the live provider runs, the limits of activation and rollback, and the cross-restart history issue.
 
 ### Git tools
 
@@ -116,7 +120,7 @@ Agents must commit and push their changes after each completed task. See the [ag
 | [OPENROUTER.md](OPENROUTER.md) | Local configuration, streaming model calls, tool results and provider errors |
 | [WEB-UI.md](WEB-UI.md) | Browser interaction, HTTP endpoints, event format, capability inspector and command history |
 | [BUILD.md](BUILD.md) | Implementation order, intended launch commands, offline checks, live demonstration, and provider history |
-| [CLI-TRANSPORTS.md](CLI-TRANSPORTS.md) | Next-step plan: official warm no-tool CLI transports (`agy`, `codex`, `claude`) with fresh context and changeable system prompts |
+| [BOOTSTRAP.md](BOOTSTRAP.md) | Implemented bootstrap workflow, live provider runs, operating limits and improvement priorities |
 
 
 ## Tool benchmarks
@@ -151,7 +155,7 @@ Run `sbcl --script tests/live-file-agent.lisp` to exercise HY4 Flash at requeste
 
 ## Compare agent quality
 
-Run `./workbench/swe-bench-verified.sh` to compare two committed Infinity revisions on 20 SWE-bench Verified issues. See the [SWE-bench setup and usage guide](evaluation/PUBLIC.md#run-swe-bench-verified).
+The development workspace includes `./workbench/swe-bench-verified.sh` for comparing two committed Infinity revisions on 20 SWE-bench Verified issues and setup instructions in `evaluation/PUBLIC.md`.
 
 In the web UI's **Benchmarks** tab, select **Filesystem Operations** or **Office Workflows**, choose the agent models and trial count, and start a run. These are original local workloads, not official OSWorld or AgentBench scores. Each task starts with fresh files and checks the requested final contents, preserved inputs and required removals. Agents may keep their own Lisp tools in `.infinity/`; files elsewhere are graded as deliverables. No Docker or shell is required for these tasks. Model calls use the selected provider as usual. A temporary workspace is not an OS sandbox.
 
