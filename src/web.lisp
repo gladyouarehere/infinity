@@ -274,3 +274,5 @@
           ((string= method "GET")
            (http-response 404 "text/plain; charset=utf-8" "Not found"))
           (t (http-response 405 "text/plain; charset=utf-8" "Method not allowed")))))))
+
+      ((member suite-id '("synthetic" "os-inventory" "filesystem" "office") :test #'string=)

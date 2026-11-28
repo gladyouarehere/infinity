@@ -112,6 +112,10 @@ Run `sbcl --script tests/live-file-agent.lisp` to exercise the HY4 Flash at requ
 
 ## Compare agent quality
 
+In the web UI's **Benchmarks** tab, select **Filesystem Operations** or **Office Workflows**, choose the agent models and trial count, and start a run. These are original local workloads, not official OSWorld or AgentBench scores. Each task starts with fresh files and checks the requested final contents, preserved inputs and required removals. Agents may keep their own Lisp tools in `.infinity/`; files elsewhere are graded as deliverables. No Docker or shell is required for these tasks. Model calls use the selected provider as usual. A temporary workspace is not an OS sandbox.
+
+**AgentBench OS · Inventory Adaptation** adds five questions from the [AgentBench OS Interaction dev set](https://github.com/THUDM/AgentBench/tree/main/data/os_interaction) with new local fixtures and file-based answers. It measures OS inventory without requiring the upstream Docker environment.
+
 On each clean revision run `python3 evaluation/run.py .evaluations/BRANCH` with a distinct output directory. Agent tasks and their subagents request `tencent/hy4-flash` with `reasoning.effort=max`. The default is three trials of five synthetic tasks. Each trace records the commit, prompt, initial and expected files, actual diff, reply, independent checks and timestamped agent activity. The runner resumes completed trials. Raw traces stay local under the ignored output directory.
 
 Run `python3 evaluation/compare.py .evaluations/main .evaluations/decision-model .evaluations/reviews` for two blinded DeepSeek V4.1 Flash 1017 reviews of every pair at max reasoning, in opposite orders. All three commands use the configured OpenRouter account. Judge calls receive synthetic task evidence without branch labels, cost or timing. Disagreements appear as split decisions. The report keeps deterministic results separate from opinions and includes failed trace IDs. Missing cost data appears as n/a.
