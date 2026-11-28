@@ -1,6 +1,5 @@
 (in-package :cl-user)
 
-(defvar *initial-lookup-p* nil)
 (defparameter +decision-model+ "typesafe/jev-1.14")
 (defparameter *initial-lookup-seconds* 2)
 (defvar *initial-lookup-slot* (sb-thread:make-semaphore :count 1))
@@ -138,9 +137,3 @@
                                                       "Initial file lookup worker exited.")))))
             (when (sb-thread:thread-alive-p worker)
               (cancel-worker token))))))))
-
-(defun openrouter-transport (key request emit)
-  (when *initial-lookup-p*
-    (setf *initial-lookup-p* nil)
-    (timed-initial-file-lookup key request))
-  (provider-transport "https://openrouter.ai/api/v1/chat/completions" key request emit))

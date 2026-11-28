@@ -49,8 +49,7 @@
                            session event
                            (lambda (request emit)
                              (when rule-first
-                               (setf rule-first nil
-                                     *initial-lookup-p* nil)
+                               (setf rule-first nil)
                                (rule-lookup request prompt))
                              (let ((*observed-provider-start* (get-internal-real-time)) (*provider-usage* :null)
                                    (reply (make-string-output-stream)) (failure :null))

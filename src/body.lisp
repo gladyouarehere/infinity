@@ -502,7 +502,6 @@
     (unwind-protect
          (handler-case
              (let* ((*worker-cancellation* fg-token)
-                    (*initial-lookup-p* (string= provider "openrouter"))
                     (*request-provider* provider)
                     (request (build-request session prompt))
                     (reply (stream-model-reply session transport request context display-chunk)))

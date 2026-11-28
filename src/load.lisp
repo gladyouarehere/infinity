@@ -13,7 +13,7 @@
     "src/file-edit.lisp" "src/file-ops.lisp"
     "src/git-tools.lisp" "src/executable-tools.lisp" "src/process-tools.lisp"
     "src/file-tools.lisp" "src/ecosystem.lisp" "src/lisp-runtime.lisp"
-    "src/decision.lisp" "src/body.lisp"
+    "src/body.lisp"
     "src/benchmark.lisp" "src/web.lisp"))
 
 (defvar *infinity-live-reload-p* nil)
