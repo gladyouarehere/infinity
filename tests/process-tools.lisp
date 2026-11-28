@@ -15,14 +15,24 @@
                     (eq :false (gethash "timed_out" res))
                     (equal "hello world" (gethash "stdout" res))
                     (equal "" (gethash "stderr" res)))))
-      ;; Stdin, stderr, and nonzero exit code
+      ;; Native-Lisp-first hints nudge against shells/inline scripts/userland utilities
+      (check "process-native-lisp-hint nudges on shells, inline scripts, and re-implementable CLI utilities, not project runtimes"
+             (and (stringp (process-native-lisp-hint "bash" '("-c" "ls")))
+                  (stringp (process-native-lisp-hint "/usr/bin/nmap" '("-p" "80" "127.0.0.1")))
+                  (stringp (process-native-lisp-hint "python3" '("-c" "print(1)")))
+                  (stringp (process-native-lisp-hint "jq" '(".a")))
+                  (null (process-native-lisp-hint "pytest" '("-q")))
+                  (null (process-native-lisp-hint "cargo" '("test")))
+                  (search "sb-bsd-sockets" (orchestrator-system-prompt))))
+      ;; Stdin, stderr, and nonzero exit code (and shell hint attached to result)
       (let ((res (process-test-call (jobj "op" "run" "program" "sh"
                                           "args" #("-c" "cat; echo errline >&2; exit 7")
                                           "stdin" "from-stdin"))))
-        (check "process run feeds stdin and separates stdout, stderr, and exit code"
+        (check "process run feeds stdin, separates stdout/stderr/exit code, and attaches lisp_first_hint on shells"
                (and (eql 7 (gethash "exit_code" res))
                     (equal "from-stdin" (gethash "stdout" res))
-                    (search "errline" (gethash "stderr" res)))))
+                    (search "errline" (gethash "stderr" res))
+                    (stringp (gethash "lisp_first_hint" res)))))
       ;; Workspace cwd validation
       (let ((ok-cwd (process-test-call (jobj "op" "run" "program" "pwd" "cwd" "sub")))
             (bad-cwd (process-test-call (jobj "op" "run" "program" "pwd" "cwd" ".."))))
