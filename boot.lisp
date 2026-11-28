@@ -3,6 +3,10 @@
 (defvar *infinity-root-directory*
   (make-pathname :name nil :type nil :defaults *load-truename*))
 
+(defvar *infinity-boot-revision*)
+(declaim (special *body-revision* +web-directory+ +benchmark-repo-root+)
+         (ftype (function (t t) *) infinity-main))
+
 (defun %boot-valid-revision-p (rev)
   (and (stringp rev)
        (>= (length rev) 2)
@@ -42,7 +46,6 @@
                                               *infinity-root-directory*)))
                 (unless (and (probe-file manifest) (probe-file loader))
                   (error "Saved revision ~A does not exist or is incomplete." revision))
-                (defvar *infinity-boot-revision* nil)
                 (setf *infinity-boot-revision* revision)
                 (load loader :external-format :utf-8)
                 ;; Belt-and-suspenders for revisions saved before root/boot-revision support.
