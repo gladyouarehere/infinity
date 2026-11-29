@@ -281,6 +281,43 @@ class TraceNormalizationTests(unittest.TestCase):
         self.assertEqual(t11["duration_ms"], 3000)
 
 
+    def test_journal_detects_cross_turn_reuse(self):
+        def turn(tid, ts, call):
+            base = {"task_id": "foreground", "turn_id": tid}
+            return [
+                {**base, "event": "prompt.accepted", "text": tid, "timestamp": ts},
+                {**base, "event": "command.started", "call_id": "c1", "command": call[0],
+                 "arguments": json.dumps(call[1])},
+                {**base, "event": "command.finished", "call_id": "c1", "command": call[0],
+                 "status": "ok", "result": "{}"},
+                {**base, "event": "assistant.completed", "text": "ok", "timestamp": ts + 1},
+            ]
+        events = (
+            turn("u1", 1.0, ("file", {"op": "write", "path": "src/extensions/x.lisp", "content": "..."}))
+            + turn("u2", 10.0, ("lisp", {"op": "eval", "code": "(foo-bar)"}))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "extensions").mkdir(parents=True)
+            (root / "src" / "extensions" / "x.lisp").write_text("(defun foo-bar () 1)\n", encoding="utf-8")
+            (root / ".infinity").mkdir()
+            jpath = root / ".infinity" / "journal.jsonl"
+            jpath.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            t1, t2 = lfe.parse_journal_turns(jpath)
+        self.assertEqual(t1["telemetry"]["extensions"]["reused_symbols"], [])
+        self.assertEqual(t1["telemetry"]["extensions"]["files_written"], ["src/extensions/x.lisp"])
+        self.assertEqual(t2["telemetry"]["extensions"]["reused_symbols"], ["foo-bar"])
+
+    def test_changed_extension_files_reports_only_new_or_modified(self):
+        prev = {"src/extensions/a.lisp": "A", "src/extensions/b.lisp": "B"}
+        cur = {"src/extensions/a.lisp": "A", "src/extensions/b.lisp": "B2", "src/extensions/c.lisp": "C"}
+        self.assertEqual(
+            lfe.changed_extension_files(prev, cur),
+            {"src/extensions/b.lisp": "B2", "src/extensions/c.lisp": "C"},
+        )
+        self.assertEqual(lfe.changed_extension_files(cur, cur), {})
+
+
 class BenchmarkFixtureAndGraderTests(unittest.TestCase):
     def test_make_valid_png_header(self):
         raw = lfe.make_valid_png(320, 120)

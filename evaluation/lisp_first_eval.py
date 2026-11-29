@@ -404,12 +404,25 @@ def parse_journal_turns(journal_path: Path) -> list[dict]:
                     rec["duration_ms"] = max(0, int((ev["timestamp"] - rec["started_ts"]) * 1000))
 
     result = []
+    repo_root = journal_path.resolve().parent.parent
+    prior: set[str] = set()
     for tid in turns_order:
         rec = turns_map[tid]
-        rec["telemetry"] = extract_telemetry(rec["calls"])
+        rec["telemetry"] = extract_telemetry(rec["calls"], prior_extension_symbols=prior)
         rec["extension_files"] = {}
+        # Later turns may reuse what this turn wrote or activated.
+        ext = rec["telemetry"]["extensions"]
+        for rel in set(ext["files_written"]) | set(ext["activated"]):
+            path = repo_root / rel
+            if path.is_file():
+                prior |= extract_defined_lisp_symbols(path.read_text(encoding="utf-8", errors="replace"))
         result.append(rec)
     return result
+
+
+def changed_extension_files(previous: dict[str, str], current: dict[str, str]) -> dict[str, str]:
+    """Extension files that are new or modified since PREVIOUS."""
+    return {rel: text for rel, text in current.items() if previous.get(rel) != text}
 
 
 def extract_telemetry(
@@ -1025,6 +1038,7 @@ def run_benchmark_case(
         state = spec["setup"](work)
         turn_results = []
         prior_symbols: set[str] = set()
+        prev_ext_files: dict[str, str] = {}
 
         for tspec in spec["turns"]:
             if "before_turn" in tspec:
@@ -1032,6 +1046,8 @@ def run_benchmark_case(
             raw = run_agent_turn(work, tspec["prompt"], agents, token_budget=token_budget)
             checks = tspec["grade"](work, state, raw["completed"])
             ext_files = _read_extensions_on_disk(work)
+            new_ext_files = changed_extension_files(prev_ext_files, ext_files)
+            prev_ext_files = ext_files
             record = normalize_eval_events(
                 raw["events"],
                 turn_id=f"{case_name}:{tspec['id']}",
@@ -1040,7 +1056,7 @@ def run_benchmark_case(
                 model=(agents.get("orchestrator") or {}).get("model"),
                 reasoning=(agents.get("orchestrator") or {}).get("reasoning"),
                 prior_extension_symbols=prior_symbols,
-                extension_files_on_disk=ext_files,
+                extension_files_on_disk=new_ext_files,
             )
             record["checks"] = checks
             record["passed"] = all(checks.values())
