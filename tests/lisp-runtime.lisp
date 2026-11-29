@@ -113,6 +113,50 @@
                  '("src/extensions/alpha.lisp" "src/web.lisp" "src/body.lisp" "src/commands.lisp"
                    "src/live-dev.lisp" "src/json.lisp" "src/body.lisp"))))
 
+  ;; 4b. Declarative extension dependencies: parsing, topological order, cycles, missing deps
+  (check "lisp-parse-extension-dependencies parses stem, filename, relpath, and multiple args"
+         (equal '("src/extensions/net-ports.lisp" "src/extensions/fmt.lisp" "src/extensions/util.lisp")
+                (lisp-parse-extension-dependencies
+                 "(in-package #:cl-user)
+                  (infinity-depends-on \"net-ports\" \"fmt.lisp\" \"src/extensions/util.lisp\" \"net-ports\")")))
+  (let ((bmap (make-hash-table :test #'equal)))
+    (setf (gethash "src/extensions/aaa-user.lisp" bmap)
+          (sb-ext:string-to-octets "(infinity-depends-on \"zzz-base\") (defun aaa-fn () 1)" :external-format :utf-8)
+          (gethash "src/extensions/mmm-mid.lisp" bmap)
+          (sb-ext:string-to-octets "(infinity-depends-on \"zzz-base\") (defun mmm-fn () 2)" :external-format :utf-8)
+          (gethash "src/extensions/zzz-base.lisp" bmap)
+          (sb-ext:string-to-octets "(defun zzz-fn () 0)" :external-format :utf-8))
+    (check "lisp-order-source-paths orders extensions topologically with alphabetical tie-breaking"
+           (equal '("src/extensions/zzz-base.lisp"
+                    "src/extensions/aaa-user.lisp"
+                    "src/extensions/mmm-mid.lisp")
+                  (lisp-order-source-paths
+                   '("src/extensions/aaa-user.lisp" "src/extensions/mmm-mid.lisp" "src/extensions/zzz-base.lisp")
+                   :byte-map bmap))))
+  (let ((bmap (make-hash-table :test #'equal)))
+    (setf (gethash "src/extensions/a.lisp" bmap)
+          (sb-ext:string-to-octets "(infinity-depends-on \"b\")" :external-format :utf-8)
+          (gethash "src/extensions/b.lisp" bmap)
+          (sb-ext:string-to-octets "(infinity-depends-on \"a\")" :external-format :utf-8))
+    (check "lisp-order-extension-paths rejects circular extension dependencies"
+           (nth-value 1 (ignore-errors
+                          (lisp-order-extension-paths '("src/extensions/a.lisp" "src/extensions/b.lisp")
+                                                      :byte-map bmap :strict t)))))
+  (let ((bmap (make-hash-table :test #'equal)))
+    (setf (gethash "src/extensions/self.lisp" bmap)
+          (sb-ext:string-to-octets "(infinity-depends-on \"self\")" :external-format :utf-8))
+    (check "lisp-order-extension-paths rejects self-dependency"
+           (nth-value 1 (ignore-errors
+                          (lisp-order-extension-paths '("src/extensions/self.lisp")
+                                                      :byte-map bmap :strict t)))))
+  (let ((bmap (make-hash-table :test #'equal)))
+    (setf (gethash "src/extensions/orphan.lisp" bmap)
+          (sb-ext:string-to-octets "(infinity-depends-on \"does-not-exist\")" :external-format :utf-8))
+    (check "lisp-order-extension-paths rejects missing extension dependencies in strict mode"
+           (nth-value 1 (ignore-errors
+                          (lisp-order-extension-paths '("src/extensions/orphan.lisp")
+                                                      :byte-map bmap :strict t)))))
+
   ;; 5. Full self-modification lifecycle in a disposable workspace copy:
   ;;    check -> activate new extension -> reject broken candidate -> rollback to r1
   (let ((repo-src (merge-pathnames "../src/" *tests-directory*))
@@ -620,6 +664,126 @@
         (ignore-errors (fmakunbound 'iso-unselected-draft))
         (ignore-errors (fmakunbound 'partial-live-fn))
         (ignore-errors (unregister-command "partial_live_cmd"))
+        (setf *body-revision* saved-rev
+              *initial-source-snapshot* saved-snap
+              *infinity-boot-revision* saved-boot)
+        (sb-thread:with-mutex (*ecosystem-lock*)
+          (clrhash *ecosystem-entries*)
+          (setf *ecosystem-events* '()
+                *ecosystem-loaded-dir* nil)))))
+
+  ;; 7. End-to-end extension dependency check, activate, cold boot, and failure rejection
+  (let ((repo-src (merge-pathnames "../src/" *tests-directory*))
+        (saved-rev *body-revision*)
+        (saved-snap *initial-source-snapshot*)
+        (saved-boot *infinity-boot-revision*))
+    (with-temp-dir (dir)
+      (uiop:run-program (list "cp" "-r"
+                              (string-right-trim "/" (sb-ext:native-namestring repo-src :as-file t))
+                              (sb-ext:native-namestring (merge-pathnames "src" dir) :as-file t)))
+      ;; Ensure clean src/extensions/ inside the disposable workspace
+      (let ((ext-dir (merge-pathnames "src/extensions/" dir)))
+        (when (probe-file ext-dir)
+          (uiop:delete-directory-tree ext-dir :validate t))
+        (ensure-directories-exist ext-dir))
+      (unwind-protect
+           (uiop:with-current-directory (dir)
+             (let ((*body-revision* "working-tree")
+                   (*initial-source-snapshot* nil)
+                   (*infinity-boot-revision* nil)
+                   (session (open-session #P".infinity/")))
+               (unwind-protect
+                    (let ((*active-tool-session* session)
+                          (*active-tool-context* (list "task_id" "foreground" "turn_id" "u-dep")))
+                      (capture-initial-source-snapshot)
+                      ;; zzz-macro.lisp defines a compile-time macro; aaa-user.lisp sorts before it alphabetically
+                      ;; and relies on (infinity-depends-on "zzz-macro") for compile/load order.
+                      (lisp-write-raw-octets
+                       "src/extensions/zzz-macro.lisp"
+                       (sb-ext:string-to-octets
+                        "(in-package #:cl-user)
+(defmacro zzz-add-ten (x) `(+ 10 ,x))
+" :external-format :utf-8))
+                      (lisp-write-raw-octets
+                       "src/extensions/aaa-user.lisp"
+                       (sb-ext:string-to-octets
+                        "(in-package #:cl-user)
+(infinity-depends-on \"zzz-macro\")
+(defun aaa-use-zzz (n) (zzz-add-ten n))
+" :external-format :utf-8))
+                      (let ((chk (lisp-test-call
+                                  (jobj "op" "check"
+                                        "paths" #("src/extensions/aaa-user.lisp" "src/extensions/zzz-macro.lisp")
+                                        "test_code" "(= 17 (aaa-use-zzz 7))"))))
+                        (check "check validates reverse-alphabetical extension macro dependency"
+                               (and (eq :true (gethash "ok" chk))
+                                    (equal '("src/extensions/zzz-macro.lisp" "src/extensions/aaa-user.lisp")
+                                           (coerce (gethash "paths" chk) 'list)))))
+                      (let ((act (lisp-test-call
+                                  (jobj "op" "activate"
+                                        "paths" #("src/extensions/aaa-user.lisp" "src/extensions/zzz-macro.lisp")
+                                        "summary" "Reverse-alphabetical macro dependency"
+                                        "test_code" "(= 17 (aaa-use-zzz 7))"))))
+                        (check "activate loads reverse-alphabetical extension dependency in topological order"
+                               (and (eq :true (gethash "activated" act))
+                                    (fboundp 'aaa-use-zzz)
+                                    (= 25 (funcall 'aaa-use-zzz 15)))))
+                      ;; Cold boot in a fresh SBCL process must also load zzz-macro before aaa-user
+                      (multiple-value-bind (out err code)
+                          (uiop:run-program
+                           '("sbcl" "--script" "/dev/stdin")
+                           :input (make-string-input-stream
+                                   "(in-package :cl-user)
+                                    (load #P\"src/load.lisp\" :external-format :utf-8 :verbose nil :print nil)
+                                    (assert (= 42 (aaa-use-zzz 32)))
+                                    (format t \"COLD_DEP_OK~%\")")
+                           :output :string :error-output :string :ignore-error-status t)
+                        (declare (ignore err))
+                        (check "cold boot loads frozen extensions in topological dependency order"
+                               (and (eql 0 code) (search "COLD_DEP_OK" out))))
+                      ;; Missing dependency must fail check and activate cleanly
+                      (lisp-write-raw-octets
+                       "src/extensions/broken-missing.lisp"
+                       (sb-ext:string-to-octets
+                        "(in-package #:cl-user)
+(infinity-depends-on \"nonexistent-dep\")
+(defun broken-missing-fn () 1)
+" :external-format :utf-8))
+                      (let ((chk (lisp-test-call
+                                  (jobj "op" "check" "paths" #("src/extensions/broken-missing.lisp"))))
+                            (act (lisp-test-call
+                                  (jobj "op" "activate" "paths" #("src/extensions/broken-missing.lisp")))))
+                        (check "check rejects extension with missing dependency"
+                               (and (eq :false (gethash "ok" chk))
+                                    (search "not present" (or (gethash "stderr" chk) ""))))
+                        (check "activate rejects extension with missing dependency"
+                               (and (eq :false (gethash "activated" act))
+                                    (search "not present" (or (gethash "error" act) "")))))
+                      ;; Circular dependency must fail check and activate cleanly
+                      (lisp-write-raw-octets
+                       "src/extensions/cyc-a.lisp"
+                       (sb-ext:string-to-octets
+                        "(in-package #:cl-user) (infinity-depends-on \"cyc-b\")" :external-format :utf-8))
+                      (lisp-write-raw-octets
+                       "src/extensions/cyc-b.lisp"
+                       (sb-ext:string-to-octets
+                        "(in-package #:cl-user) (infinity-depends-on \"cyc-a\")" :external-format :utf-8))
+                      (let ((chk (lisp-test-call
+                                  (jobj "op" "check"
+                                        "paths" #("src/extensions/cyc-a.lisp" "src/extensions/cyc-b.lisp"))))
+                            (act (lisp-test-call
+                                  (jobj "op" "activate"
+                                        "paths" #("src/extensions/cyc-a.lisp" "src/extensions/cyc-b.lisp")))))
+                        (check "check rejects circular extension dependencies"
+                               (and (eq :false (gethash "ok" chk))
+                                    (search "Circular" (or (gethash "stderr" chk) ""))))
+                        (check "activate rejects circular extension dependencies"
+                               (and (eq :false (gethash "activated" act))
+                                    (search "Circular" (or (gethash "error" act) ""))))))
+                 (close-session session))))
+        (ignore-errors (fmakunbound 'aaa-use-zzz))
+        (ignore-errors (fmakunbound 'zzz-add-ten))
+        (ignore-errors (fmakunbound 'broken-missing-fn))
         (setf *body-revision* saved-rev
               *initial-source-snapshot* saved-snap
               *infinity-boot-revision* saved-boot)

@@ -26,6 +26,14 @@
        (>= (length path) 15)
        (string= "src/extensions/" path :end2 15)))
 
+(defmacro infinity-depends-on (&rest extensions)
+  "Declare load-order dependencies on other files under src/extensions/.
+Each argument names an extension stem (\"net-ports\"), filename (\"net-ports.lisp\"),
+or relpath (\"src/extensions/net-ports.lisp\"). Parsed statically by Infinity's
+loader, validator, and live activation."
+  (declare (ignore extensions))
+  nil)
+
 (defparameter +lisp-tool-help+
   "Use native tool infinity_lisp (text fallback [[lisp]]{...} when native tools are unavailable) to connect to, retrospect on, and grow your live SBCL HARNESS image only (CL-USER; does NOT contain UIOP, CFFI, INFINITY-UI, or INFINITY-DESKTOP — use infinity_gui for desktop symbols/code). Ops: status (inspect PID, active revision, registered commands, extensions, saved revisions), history (live retrospection over past and current-turn tool calls, inputs, results, errors, timings, diffs, and revisions; optional limit default 15 max 100, call_id for full single-call detail, turn_id, command, status=ok|error|running|interrupted, include_details boolean, include_revisions boolean; also callable in Lisp as (session-command-history)), ecosystem (optional query, kind, limit, include_source; browse/search all functions, macros, structs, and custom tools you have built, with creation times and reuse counts), inspect (symbol + optional package, or apropos substring, or command name), eval (code string, optional package default CL-USER, timeout 1-60s; evaluates forms live in the running SBCL image and returns values/stdout/stderr/warnings/backtrace; automatically tracks new definitions and reuse of existing functions), check (optional paths array under src/, optional test_code, timeout; compiles and smoke-tests in an isolated fresh SBCL child without mutating the live image), activate (optional paths array under src/ or src/extensions/, optional summary, test_code, timeout; validates in a fresh SBCL child, snapshots a numbered revision with diffs, compiles and loads changes live into the running SBCL image without restarting, and updates the UI), rollback (optional revision ID like r1, default parent; restores files and live image safely). Persist reusable functions, macros, helpers, and tools under src/extensions/<topic>.lisp and call activate. ")
 
@@ -247,11 +255,16 @@
          (manifest (and rev (lisp-read-manifest rev)))
          (files (and manifest (gethash "files" manifest))))
     (if (and (vectorp files) (not (stringp files)))
-        (sort (loop for rel across files
-                    when (lisp-extension-relpath-p rel)
-                      collect rel)
-              #'string<)
-        (list-extension-files))))
+        (let* ((rels (sort (loop for rel across files
+                                 when (lisp-extension-relpath-p rel)
+                                   collect rel)
+                           #'string<))
+               (bmap (and rels (lisp-read-revision-byte-map rev))))
+          (or (and bmap (ignore-errors (lisp-order-extension-paths rels :byte-map bmap :strict t)))
+              rels))
+        (let ((rels (list-extension-files)))
+          (or (ignore-errors (lisp-order-extension-paths rels :strict nil))
+              rels)))))
 
 (defun lisp-read-manifest (rev)
   (let ((path (lisp-revision-manifest-path rev)))
@@ -646,32 +659,180 @@ this test in the same activation."
                               cmds)
                       'vector))))
 
-(defun lisp-order-source-paths (paths)
+(defun lisp-normalize-extension-dep (spec &optional source-path)
+  "Normalize an extension dependency specifier to \"src/extensions/<name>.lisp\"."
+  (let* ((raw (cond
+                ((stringp spec) spec)
+                ((symbolp spec) (string-downcase (symbol-name spec)))
+                (t (error "Invalid extension dependency ~S~@[ in ~A~]; expected a string or symbol."
+                          spec source-path))))
+         (trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
+    (when (zerop (length trimmed))
+      (error "Empty extension dependency~@[ in ~A~]." source-path))
+    (let* ((with-prefix (if (and (>= (length trimmed) 15)
+                                 (string= "src/extensions/" trimmed :end2 15))
+                            trimmed
+                            (progn
+                              (when (or (find #\/ trimmed)
+                                        (search ".." trimmed)
+                                        (char= #\. (char trimmed 0)))
+                                (error "Invalid extension dependency ~S~@[ in ~A~]; name a file under src/extensions/."
+                                       spec source-path))
+                              (concatenate 'string "src/extensions/" trimmed))))
+           (with-ext (if (and (>= (length with-prefix) 5)
+                              (string= ".lisp" with-prefix :start2 (- (length with-prefix) 5)))
+                         with-prefix
+                         (concatenate 'string with-prefix ".lisp")))
+           (name (subseq with-ext 15)))
+      (when (or (<= (length name) 5)
+                (find #\/ name)
+                (search ".." name)
+                (char= #\. (char name 0))
+                (not (lisp-extension-relpath-p with-ext)))
+        (error "Invalid extension dependency ~S~@[ in ~A~]; expected a file under src/extensions/."
+               spec source-path))
+      with-ext)))
+
+(defun lisp-parse-extension-dependencies (bytes-or-text &optional source-path)
+  "Statically extract normalized (infinity-depends-on ...) targets from Lisp source."
+  (when bytes-or-text
+    (let* ((text (if (stringp bytes-or-text)
+                     bytes-or-text
+                     (sb-ext:octets-to-string bytes-or-text :external-format :utf-8)))
+           (seen (make-hash-table :test #'equal))
+           (deps '()))
+      (labels ((collect (form)
+                 (when (and (consp form) (symbolp (car form)))
+                   (let ((head (symbol-name (car form))))
+                     (cond
+                       ((string-equal head "INFINITY-DEPENDS-ON")
+                        (dolist (arg (cdr form))
+                          (let ((norm (lisp-normalize-extension-dep arg source-path)))
+                            (unless (gethash norm seen)
+                              (setf (gethash norm seen) t)
+                              (push norm deps)))))
+                       ((or (string-equal head "PROGN") (string-equal head "LOCALLY"))
+                        (dolist (sub (cdr form)) (collect sub)))
+                       ((string-equal head "EVAL-WHEN")
+                        (dolist (sub (cddr form)) (collect sub))))))))
+        (dolist (entry (ecosystem-read-forms-with-source text))
+          (collect (first entry))))
+      (nreverse deps))))
+
+(defun lisp-find-extension-cycle (nodes deps-table)
+  "Return a list of paths forming a dependency cycle among NODES."
+  (let ((state (make-hash-table :test #'equal))
+        (stack '()))
+    (labels ((dfs (node)
+               (setf (gethash node state) :visiting)
+               (push node stack)
+               (dolist (dep (gethash node deps-table))
+                 (when (member dep nodes :test #'string=)
+                   (let ((st (gethash dep state)))
+                     (cond
+                       ((eq st :visiting)
+                        (let ((pos (position dep stack :test #'string=)))
+                          (return-from lisp-find-extension-cycle
+                            (append (reverse (subseq stack 0 (1+ pos))) (list dep)))))
+                       ((null st)
+                        (dfs dep))))))
+               (pop stack)
+               (setf (gethash node state) :done)))
+      (dolist (n nodes)
+        (unless (gethash n state)
+          (dfs n)))
+      nodes)))
+
+(defun lisp-order-extension-paths (ext-paths &key byte-map all-extensions path-resolver strict)
+  "Topologically sort EXT-PATHS according to (infinity-depends-on ...) declarations,
+breaking ties alphabetically. Signals an error on cycles or (when STRICT) missing deps."
+  (let* ((universe-set (make-hash-table :test #'equal))
+         (universe '()))
+    (dolist (p (or all-extensions ext-paths))
+      (unless (gethash p universe-set)
+        (setf (gethash p universe-set) t)
+        (push p universe)))
+    (setf universe (sort universe #'string<))
+    (let ((deps-table (make-hash-table :test #'equal))
+          (dependents (make-hash-table :test #'equal))
+          (in-degree (make-hash-table :test #'equal)))
+      (dolist (p universe)
+        (setf (gethash p in-degree) 0))
+      (dolist (p universe)
+        (let* ((bytes (cond
+                        (byte-map (gethash p byte-map))
+                        (path-resolver (funcall path-resolver p))
+                        (t (let ((disk (ignore-errors (workspace-tool-path p))))
+                             (when (and disk (ignore-errors (sb-posix:lstat disk)))
+                               (ignore-errors (lisp-read-raw-octets disk)))))))
+               (deps (lisp-parse-extension-dependencies bytes p))
+               (valid-deps '()))
+          (dolist (d deps)
+            (when (string= p d)
+              (error "Circular extension dependency: ~A depends on itself." p))
+            (cond
+              ((gethash d universe-set)
+               (push d valid-deps)
+               (push p (gethash d dependents))
+               (incf (gethash p in-degree)))
+              (strict
+               (error "Extension ~A depends on ~A, which is not present in active extensions." p d))))
+          (setf (gethash p deps-table) (nreverse valid-deps))))
+      (let ((ready (sort (loop for p in universe
+                               when (zerop (gethash p in-degree))
+                                 collect p)
+                         #'string<))
+            (ordered '()))
+        (loop while ready do
+          (let ((node (pop ready)))
+            (push node ordered)
+            (dolist (child (gethash node dependents))
+              (decf (gethash child in-degree))
+              (when (zerop (gethash child in-degree))
+                (setf ready (sort (cons child ready) #'string<))))))
+        (when (< (length ordered) (length universe))
+          (let* ((done (make-hash-table :test #'equal))
+                 (remaining '()))
+            (dolist (p ordered) (setf (gethash p done) t))
+            (dolist (p universe) (unless (gethash p done) (push p remaining)))
+            (let ((cycle (lisp-find-extension-cycle (sort remaining #'string<) deps-table)))
+              (error "Circular extension dependency: ~{~A~^ -> ~}." cycle))))
+        (setf ordered (nreverse ordered))
+        (let ((wanted (make-hash-table :test #'equal)))
+          (dolist (p ext-paths) (setf (gethash p wanted) t))
+          (loop for p in ordered when (gethash p wanted) collect p))))))
+
+(defun lisp-order-source-paths (paths &key byte-map)
   "Deduplicate and order Lisp source PATHS in core src/load.lisp dependency order,
-followed by other src/*.lisp files and src/extensions/*.lisp files in sorted order."
+followed by other src/*.lisp files (sorted) and src/extensions/*.lisp files in
+dependency (topological) order with alphabetical tie-breaking."
   (let* ((core (if (boundp '+core-source-files+) +core-source-files+ '()))
          (seen (make-hash-table :test #'equal))
-         (unique '()))
+         (core-paths '())
+         (other-src '())
+         (ext-paths '()))
     (dolist (raw paths)
       (let ((norm (normalize-workspace-relpath raw)))
         (unless (gethash norm seen)
           (setf (gethash norm seen) t)
-          (push norm unique))))
-    (setf unique (nreverse unique))
-    (flet ((rank (p)
-             (let ((idx (position p core :test #'string=)))
-               (cond
-                 (idx (values 0 idx))
-                 ((and (>= (length p) 15) (string= "src/extensions/" p :end2 15))
-                  (values 2 0))
-                 (t (values 1 0))))))
-      (stable-sort unique
-                   (lambda (a b)
-                     (multiple-value-bind (ga ia) (rank a)
-                       (multiple-value-bind (gb ib) (rank b)
-                         (cond ((/= ga gb) (< ga gb))
-                               ((= ga 0) (< ia ib))
-                               (t (string< a b))))))))))
+          (cond
+            ((position norm core :test #'string=) (push norm core-paths))
+            ((lisp-extension-relpath-p norm) (push norm ext-paths))
+            (t (push norm other-src))))))
+    (setf core-paths (sort core-paths #'< :key (lambda (p) (position p core :test #'string=)))
+          other-src (sort other-src #'string<))
+    (let ((ordered-exts
+            (if byte-map
+                (let* ((all-exts (loop for k being the hash-keys of byte-map
+                                       when (lisp-extension-relpath-p k) collect k))
+                       (present (remove-if-not (lambda (p) (gethash p byte-map)) ext-paths))
+                       (removed (sort (remove-if (lambda (p) (gethash p byte-map)) ext-paths) #'string<)))
+                  (append (lisp-order-extension-paths present :byte-map byte-map
+                                                              :all-extensions all-exts
+                                                              :strict t)
+                          removed))
+                (lisp-order-extension-paths ext-paths :strict nil))))
+      (append core-paths other-src ordered-exts))))
 
 (defun lisp-source-definition-forms (bytes)
   "Return (BINDING . FORM) pairs for statically identifiable source definitions."
@@ -710,7 +871,8 @@ followed by other src/*.lisp files and src/extensions/*.lisp files in sorted ord
         (setf (gethash (car entry) affected) t)))
     (when (plusp (hash-table-count affected))
       (dolist (path (lisp-order-source-paths
-                     (loop for path being the hash-keys of after collect path)))
+                     (loop for path being the hash-keys of after collect path)
+                     :byte-map after))
         (when (or (member path loaded :test #'equal) (lisp-extension-relpath-p path)
                   (member path paths :test #'equal))
           (dolist (entry (lisp-source-definition-forms (gethash path after)))
@@ -858,7 +1020,8 @@ Top-level side effects and mutations of existing objects require their own recov
                                                    (member p +core-source-files+ :test #'equal)))
                                              paths)
                                   (loop for p being the hash-keys of byte-map
-                                        when (lisp-extension-relpath-p p) collect p)))))
+                                        when (lisp-extension-relpath-p p) collect p))
+                          :byte-map byte-map)))
                  (mapc #'load-path paths)))))
       (lisp-delete-tree stage))
     (nreverse warnings)))
@@ -889,12 +1052,11 @@ Top-level side effects and mutations of existing objects require their own recov
 partial-failure cleanup, and publish a numbered revision only after successful handover."
   (sb-thread:with-mutex (*lisp-image-lock*)
     (let* ((base-rev (ensure-revision-baseline))
-           (target-paths
-             (lisp-order-source-paths
-              (if (and paths (plusp (length paths)))
-                  (map 'list #'lisp-validate-source-path paths)
-                  (lisp-detect-changed-paths base-rev)))))
-      (when (null target-paths)
+           (raw-paths
+             (if (and paths (plusp (length paths)))
+                 (map 'list #'lisp-validate-source-path paths)
+                 (lisp-detect-changed-paths base-rev))))
+      (when (null raw-paths)
         (return-from lisp-activate-tool
           (jobj "activated" :false
                 "revision" base-rev
@@ -902,7 +1064,23 @@ partial-failure cleanup, and publish a numbered revision only after successful h
                 "error" "No modified or specified Lisp files under src/ to activate.")))
       (let* ((base-map (or (lisp-read-revision-byte-map base-rev)
                            (error "Saved revision ~A is incomplete." base-rev)))
-             (candidate-map (lisp-build-candidate-map base-map target-paths)))
+             (candidate-map (lisp-build-candidate-map base-map raw-paths))
+             (target-paths
+               (handler-case
+                   (lisp-order-source-paths raw-paths :byte-map candidate-map)
+                 (error (c)
+                   (let ((err-msg (princ-to-string c)))
+                     (record-revision-event "revision.failed"
+                                            "revision" base-rev
+                                            "summary" (or summary "")
+                                            "paths" (coerce raw-paths 'vector)
+                                            "error" err-msg)
+                     (return-from lisp-activate-tool
+                       (jobj "activated" :false
+                             "revision" base-rev
+                             "pid" (sb-posix:getpid)
+                             "paths" (coerce raw-paths 'vector)
+                             "error" err-msg)))))))
         (multiple-value-bind (ok code stdout stderr elapsed timed-out)
             (lisp-validate-in-child target-paths :test-code test-code :timeout timeout
                                                  :candidate-map candidate-map)
@@ -1053,7 +1231,8 @@ partial-failure cleanup, and publish a numbered revision only after successful h
                              (loop for path being the hash-keys of before
                                    when (and (lisp-extension-relpath-p path)
                                              (not (gethash path after)))
-                                     collect path))))
+                                     collect path))
+                     :byte-map after))
              (changes (lisp-rollback-file-changes before after))
              (summary (format nil "Rolled back from ~A to ~A" current target))
              (warnings nil)
@@ -1097,23 +1276,29 @@ the extensions belonging to that revision so unactivated drafts cannot break col
          (manifest (and active-rev (lisp-read-manifest active-rev))))
     (cond
       ((and manifest (vectorp (gethash "files" manifest)) (not (stringp (gethash "files" manifest))))
-       (let ((ext-rels (sort (loop for rel across (gethash "files" manifest)
-                                   when (lisp-extension-relpath-p rel)
-                                     collect rel)
-                             #'string<)))
+       (let ((ext-rels (loop for rel across (gethash "files" manifest)
+                             when (lisp-extension-relpath-p rel)
+                               collect rel))
+             (ext-map (make-hash-table :test #'equal))
+             (frozen-paths (make-hash-table :test #'equal)))
          ;; Working copies can contain drafts even when their names are in the manifest.
          (dolist (rel ext-rels)
-           (let ((*lisp-loading-source-path* rel)
-                 (frozen (lisp-revision-file-path active-rev rel)))
+           (let ((frozen (lisp-revision-file-path active-rev rel)))
              (unless (probe-file frozen)
                (error "Saved revision ~A is missing ~A. Use boot.lisp --revision with an intact revision."
                       active-rev rel))
-             (load (sb-ext:parse-native-namestring frozen)
+             (setf (gethash rel frozen-paths) frozen
+                   (gethash rel ext-map) (lisp-read-raw-octets frozen))))
+         (dolist (rel (lisp-order-extension-paths ext-rels :byte-map ext-map :strict t))
+           (let ((*lisp-loading-source-path* rel))
+             (load (sb-ext:parse-native-namestring (gethash rel frozen-paths))
                    :external-format :utf-8 :verbose nil :print nil)))))
       (t
        (let* ((ext-dir (merge-pathnames "extensions/" src-dir))
               (native (string-right-trim "/" (sb-ext:native-namestring ext-dir :as-file t)))
-              (files '()))
+              (files (make-hash-table :test #'equal))
+              (ext-map (make-hash-table :test #'equal))
+              (ext-rels '()))
          (let ((dp (ignore-errors (sb-posix:opendir native))))
            (when dp
              (unwind-protect
@@ -1126,11 +1311,14 @@ the extensions belonging to that revision so unactivated drafts cannot break col
                           do (let* ((full (concatenate 'string native "/" name))
                                     (st (ignore-errors (sb-posix:lstat full))))
                                (when (and st (sb-posix:s-isreg (sb-posix:stat-mode st)))
-                                 (push (cons (concatenate 'string "src/extensions/" name) full) files))))
+                                 (let ((rel (concatenate 'string "src/extensions/" name)))
+                                   (push rel ext-rels)
+                                   (setf (gethash rel files) full
+                                         (gethash rel ext-map) (lisp-read-raw-octets full))))))
                (sb-posix:closedir dp))))
-         (dolist (pair (sort files #'string< :key #'car))
-           (let ((*lisp-loading-source-path* (car pair)))
-             (load (sb-ext:parse-native-namestring (cdr pair))
+         (dolist (rel (lisp-order-extension-paths ext-rels :byte-map ext-map :strict t))
+           (let ((*lisp-loading-source-path* rel))
+             (load (sb-ext:parse-native-namestring (gethash rel files))
                    :external-format :utf-8 :verbose nil :print nil))))))))
 
 ;;; --- Live Retrospection: Session Tool-Call & Revision History ---
@@ -1393,16 +1581,34 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
                     (timeout (file-opt-pos-int args "timeout" *lisp-child-default-timeout*)))
                (unless (<= 1 timeout *lisp-child-max-timeout*)
                  (error "timeout must be between 1 and ~D seconds." *lisp-child-max-timeout*))
-               (multiple-value-bind (ok code stdout stderr elapsed timed-out)
-                   (lisp-validate-in-child paths :test-code test-code :timeout timeout
-                                                 :candidate-map (lisp-build-check-candidate-map paths))
-                 (jobj "ok" (if ok :true :false)
-                       "exit_code" code
-                       "timed_out" (if timed-out :true :false)
-                       "paths" (coerce paths 'vector)
-                       "stdout" stdout
-                       "stderr" stderr
-                       "elapsed_ms" elapsed))))
+               (let* ((cand-map (lisp-build-check-candidate-map paths))
+                      (ordered
+                        (handler-case
+                            (progn
+                              (lisp-order-extension-paths
+                               (loop for k being the hash-keys of cand-map
+                                     when (lisp-extension-relpath-p k) collect k)
+                               :byte-map cand-map :strict t)
+                              (lisp-order-source-paths paths :byte-map cand-map))
+                          (error (c)
+                            (return-from dispatch-lisp-call
+                              (jobj "ok" :false
+                                    "exit_code" 1
+                                    "timed_out" :false
+                                    "paths" (coerce paths 'vector)
+                                    "stdout" ""
+                                    "stderr" (princ-to-string c)
+                                    "elapsed_ms" 0))))))
+                 (multiple-value-bind (ok code stdout stderr elapsed timed-out)
+                     (lisp-validate-in-child ordered :test-code test-code :timeout timeout
+                                                     :candidate-map cand-map)
+                   (jobj "ok" (if ok :true :false)
+                         "exit_code" code
+                         "timed_out" (if timed-out :true :false)
+                         "paths" (coerce ordered 'vector)
+                         "stdout" stdout
+                         "stderr" stderr
+                         "elapsed_ms" elapsed)))))
             ((equal op "activate")
              (file-check-keys args '("op" "paths" "summary" "test_code" "timeout"))
              (let* ((raw-paths (gethash "paths" args))
