@@ -74,7 +74,9 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
              (token *worker-cancellation*))
         (sb-thread:with-mutex ((body-test-sync-mutex sync))
           (push request (car seen))
-          (when child (setf (gethash task (body-test-sync-tokens sync)) token))
+          (when child
+            (setf (gethash task (body-test-sync-tokens sync)) token)
+            (sb-thread:condition-broadcast (body-test-sync-ready sync)))
           (when (and (not child) (not (assoc task replies :test #'equal)) (assoc :final replies))
             (setf (body-test-sync-final-time sync) (get-internal-real-time))))
         (when child (body-test-overlap-gate sync))
@@ -88,6 +90,9 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
                    (and fail-model (equal fail-model (gethash "model" request))))
                (error "Unsupported subagent model"))
               (t
+               ;; A sibling that reports before the blocked child starts cancels it before its first request.
+               (when (and child block-task)
+                 (body-test-wait sync (lambda () (gethash block-task (body-test-sync-tokens sync)))))
                (let ((reply (or (cdr (assoc task replies :test #'equal))
                                 (cdr (assoc :final replies))
                                 "")))
