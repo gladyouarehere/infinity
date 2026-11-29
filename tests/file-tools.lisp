@@ -265,4 +265,27 @@
              #'identity)
           (error (e) (setf limit-hit (search "call limit" (princ-to-string e)))))
         (check "Tool call limit stops batched native tool calls before over-limit write"
-               (and limit-hit (not (probe-file "blocked.txt"))))))))
+               (and limit-hit (not (probe-file "blocked.txt")))))
+      ;; file grep supports | alternation and (...) grouping across workspace files.
+      (let* ((res1 (dispatch-file-call "[[file]]{\"op\":\"grep\",\"pattern\":\"alpha|pin\",\"path\":\".\",\"recursive\":false}"))
+             (m1 (gethash "matches" res1))
+             (res2 (dispatch-file-call "[[file]]{\"op\":\"grep\",\"pattern\":\"(alpha|pin) \",\"path\":\".\",\"recursive\":false}"))
+             (m2 (gethash "matches" res2)))
+        (check "file grep supports | alternation and (...) grouping"
+               (and (vectorp m1) (>= (length m1) 2)
+                    (vectorp m2) (>= (length m2) 2))))
+      ;; Missing/unknown op on file returns actionable error listing valid ops.
+      (let ((err (gethash "error" (dispatch-file-call "[[file]]{\"path\":\"note\"}"))))
+        (check "Missing file op returns actionable list of valid ops"
+               (and (stringp err) (search "read" err) (search "grep" err) (search "list" err))))
+      ;; Tool descriptions clarify image boundaries, thread safety, and executables scope.
+      (let* ((specs (structured-tool-specs))
+             (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
+             (lisp-desc (gethash "description" (find "infinity_lisp" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
+             (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
+        (check "Tool descriptions clarify ON-DESKTOP-THREAD, harness vs desktop image, and executables binaries-only scope"
+               (and (search "ON-DESKTOP-THREAD" gui-desc)
+                    (search "desktop/view.lisp" gui-desc)
+                    (search "HARNESS" lisp-desc)
+                    (search "infinity_gui" lisp-desc)
+                    (search "NOT source files" exe-desc)))))))

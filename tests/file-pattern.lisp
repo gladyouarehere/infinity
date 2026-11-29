@@ -65,8 +65,34 @@
                    (handler-case (progn (compile-file-pattern pattern) nil)
                      (error () t)))))
     (dolist (pattern '("*" "+" "?" "[abc" "[]" "[^]" "[\\" "abc\\" "a**" "a+?" "a?*"
-                       "[z-a]" "(a)" "a|b" "a{2}"))
+                       "[z-a]" "(a" "a)" "((a)" "(?=a)" "(*)" "a|*" "(a)**" "a{2}"))
       (check (format nil "reject invalid pattern ~S" pattern) (funcall invalid pattern))))
+  ;; Alternation (|) and grouping ((...), (?:...))
+  (check "simple alternation matches second branch" (equal '(2 3) (file-pattern-match "a|b" "xxbyy")))
+  (check "simple alternation matches first branch" (equal '(2 3) (file-pattern-match "a|b" "xxayy")))
+  (check "multi-branch alternation"
+         (equal '(4 9) (file-pattern-match "background|bg-color|theme|palette" "set-theme-color")))
+  (check "leftmost branch priority at same position"
+         (and (equal '(0 3) (file-pattern-match "foo|foobar" "foobar"))
+              (equal '(0 6) (file-pattern-match "foobar|foo" "foobar"))))
+  (check "anchored alternation"
+         (and (equal '(1 4) (file-pattern-match "^foo|bar$" "xbar"))
+              (equal '(0 3) (file-pattern-match "^foo|bar$" "foox"))))
+  (check "grouped alternation" (equal '(2 10) (file-pattern-match "theme-(color|bg)" "x theme-bg y")))
+  (check "non-capturing group with plus" (equal '(2 8) (file-pattern-match "(?:foo|bar)+" "zzbarfoox")))
+  (check "quantifiers on groups"
+         (and (equal '(1 5) (file-pattern-match "(ab)+" "xababz"))
+              (equal '(0 0) (file-pattern-match "(ab)?" "z"))
+              (equal '(0 6) (file-pattern-match "a(bc)*d" "abcbcd"))))
+  (check "nested groups" (equal '(1 5) (file-pattern-match "((a|b)c)+" "xacbc!")))
+  (check "escaped alternation and parens are literal"
+         (and (equal '(1 4) (file-pattern-match "a\\|b" "xa|by"))
+              (equal '(1 5) (file-pattern-match "a\\(b\\)" "xa(b)y"))))
+  (check "zero-width group loops and empty branches terminate cleanly"
+         (and (equal '(0 3) (file-pattern-match "(a*)*b" "aab"))
+              (equal '(nil) (file-pattern-match "(a*)*b" "aaa"))
+              (equal '(0 0) (file-pattern-match "()*" "abc"))
+              (equal '(0 0) (file-pattern-match "a|" "bbb"))))
   (check "patterns longer than 512 characters are rejected"
          (let ((invalid (lambda (pattern)
                           (handler-case (progn (compile-file-pattern pattern) nil)
