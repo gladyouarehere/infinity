@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare installed Oh My Pi and local Infinity on matched workloads."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -10,9 +11,11 @@ import re
 import selectors
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -20,6 +23,7 @@ import urllib.request
 
 from bench_runner import BUDGET_STOP_ERRORS, HERE, ROOT, atomic_write_json, build_agent_config, run_child
 from lisp_first_eval import BENCHMARK_CASES, _setup_log_stats_goal_only_turn2, load_openrouter_key
+from tasks import TASKS
 
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
 REASONING = "max"
@@ -43,11 +47,6 @@ REUSE_PROMPT = (
     '("requests", "errors", "max_latency_ms" per service). Invoke the saved capability; do not '
     "rewrite, replace, or reimplement it. Verify the JSON once. Do not inspect outside the workspace."
 )
-CODE_FIX_PROMPT = (
-    "Fix the bugs in invoice.py so the existing test suite in test_invoice.py passes. "
-    "Do not modify test_invoice.py, add external dependencies, or inspect outside the workspace. "
-    "Run the test suite once to verify your fix."
-)
 
 APP_LOG_LINES = (
     "2026-11-29T01:00:01Z INFO auth 42",
@@ -63,169 +62,6 @@ APP_LOG_EXPECTED = {
     "billing": {"requests": 3, "errors": 1, "max_latency_ms": 420},
     "search": {"requests": 1, "errors": 1, "max_latency_ms": 250},
 }
-
-CODE_FIX_INVOICE_PY = '''"""Small order invoice summarizer with intentional bugs for benchmark testing."""
-
-
-def summarize_invoice(items, tax_rate=0.0):
-    """Summarize order line items into subtotal, volume discount, tax, total, and per-SKU totals.
-
-    Each item is a dict with keys:
-      - sku (str)
-      - qty (int, must be > 0)
-      - unit_price (int or float, must be >= 0)
-      - exempt (optional bool, default False)
-
-    Rules:
-      - Raise ValueError if qty is not a positive integer (bools rejected) or unit_price < 0.
-      - Merge duplicate SKUs in by_sku: {sku: {"qty": int, "subtotal": float}}.
-      - Volume discount on subtotal based on total quantity across all items:
-          >= 10 units -> 10%
-          >= 5 units  -> 5%
-          otherwise   -> 0%
-      - Tax applies only to non-exempt items after the proportional volume discount:
-          tax = round(taxable_subtotal * (1 - discount_rate) * tax_rate, 2)
-      - Round subtotal, discount, tax, and total to 2 decimal places, with
-        total = round(subtotal - discount + tax, 2).
-    """
-    by_sku = {}
-    subtotal = 0.0
-    taxable_subtotal = 0.0
-    total_qty = 0
-
-    for item in items:
-        sku = item["sku"]
-        qty = item["qty"]
-        unit_price = item["unit_price"]
-        line_total = qty * unit_price
-        subtotal += line_total
-        total_qty += qty
-        if not item.get("exempt", False):
-            taxable_subtotal += line_total
-        # Bug: overwrites instead of aggregating duplicate SKUs.
-        by_sku[sku] = {"qty": qty, "subtotal": round(line_total, 2)}
-
-    # Bug: strict > misses the 5- and 10-unit tier boundaries.
-    if total_qty > 10:
-        discount_rate = 0.10
-    elif total_qty > 5:
-        discount_rate = 0.05
-    else:
-        discount_rate = 0.0
-
-    subtotal = round(subtotal, 2)
-    discount = round(subtotal * discount_rate, 2)
-    # Bug: taxes full subtotal before discount and ignores tax-exempt items.
-    tax = round(subtotal * tax_rate, 2)
-    total = round(subtotal - discount + tax, 2)
-    return {
-        "subtotal": subtotal,
-        "discount": discount,
-        "tax": tax,
-        "total": total,
-        "by_sku": by_sku,
-    }
-'''
-
-CODE_FIX_TEST_PY = '''import unittest
-
-from invoice import summarize_invoice
-
-
-class InvoiceTests(unittest.TestCase):
-    def test_basic_no_discount(self):
-        result = summarize_invoice(
-            [{"sku": "A", "qty": 2, "unit_price": 12.50}],
-            tax_rate=0.10,
-        )
-        self.assertEqual(result["subtotal"], 25.0)
-        self.assertEqual(result["discount"], 0.0)
-        self.assertEqual(result["tax"], 2.5)
-        self.assertEqual(result["total"], 27.5)
-        self.assertEqual(result["by_sku"], {"A": {"qty": 2, "subtotal": 25.0}})
-
-    def test_volume_discount_boundaries(self):
-        five = summarize_invoice([{"sku": "B", "qty": 5, "unit_price": 20.0}], tax_rate=0.0)
-        self.assertEqual(five["discount"], 5.0)
-        self.assertEqual(five["total"], 95.0)
-
-        ten = summarize_invoice([{"sku": "B", "qty": 10, "unit_price": 20.0}], tax_rate=0.0)
-        self.assertEqual(ten["discount"], 20.0)
-        self.assertEqual(ten["total"], 180.0)
-
-    def test_duplicate_skus_merge(self):
-        result = summarize_invoice(
-            [
-                {"sku": "PEN", "qty": 3, "unit_price": 2.0},
-                {"sku": "PEN", "qty": 2, "unit_price": 2.0},
-            ],
-            tax_rate=0.0,
-        )
-        self.assertEqual(result["by_sku"], {"PEN": {"qty": 5, "subtotal": 10.0}})
-        self.assertEqual(result["discount"], 0.5)
-        self.assertEqual(result["total"], 9.5)
-
-    def test_tax_after_discount_excludes_exempt_items(self):
-        result = summarize_invoice(
-            [
-                {"sku": "BOOK", "qty": 5, "unit_price": 10.0, "exempt": True},
-                {"sku": "LAMP", "qty": 5, "unit_price": 20.0, "exempt": False},
-            ],
-            tax_rate=0.10,
-        )
-        # total_qty=10 -> 10% discount; taxable_subtotal=100 -> discounted=90 -> tax=9.0
-        self.assertEqual(result["subtotal"], 150.0)
-        self.assertEqual(result["discount"], 15.0)
-        self.assertEqual(result["tax"], 9.0)
-        self.assertEqual(result["total"], 144.0)
-
-    def test_invalid_inputs_raise_value_error(self):
-        with self.assertRaises(ValueError):
-            summarize_invoice([{"sku": "X", "qty": 0, "unit_price": 5.0}])
-        with self.assertRaises(ValueError):
-            summarize_invoice([{"sku": "X", "qty": -2, "unit_price": 5.0}])
-        with self.assertRaises(ValueError):
-            summarize_invoice([{"sku": "X", "qty": 1, "unit_price": -0.01}])
-        with self.assertRaises(ValueError):
-            summarize_invoice([{"sku": "X", "qty": True, "unit_price": 5.0}])
-
-
-if __name__ == "__main__":
-    unittest.main()
-'''
-
-CODE_FIX_HIDDEN_CHECK = '''
-from invoice import summarize_invoice
-
-# Empty order
-empty = summarize_invoice([], tax_rate=0.2)
-assert empty == {"subtotal": 0.0, "discount": 0.0, "tax": 0.0, "total": 0.0, "by_sku": {}}, empty
-
-# Zero unit_price is valid; duplicate SKUs with different prices accumulate cleanly
-mixed = summarize_invoice(
-    [
-        {"sku": "FREE", "qty": 4, "unit_price": 0.0, "exempt": True},
-        {"sku": "ITEM", "qty": 3, "unit_price": 10.0},
-        {"sku": "ITEM", "qty": 3, "unit_price": 12.0},
-    ],
-    tax_rate=0.08,
-)
-# total_qty=10 -> 10% discount; subtotal=66.0; discount=6.6; taxable=66*0.9*0.08=4.752 -> 4.75; total=64.15
-assert mixed["subtotal"] == 66.0, mixed
-assert mixed["discount"] == 6.6, mixed
-assert mixed["tax"] == 4.75, mixed
-assert mixed["total"] == 64.15, mixed
-assert mixed["by_sku"]["ITEM"] == {"qty": 6, "subtotal": 66.0}, mixed
-assert mixed["by_sku"]["FREE"] == {"qty": 4, "subtotal": 0.0}, mixed
-
-# Non-integer float qty must raise ValueError
-try:
-    summarize_invoice([{"sku": "BAD", "qty": 1.5, "unit_price": 10.0}])
-except ValueError:
-    pass
-else:
-    raise AssertionError("Float qty should raise ValueError")
-'''
 
 
 def reuse_turn(name, input_path):
@@ -247,14 +83,13 @@ def emit_progress(enabled, message):
 def seed(work, source, workload):
     """Seed ONLY task fixtures into WORK (never Infinity's src/ for unrelated harnesses)."""
     del source  # Infinity's core src/ is staged per-harness only when needed (reuse).
-    if workload == "code-fix":
-        (work / "invoice.py").write_text(CODE_FIX_INVOICE_PY, encoding="utf-8")
-        (work / "test_invoice.py").write_text(CODE_FIX_TEST_PY, encoding="utf-8")
-        test_hash = hashlib.sha256(CODE_FIX_TEST_PY.encode("utf-8")).hexdigest()
-        return [("single", CODE_FIX_PROMPT, "invoice.py", "test_invoice.py")], {
-            "__workload__": "code-fix",
-            "test_sha256": test_hash,
-        }
+    if workload in TASKS:
+        spec = TASKS[workload]
+        for relative, text in spec["files"].items():
+            (work / relative).parent.mkdir(parents=True, exist_ok=True)
+            (work / relative).write_text(text, encoding="utf-8")
+        output = spec.get("edit") or next(iter(spec["expected"]))
+        return [("single", spec["prompt"], output, None)], {"__task__": workload}
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     (logs / "app.log").write_text("\n".join(APP_LOG_LINES) + "\n", encoding="utf-8")
@@ -334,57 +169,78 @@ def artifact(work):
     return result
 
 
-def observe_code_fix(work, directory, expected):
-    path = directory / "single"
-    path.mkdir(exist_ok=True)
-    invoice_bytes = read_output(work, "invoice.py", 131072)
-    test_bytes = read_output(work, "test_invoice.py", 131072)
-    if invoice_bytes is not None:
-        (path / "invoice.py").write_bytes(invoice_bytes)
-    tests_unchanged = (
-        test_bytes is not None
-        and hashlib.sha256(test_bytes).hexdigest() == expected["test_sha256"]
-    )
-    extra_files = []
+def unexpected_changes(work, files, allowed):
+    """Workspace paths outside ALLOWED that were created, modified, replaced by symlinks or deleted."""
+    seen, changed = set(), []
     for item in work.rglob("*"):
-        if not item.is_file() and not item.is_symlink():
+        relative = item.relative_to(work)
+        if any(part in (".infinity", "__pycache__") for part in relative.parts):
             continue
-        rel = item.relative_to(work)
-        if any(part in (".infinity", "__pycache__") for part in rel.parts):
+        if not (item.is_file() or item.is_symlink()):
             continue
-        if rel.as_posix() not in ("invoice.py", "test_invoice.py"):
-            extra_files.append(rel.as_posix())
-    existing_pass = False
-    hidden_pass = False
-    if invoice_bytes is not None and tests_unchanged:
-        try:
-            code, _, _ = run_child(
-                [sys.executable, "-B", "-m", "unittest", "test_invoice.py"],
-                cwd=work, timeout=15,
-            )
-            existing_pass = code == 0
-        except (TimeoutError, OSError):
-            existing_pass = False
-        try:
-            code, _, _ = run_child(
-                [sys.executable, "-B", "-c", CODE_FIX_HIDDEN_CHECK],
-                cwd=work, timeout=15,
-            )
-            hidden_pass = code == 0
-        except (TimeoutError, OSError):
-            hidden_pass = False
-    checks = {
-        "tests_unchanged": tests_unchanged,
-        "existing_tests_pass": existing_pass,
-        "hidden_tests_pass": hidden_pass,
-        "only_expected_changes": not extra_files,
-    }
-    return {"checks": checks, "artifact_before": None, "artifact_after": {}}
+        relative = relative.as_posix()
+        seen.add(relative)
+        if relative not in allowed and (relative not in files or item.is_symlink()
+                                        or item.read_bytes() != files[relative].encode("utf-8")):
+            changed.append(relative)
+    changed += [relative for relative in files if relative not in seen and relative not in allowed]
+    return sorted(changed)
+
+
+def run_python(work, args):
+    """True when a Python child in WORK exits 0 within 15 seconds."""
+    try:
+        code, _, _ = run_child([sys.executable, "-B", *args], cwd=work, timeout=15)
+    except (TimeoutError, OSError):
+        return False
+    return code == 0
+
+
+def output_matches(work, relative, want):
+    """Exact text up to trailing whitespace, or JSON equal to WANT with types preserved."""
+    data = read_output(work, relative, 65536)
+    if data is None:
+        return False
+    if isinstance(want, str):
+        return data.decode("utf-8", errors="replace").rstrip() == want.rstrip()
+    try:
+        actual = json.loads(data, object_pairs_hook=no_duplicate_keys)
+    except (ValueError, RecursionError):
+        return False
+    return json.dumps(actual, sort_keys=True) == json.dumps(want, sort_keys=True)
+
+
+def observe_task(work, path, spec):
+    """Grade a single-turn task from tasks.py and keep its outputs beside the trace."""
+    path.mkdir(exist_ok=True)
+    files = spec["files"]
+    outputs = [spec["edit"]] if "edit" in spec else list(spec["expected"])
+    for relative in outputs:
+        data = read_output(work, relative, 131072)
+        if data is not None:
+            (path / Path(relative).name).write_bytes(data)
+    stray = unexpected_changes(work, files, set(outputs))
+    wrong = []
+    if "edit" in spec:
+        tests_unchanged = read_output(work, spec["tests"], 131072) == files[spec["tests"]].encode("utf-8")
+        runnable = tests_unchanged and read_output(work, spec["edit"], 131072) is not None
+        checks = {
+            "tests_unchanged": tests_unchanged,
+            "existing_tests_pass": runnable and run_python(work, ["-m", "unittest", spec["tests"]]),
+            "hidden_tests_pass": runnable and run_python(work, ["-c", spec["hidden"]]),
+            "only_expected_changes": not stray,
+        }
+    else:
+        wrong = [relative for relative, want in spec["expected"].items()
+                 if not output_matches(work, relative, want)]
+        checks = {"expected_files_exact": not wrong, "only_expected_changes": not stray}
+    return {"checks": checks, "artifact_before": None, "artifact_after": {},
+            "wrong_outputs": wrong, "unexpected_changes": stray}
 
 
 def observe_turn(work, directory, turn, expected, before=None):
-    if expected.get("__workload__") == "code-fix":
-        return observe_code_fix(work, directory, expected)
+    if "__task__" in expected:
+        return observe_task(work, directory / turn[0], TASKS[expected["__task__"]])
     name, _, output, _ = turn
     path = directory / name
     path.mkdir(exist_ok=True)
@@ -520,86 +376,137 @@ def summarize(events, omp):
     }
 
 
-def fetch_openrouter_generation_provider(gen_id, api_key, cache=None):
-    """Query OpenRouter's generation endpoint to identify the actual upstream provider."""
-    if not isinstance(gen_id, str) or not gen_id or not api_key:
-        return None
-    if cache is not None and gen_id in cache:
-        return cache[gen_id]
+def call_log(events, omp):
+    """One short line per tool call (tool, op, status, error excerpt) to show where rounds went."""
+    lines = []
+    if omp:
+        names = {}
+        for event in events:
+            if event.get("type") == "tool_execution_start":
+                names[event.get("toolCallId")] = event.get("toolName")
+            elif event.get("type") == "tool_execution_end":
+                name = event.get("toolName") or names.get(event.get("toolCallId")) or "tool"
+                line = f"{name} {'error' if event.get('isError') else 'ok'}"
+                if event.get("isError"):
+                    line += " " + json.dumps(event.get("result"))[:160]
+                lines.append(line)
+        return lines
+    for event in events:
+        if event.get("kind") != "tool":
+            continue
+        name, _, tail = (event.get("attempt") or "").partition("]]")
+        try:
+            args = json.loads(tail)
+        except ValueError:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        op = args.get("op") or ("write" if "content" in args else "")
+        ok = event.get("status") == "completed"
+        line = f"{name.lstrip('[')}{':' + op if op else ''} {'ok' if ok else event.get('status')}"
+        if not ok:
+            result = event.get("result")
+            detail = result.get("error") if isinstance(result, dict) and result.get("error") else result
+            line += " " + str(detail)[:160]
+        lines.append(line)
+    return lines
+
+
+# OpenRouter generation stats can lag the response by many seconds; pending IDs retry together.
+GENERATION_RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0)
+
+
+def lookup_generation(gen_id, api_key):
+    """Return (upstream provider, None) for one OpenRouter generation, or (None, error)."""
     url = "https://openrouter.ai/api/v1/generation?" + urllib.parse.urlencode({"id": gen_id})
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
-    provider_name = None
-    for delay in (1.0, 2.0, 3.0, 4.0, 0.0):
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
-            data = body.get("data") if isinstance(body, dict) else None
-            if isinstance(data, dict):
-                name = data.get("provider_name")
-                if not (isinstance(name, str) and name):
-                    responses = data.get("provider_responses")
-                    if isinstance(responses, list) and responses and isinstance(responses[-1], dict):
-                        name = responses[-1].get("provider_name")
-                if isinstance(name, str) and name:
-                    provider_name = name
-                    break
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            pass
-        if delay:
-            time.sleep(delay)
-    if cache is not None:
-        cache[gen_id] = provider_name
-    return provider_name
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    data = body.get("data") if isinstance(body, dict) else None
+    name = data.get("provider_name") if isinstance(data, dict) else None
+    if not (isinstance(name, str) and name) and isinstance(data, dict):
+        responses = data.get("provider_responses")
+        if isinstance(responses, list) and responses and isinstance(responses[-1], dict):
+            name = responses[-1].get("provider_name")
+    return (name, None) if isinstance(name, str) and name else (None, "generation has no provider_name")
 
 
-def verify_upstreams(events, omp, pin_provider=None, api_key=None, fetch_generation=None,
-                     generation_cache=None, process_state=None):
-    """Collect observed OpenRouter upstreams and verify pinning when requested."""
-    upstreams = []
-    api_chat_completions = True
-    request_routing_ok = True
+def resolve_generations(ids, lookup, cache, delays=GENERATION_RETRY_DELAYS):
+    """Map generation IDs to (upstream, error), retrying the unresolved ones while stats lag."""
+    errors = {}
+    pending = [gid for gid in dict.fromkeys(ids) if gid not in cache]
+    for delay in (0.0, *delays):
+        if not pending:
+            break
+        time.sleep(delay)
+        failed = []
+        for gid in pending:
+            name, errors[gid] = lookup(gid)
+            if name:
+                cache[gid] = name
+            else:
+                failed.append(gid)
+        pending = failed
+    return {gid: (cache.get(gid), None if gid in cache else errors.get(gid)) for gid in ids}
+
+
+def verify_upstreams(events, omp, pin_provider=None, lookup=None, generation_cache=None,
+                     process_state=None, delays=GENERATION_RETRY_DELAYS):
+    """Observe each call's OpenRouter upstream and check the requested pin.
+
+    Infinity's stream reports the upstream; OMP's trace does not, so its calls are looked up by
+    generation ID. routing_verified is True when every call is confirmed on the pinned upstream,
+    False when a request or an observed upstream contradicts the pin, and None when some upstream
+    could not be observed. An unobservable call never counts as a wrong one.
+    """
+    request_ok = True
+    api_chat = True
     if omp:
         models = omp_messages(events)
-        fetcher = fetch_generation or (
-            lambda gid: fetch_openrouter_generation_provider(gid, api_key, cache=generation_cache)
-        )
-        for msg in models:
-            payload = msg.get("providerPayload")
-            if isinstance(payload, dict) and payload.get("type") == "openaiResponsesHistory":
-                api_chat_completions = False
-            gid = msg.get("responseId")
-            upstreams.append(fetcher(gid) if (gid and (pin_provider or api_key or fetch_generation)) else None)
+        reported = [None] * len(models)
+        ids = [m.get("responseId") for m in models]
+        api_chat = not any(isinstance(m.get("providerPayload"), dict)
+                           and m["providerPayload"].get("type") == "openaiResponsesHistory" for m in models)
         if pin_provider:
-            routing_cfg = (process_state or {}).get("openrouter_routing")
-            request_routing_ok = (
-                routing_cfg == {"only": [pin_provider]}
-                and (process_state or {}).get("openrouter_api") == "chat-completions"
-                and api_chat_completions
-            )
+            state = process_state or {}
+            request_ok = (state.get("openrouter_routing") == {"only": [pin_provider]}
+                          and state.get("openrouter_api") == "chat-completions" and api_chat)
     else:
         models = [e for e in events if e.get("kind") == "model" and e.get("error") not in BUDGET_STOP_ERRORS]
-        expected_routing = {"only": [pin_provider], "allow_fallbacks": False} if pin_provider else None
-        for ev in models:
-            upstreams.append(ev.get("upstream_provider"))
-            if expected_routing is not None and ev.get("provider_routing") != expected_routing:
-                request_routing_ok = False
-    unique = []
-    for name in upstreams:
-        if isinstance(name, str) and name and name not in unique:
-            unique.append(name)
+        reported = [e.get("upstream_provider") for e in models]
+        ids = [e.get("provider_generation_id") for e in models]
+        if pin_provider:
+            pinned = {"only": [pin_provider], "allow_fallbacks": False}
+            request_ok = all(e.get("provider_routing") == pinned for e in models)
+    pending = [gid for name, gid in zip(reported, ids)
+               if not (isinstance(name, str) and name) and isinstance(gid, str) and gid]
+    resolved = resolve_generations(pending, lookup, {} if generation_cache is None else generation_cache,
+                                   delays) if lookup and pending else {}
+    upstreams, lookup_errors = [], []
+    for name, gid in zip(reported, ids):
+        if not (isinstance(name, str) and name):
+            name, error = resolved.get(gid, (None, "lookup unavailable" if gid else "no generation id"))
+            if error:
+                lookup_errors.append({"id": gid, "error": error})
+        upstreams.append(name if isinstance(name, str) and name else None)
     routing_verified = None
     if pin_provider:
         target = normalize_provider_slug(pin_provider)
-        routing_verified = bool(
-            request_routing_ok
-            and upstreams
-            and all(isinstance(u, str) and normalize_provider_slug(u) == target for u in upstreams)
-        )
+        if not request_ok or any(u and normalize_provider_slug(u) != target for u in upstreams):
+            routing_verified = False
+        elif upstreams and all(upstreams):
+            routing_verified = True
     return {
         "observed_upstreams": upstreams,
-        "unique_upstreams": unique,
+        "unique_upstreams": list(dict.fromkeys(u for u in upstreams if u)),
         "routing_verified": routing_verified,
-        "api_mode": ("chat-completions" if api_chat_completions else "responses") if omp else "chat-completions",
+        "routing_lookup_errors": lookup_errors,
+        "api_mode": ("chat-completions" if api_chat else "responses") if omp else "chat-completions",
     }
 
 
@@ -886,7 +793,11 @@ def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX
     }
 
 
-def classify_turn_status(checks, process, skipped, model_error):
+# Task checks passed; routing_mismatch and unverified describe the measurement, not the agent.
+SOLVED_STATUSES = ("passed", "unverified", "routing_mismatch")
+
+
+def classify_turn_status(checks, process, skipped, model_error, routing_verified=True):
     if skipped:
         return "skipped"
     if process.get("timed_out"):
@@ -894,14 +805,15 @@ def classify_turn_status(checks, process, skipped, model_error):
     if process.get("budget_reached") or any(m in str(model_error or "") for m in BUDGET_STOP_ERRORS):
         return "budget_reached"
     if checks and all(checks.values()) and not process.get("error"):
-        return "passed"
+        if routing_verified is None:
+            return "unverified"
+        return "passed" if routing_verified else "routing_mismatch"
     return "failed"
 
 
 def compare_one(harness, work, directory, turns, expected, timeout, warm_input, *,
                 max_cost=DEFAULT_MAX_COST, mode="everyday", pin_provider=None,
-                source=None, total_deadline=None, progress_prefix="", quiet=True,
-                fetch_generation=None, api_key=None):
+                source=None, total_deadline=None, progress_prefix="", quiet=True, lookup=None):
     directory.mkdir(parents=True, exist_ok=True)
     results, runs = [], []
     omp = harness == "omp"
@@ -1011,13 +923,11 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input, 
                 model_error = outcome.get("error")
             checks = snapshot["checks"]
             checks.update(completed=turn_completed(events, omp), max_verified=max_verified)
+            pinned = pin_provider if mode == "controlled" else None
             routing_info = verify_upstreams(
-                events, omp, pin_provider=pin_provider if mode == "controlled" else None,
-                api_key=api_key, fetch_generation=fetch_generation,
+                events, omp, pin_provider=pinned, lookup=lookup,
                 generation_cache=generation_cache, process_state=process.get("state"),
             )
-            if mode == "controlled" and pin_provider:
-                checks["routing_verified"] = bool(routing_info["routing_verified"])
             evidence = None
             if name in ("warm", "restart"):
                 previous = results[0]
@@ -1040,11 +950,12 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input, 
             metrics = summarize(events, omp)
             if metrics.get("observed_usd") is not None:
                 process_usd += metrics["observed_usd"]
-            status = classify_turn_status(checks, process, turn_skipped, model_error)
+            status = classify_turn_status(checks, process, turn_skipped, model_error,
+                                          routing_info["routing_verified"] if pinned else True)
             result = {
                 "turn": name, "status": status, "seconds": seconds, "pid": pid, "session_id": session_id,
                 "skipped": turn_skipped, "error": model_error,
-                **snapshot, **metrics, **routing_info, "reuse_evidence": evidence,
+                **snapshot, **metrics, **routing_info, "calls": call_log(events, omp), "reuse_evidence": evidence,
             }
             results.append(result)
             atomic_write_json(out / "summary.json", result)
@@ -1063,16 +974,13 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input, 
     startup_values = [p["startup_seconds"] for p in runs if p.get("startup_seconds") is not None]
     turn_values = [t["seconds"] for t in results if t.get("seconds") is not None]
     statuses = [t["status"] for t in results]
-    if any(s == "timeout" for s in statuses):
-        overall_status = "timeout"
-    elif any(s == "budget_reached" for s in statuses):
-        overall_status = "budget_reached"
+    if statuses and all(s == "skipped" for s in statuses):
+        overall_status = "skipped"
     elif statuses and all(s == "passed" for s in statuses):
         overall_status = "passed"
-    elif statuses and all(s == "skipped" for s in statuses):
-        overall_status = "skipped"
     else:
-        overall_status = "failed"
+        overall_status = next((s for s in ("timeout", "budget_reached", "failed", "routing_mismatch",
+                                           "unverified") if s in statuses), "failed")
     return {
         "harness": harness, "status": overall_status, "runs": runs, "turns": results,
         "seconds": sum(process["seconds"] for process in runs),
@@ -1089,14 +997,136 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input, 
     }
 
 
+def aggregate(trials):
+    """Per-harness medians over solved trials; medians resist the large run-to-run variance."""
+    records = {}
+    for trial in trials:
+        for result in trial["harnesses"]:
+            records.setdefault(result["harness"], []).append(result)
+
+    def total(result, key):
+        values = [turn.get(key) for turn in result.get("turns", [])]
+        return sum(values) if values and None not in values else None
+
+    def median(values):
+        values = [v for v in values if v is not None]
+        return round(statistics.median(values), 8) if values else None
+
+    out = {}
+    for harness, results in records.items():
+        solved = [r for r in results if r.get("status") in SOLVED_STATUSES]
+        out[harness] = {
+            "trials": len(results),
+            "solved": len(solved),
+            "statuses": dict(Counter(r.get("status") for r in results)),
+            "median_model_calls": median(total(r, "model_calls") for r in solved),
+            "median_tool_calls": median(total(r, "tool_calls") for r in solved),
+            "median_tool_errors": median(total(r, "tool_errors") for r in solved),
+            "median_seconds": median(r.get("turn_seconds") for r in solved),
+            "median_usd": median(r.get("observed_usd") for r in solved),
+        }
+    return out
+
+
+def run_workload(workload, *, harnesses=("omp", "infinity"), trials=1, mode="everyday",
+                 pin_provider=None, source=ROOT, output=None, timeout=TIMEOUT,
+                 max_cost=DEFAULT_MAX_COST, max_total_seconds=0, quiet=False):
+    """Run WORKLOAD for each harness and trial; return the summary also written to OUTPUT/summary.json.
+
+    Paired runs alternate harness order per trial. A single harness runs its trials concurrently
+    because they share nothing, which keeps self-improvement iterations short.
+    """
+    if output is None:
+        base = ROOT / ".evaluations"
+        base.mkdir(exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix=f"harness-compare-{workload}-{mode}-", dir=base))
+    else:
+        output.mkdir(mode=0o700, parents=True)
+    total_limit = max_total_seconds if max_total_seconds > 0 else max(timeout * 4 * trials, 300)
+    run_started = time.monotonic()
+    total_deadline = run_started + total_limit
+    try:
+        api_key = load_openrouter_key()
+    except Exception:
+        api_key = None
+    lookup = (lambda gid: lookup_generation(gid, api_key)) if api_key else None
+    paired = len(harnesses) > 1
+    trials_out = [{"trial": n, "order": list(harnesses if not paired or n % 2 else harnesses[::-1]),
+                   "harnesses": []} for n in range(1, trials + 1)]
+    lock = threading.Lock()
+    interrupted = False
+
+    def build_summary():
+        return {
+            "workload": workload, "mode": mode, "pin_provider": pin_provider,
+            "source": str(source), "output": str(output), "model": MODEL, "reasoning": REASONING,
+            "timeout_seconds_per_process": timeout,
+            "max_total_seconds": total_limit,
+            "max_usd_per_process": max_cost,
+            "omp_max_usd_per_process": max_cost,
+            "elapsed_seconds": round(time.monotonic() - run_started, 3),
+            "interrupted": interrupted,
+            "aggregate": aggregate(trials_out),
+            "trials": trials_out,
+            "harnesses": [h for trial in trials_out for h in trial["harnesses"]],
+        }
+
+    def run_trial(record, tmp, staging, turns, expected, warm_input):
+        trial_dir = output if trials == 1 else output / f"trial-{record['trial']}"
+        trial_dir.mkdir(exist_ok=True)
+        for harness in record["order"]:
+            work = Path(tmp) / f"t{record['trial']}-{harness}"
+            prepare_harness_work(staging, work, harness, source, workload)
+            prefix = f"{workload} | {mode} | t{record['trial']}/{trials} | {harness}"
+            try:
+                result = compare_one(
+                    harness, work, trial_dir / harness, turns, expected, timeout, warm_input,
+                    max_cost=max_cost, mode=mode, pin_provider=pin_provider,
+                    source=source, total_deadline=total_deadline, progress_prefix=prefix,
+                    quiet=quiet, lookup=lookup,
+                )
+            except OSError as exc:
+                result = {"harness": harness, "status": "failed", "error": str(exc)}
+            with lock:
+                record["harnesses"].append(result)
+                atomic_write_json(output / "summary.json", build_summary())
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="harness-work-") as tmp:
+            staging = Path(tmp) / "seed"
+            staging.mkdir()
+            turns, expected = seed(staging, source, workload)
+            warm_input = None
+            if workload == "reuse":
+                warm_log = staging / turns[1][3]
+                warm_input = warm_log.read_bytes()
+                warm_log.unlink()
+            shared = (tmp, staging, turns, expected, warm_input)
+            if paired:
+                for record in trials_out:
+                    run_trial(record, *shared)
+            else:
+                with ThreadPoolExecutor(max_workers=trials) as pool:
+                    for future in [pool.submit(run_trial, record, *shared) for record in trials_out]:
+                        future.result()
+    except KeyboardInterrupt:
+        interrupted = True
+        emit_progress(not quiet, "[interrupted] saving partial summary…")
+    finally:
+        with lock:
+            summary = build_summary()
+            atomic_write_json(output / "summary.json", summary)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workload", choices=("log-stats", "reuse", "code-fix"), default="log-stats", nargs="?")
+    parser.add_argument("workload", choices=("log-stats", "reuse", *TASKS), default="log-stats", nargs="?")
     parser.add_argument("--mode", choices=("everyday", "controlled"), default="everyday",
                         help="everyday uses harness defaults; controlled pins API + OpenRouter upstream")
     parser.add_argument("--pin-provider", help="OpenRouter upstream provider slug (required for --mode controlled)")
     parser.add_argument("--trials", type=int, default=1, help="number of paired trials (alternating harness order)")
-    parser.add_argument("--infinity-only", action="store_true", help="skip OMP for a source ablation")
+    parser.add_argument("--infinity-only", action="store_true", help="skip OMP; trials then run concurrently")
     parser.add_argument("--source", type=Path, default=ROOT, help="repository snapshot with src/load.lisp")
     parser.add_argument("--output", type=Path, help="new directory for traces and summary")
     parser.add_argument("--timeout", type=int, default=TIMEOUT, help=f"per-process deadline, 1–{MAX_TIMEOUT} seconds")
@@ -1117,96 +1147,20 @@ def main():
     source = args.source.resolve()
     if not regular_in(source, "src/load.lisp"):
         parser.error("--source must contain a regular src/load.lisp")
-    if args.output:
-        output = args.output.resolve()
-        output.mkdir(mode=0o700, parents=True)
-    else:
-        base = ROOT / ".evaluations"
-        base.mkdir(exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix=f"harness-compare-{args.workload}-{args.mode}-", dir=base))
-
-    total_limit = args.max_total_seconds if args.max_total_seconds > 0 else max(args.timeout * 4 * args.trials, 300)
-    run_started = time.monotonic()
-    total_deadline = run_started + total_limit
-    api_key = None
-    try:
-        api_key = load_openrouter_key()
-    except Exception:
-        api_key = None
-
-    trials_out = []
-    interrupted = False
-
-    def build_summary():
-        # Preserve legacy top-level "harnesses" when trials == 1 while always including full "trials".
-        flat = trials_out[0]["harnesses"] if len(trials_out) == 1 else [
-            h for tr in trials_out for h in tr["harnesses"]
-        ]
-        return {
-            "workload": args.workload, "mode": args.mode, "pin_provider": args.pin_provider,
-            "source": str(source), "model": MODEL, "reasoning": REASONING,
-            "timeout_seconds_per_process": args.timeout,
-            "max_total_seconds": total_limit,
-            "max_usd_per_process": args.max_cost,
-            "omp_max_usd_per_process": args.max_cost,
-            "elapsed_seconds": round(time.monotonic() - run_started, 3),
-            "interrupted": interrupted,
-            "trials": trials_out,
-            "harnesses": flat,
-        }
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="harness-work-") as tmp:
-            staging = Path(tmp) / "seed"
-            staging.mkdir()
-            turns, expected = seed(staging, source, args.workload)
-            warm_input = None
-            if args.workload == "reuse":
-                warm_log = staging / turns[1][3]
-                warm_input = warm_log.read_bytes()
-                warm_log.unlink()
-
-            for trial in range(1, args.trials + 1):
-                if args.infinity_only:
-                    order = ("infinity",)
-                else:
-                    order = ("omp", "infinity") if (trial % 2 == 1) else ("infinity", "omp")
-                trial_dir = output if args.trials == 1 else output / f"trial-{trial}"
-                trial_dir.mkdir(exist_ok=True)
-                trial_results = []
-                trial_record = {"trial": trial, "order": list(order), "harnesses": trial_results}
-                trials_out.append(trial_record)
-                for harness in order:
-                    work = Path(tmp) / f"t{trial}-{harness}"
-                    prepare_harness_work(staging, work, harness, source, args.workload)
-                    prefix = f"{args.workload} | {args.mode} | t{trial}/{args.trials} | {harness}"
-                    try:
-                        result = compare_one(
-                            harness, work, trial_dir / harness, turns, expected, args.timeout, warm_input,
-                            max_cost=args.max_cost, mode=args.mode, pin_provider=args.pin_provider,
-                            source=source, total_deadline=total_deadline, progress_prefix=prefix,
-                            quiet=args.quiet, api_key=api_key,
-                        )
-                    except OSError as exc:
-                        result = {"harness": harness, "status": "failed", "error": str(exc)}
-                    trial_results.append(result)
-                    atomic_write_json(output / "summary.json", build_summary())
-    except KeyboardInterrupt:
-        interrupted = True
-        emit_progress(not args.quiet, "[interrupted] saving partial summary…")
-    finally:
-        summary = build_summary()
-        atomic_write_json(output / "summary.json", summary)
-
+    summary = run_workload(
+        args.workload, harnesses=("infinity",) if args.infinity_only else ("omp", "infinity"),
+        trials=args.trials, mode=args.mode, pin_provider=args.pin_provider, source=source,
+        output=args.output.resolve() if args.output else None, timeout=args.timeout,
+        max_cost=args.max_cost, max_total_seconds=args.max_total_seconds, quiet=args.quiet,
+    )
     print(json.dumps(summary, indent=2))
-    print(f"Artifacts: {output}")
-    all_harnesses = summary["harnesses"]
-    ok = (not interrupted) and bool(all_harnesses) and all(
+    print(f"Artifacts: {summary['output']}")
+    ok = (not summary["interrupted"]) and bool(summary["harnesses"]) and all(
         "runs" in result
         and result.get("status") == "passed"
         and all(run.get("exit") == 0 and not run.get("error") for run in result["runs"])
         and all(all(turn["checks"].values()) for turn in result["turns"])
-        for result in all_harnesses
+        for result in summary["harnesses"]
     )
     return int(not ok)
 

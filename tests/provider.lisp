@@ -514,13 +514,11 @@
         ;; 6. Local HTTP server round-trip through provider-transport inside call-with-file-tools.
         (let* ((http-round 0)
                (captured-bodies '())
-               (captured-headers '())
                (server
                  (start-http-server
                   0
                   (lambda (method path headers body)
-                    (declare (ignore method path))
-                    (push headers captured-headers)
+                    (declare (ignore method path headers))
                     (push (json-decode (sb-ext:octets-to-string body :external-format :utf-8))
                           captured-bodies)
                     (http-response
@@ -552,17 +550,15 @@
                                  "messages" (vector (jobj "role" "user" "content" "Read hello.txt")))
                            (lambda (text) (write-string text out)))))
                       (bodies (nreverse captured-bodies))
-                      (hdrs (nreverse captured-headers))
                       (b1 (first bodies))
                       (b2 (second bodies))
                       (b2-msgs (gethash "messages" b2)))
-                 (check "provider-transport sends tools/tool_choice and x-session-id over HTTP and completes native tool round-trip"
+                 (check "provider-transport sends tools/tool_choice and session_id over HTTP and completes native tool round-trip"
                         (and (= http-round 2)
                              (equal "Read world." reply)
                              (vectorp (gethash "tools" b1))
                              (equal "auto" (gethash "tool_choice" b1))
                              (equal "sess-sticky-1" (gethash "session_id" b1))
-                             (equal "sess-sticky-1" (cdr (assoc "x-session-id" (first hdrs) :test #'string-equal)))
                              (equal "tool" (gethash "role" (aref b2-msgs (1- (length b2-msgs)))))
                              (equal "http_tc_1" (gethash "tool_call_id" (aref b2-msgs (1- (length b2-msgs))))))))
             (stop-http-server server)))))))

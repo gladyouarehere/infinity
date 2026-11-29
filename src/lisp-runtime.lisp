@@ -592,6 +592,16 @@ this test in the same activation."
 ;;; --- Live image eval, inspect, activate, rollback ---
 
 
+(defun names-token-p (name text)
+  "True when TEXT contains NAME not embedded in a longer symbol name such as INFINITY-JSON."
+  (loop for start = 0 then (1+ pos)
+        for pos = (search name text :test #'char-equal :start2 start)
+        while pos
+        thereis (flet ((symbol-char-p (index)
+                         (and (< -1 index (length text))
+                              (let ((c (char text index))) (or (alphanumericp c) (char= c #\-))))))
+                  (not (or (symbol-char-p (1- pos)) (symbol-char-p (+ pos (length name))))))))
+
 (defun lisp-eval-error-hint (result)
   "Return a single-step recovery hint for common package/UIOP eval mistakes, or NIL."
   (when (and (hash-table-p result) (eq :false (gethash "ok" result)))
@@ -603,7 +613,7 @@ this test in the same activation."
            ((or (search "UIOP" msg :test #'char-equal)
                 (search "ASDF" msg :test #'char-equal))
             "ASDF/UIOP is not loaded in Infinity. Use standard CL (with-open-file ...), *default-pathname-defaults* or (sb-posix:getcwd) for cwd, and infinity_file for workspace files.")
-           ((search "INFINITY" msg :test #'char-equal)
+           ((names-token-p "INFINITY" msg)
             "Infinity helpers live in CL-USER (not a package named INFINITY): infinity-split-whitespace, jobj, json-encode, json-decode.")
            (t
             "Runtime helpers live in CL-USER (and SB-POSIX); neither ASDF nor UIOP is loaded.")))

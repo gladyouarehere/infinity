@@ -196,12 +196,40 @@ On each clean revision run `python3 evaluation/run.py .evaluations/BRANCH` with 
 
 The web and Lisp-first benchmark runner gives each agent turn a 600-second deadline. On timeout it stops the child process group and records the failure instead of waiting for more output.
 
-Run `python3 evaluation/harness_compare.py log-stats` for a bounded paired comparison with the installed `omp` CLI. Both harnesses receive the same prompt and fixture and request DeepSeek V4.1 Flash 1017 on OpenRouter at `max`. Use `reuse` to measure creating a persistent helper, using it on different data, and using it after a restart. Reuse phases are skipped if the build fails; restart also requires the original helper to remain unchanged. Use `code-fix` for a small Python fix graded by the visible tests, hidden edge cases, unchanged tests and no unexpected file changes. The runner grades output independently and keeps raw traces, token usage, reported costs and tool errors under `.evaluations/`. `--source` can point Infinity at a different source snapshot. Run only with synthetic inputs: the model has local tools and the workspaces are not OS sandboxes.
+Run `python3 evaluation/harness_compare.py log-stats` for a bounded paired comparison with the installed `omp` CLI. Both harnesses receive the same prompt and fixture and request DeepSeek V4.1 Flash 1017 on OpenRouter at `max`. Use `reuse` to measure creating a persistent helper, using it on different data, and using it after a restart. Reuse phases are skipped if the build fails; restart also requires the original helper to remain unchanged. The single-turn tasks in `evaluation/tasks.py` (`count-errors`, `sum-amounts`, `set-retries`, `set-port`, `csv-totals`, `code-fix`, `slug-fix`) require exact output files or passing visible and hidden tests, and fail on any other workspace change. The runner grades output independently and keeps raw traces, token usage, reported costs, a per-call log and tool errors under `.evaluations/`. `--source` can point Infinity at a different source snapshot. Run only with synthetic inputs: the model has local tools and the workspaces are not OS sandboxes.
 
-`--mode controlled --pin-provider <slug>` pins both harnesses to one OpenRouter upstream (OMP over Chat Completions) and checks every call's upstream; see the known grading defect in [BOOTSTRAP.md](BOOTSTRAP.md#harness-comparison-review-c88d41a). `--trials N` alternates harness order. `--max-cost` caps observed spend per process for both harnesses (default $0.05), `--max-total-seconds` bounds the whole run, and `--infinity-only` skips OMP.
+`--mode controlled --pin-provider <slug>` pins both harnesses to one OpenRouter upstream (OMP over Chat Completions) and checks every call's upstream. Infinity's stream reports it; OMP's calls are looked up by generation ID, retrying for up to 30 s while OpenRouter's statistics lag. A solved turn whose upstream could not be observed is `unverified`, and one served elsewhere is `routing_mismatch`; neither counts as a failed task. `--trials N` alternates harness order, and with `--infinity-only` the trials run concurrently. `--max-cost` caps observed spend per process for both harnesses (default $0.05) and `--max-total-seconds` bounds the whole run. Each summary includes per-harness medians over solved trials.
 
 Run `python3 evaluation/compare.py .evaluations/main .evaluations/decision-model .evaluations/reviews` for two blinded DeepSeek V4.1 Flash 1017 reviews of every pair at max reasoning, in opposite orders. All three commands use the configured OpenRouter account. Judge calls receive synthetic task evidence without branch labels, cost or timing. Disagreements appear as split decisions. The report keeps deterministic results separate from opinions and includes failed trace IDs. Missing cost data appears as n/a.
 
 The orchestrator and subagents use their selected providers directly. The experimental Jev lookup library (`src/decision.lisp`) is not loaded by the application or used to make agent decisions.
 If an OpenRouter stream completes without reply text, Infinity retries the same request once. It does not replay partial replies.
 For the local rule control, run the main revision with `python3 evaluation/run.py .evaluations/rule --control rule`. It prefetches a grep result when the prompt names a service using “NAME service” or “owns NAME”. Compare its traces with the same paired-review command.
+
+## Self-improvement curriculum
+
+`evaluation/curriculum.py` gives Infinity a benchmark to improve against from inside its running image. The levels get harder step by step, so early iterations take seconds and the basics are fixed before harder tasks:
+
+| Level | Train task | Holdout task | Skill |
+| --- | --- | --- | --- |
+| `1-answer` | `count-errors` | `sum-amounts` | Read one file, write one value |
+| `2-edit` | `set-retries` | `set-port` | Change one value in an existing file and nothing else |
+| `3-transform` | `log-stats` | `csv-totals` | Parse and aggregate into JSON |
+| `4-fix` | `code-fix` | `slug-fix` | Fix a function against visible and hidden tests |
+| `5-reuse` | `reuse` | none | Build a persistent helper, reuse it warm and after a restart |
+
+`python3 evaluation/curriculum.py baseline` runs OMP five times per task, pinned to DeepInfra over Chat Completions, and stores the medians in `evaluation/baselines/<level>.json`. It runs once; later runs measure only Infinity.
+
+`python3 evaluation/curriculum.py run` boots fresh Infinity processes from the working tree's `src/` and runs five concurrent trials of the current level's tasks. The first run on a level sets the reference. A later run is kept when no task loses solve rate, holdout tasks need no more median model calls, and the train task solves more trials, needs fewer median model calls, or needs the same calls at least 10 % cheaper. Anything else is reverted. Model calls are the primary metric because they drive time and cost and do not depend on provider cache warmth. A level is finished when every trial is solved with no more median model calls than OMP on each task, or after three rejected candidates in a row.
+
+Each run prints medians beside the reference and OMP, the call log of the median solved trial and up to two failures per task, and saves them as `.evaluations/curriculum/<run>/report.json`. `status` lists all levels. State lives in `.evaluations/curriculum/state.json`; delete it to start over. `run` records the commit of its first run and records nothing while `evaluation/` differs from it. This makes grader edits visible, not impossible: Infinity's process and Lisp tools can write anywhere.
+
+To start the loop, send Infinity:
+
+```text
+Improve yourself with the curriculum. Repeat until a run reports "done" or you reach your tool limit:
+1. Run `python3 evaluation/curriculum.py run` with the process tool (timeout 600).
+2. Apply its `next` instruction to your previous change: on keep, activate the changed files and commit them; on revert, restore them with git.
+3. Compare median_trial_calls and failures with the OMP numbers and pick the largest avoidable cost: extra model rounds, tool errors, unneeded reads or checks.
+4. Change your own source under src/ to remove that cost (system prompt, tool behavior, tool results, error hints). Keep it general, because holdout tasks catch task-specific tricks, and never edit evaluation/. Validate with infinity_lisp check, then go back to step 1.
+```

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from harness_compare import (
-    CODE_FIX_INVOICE_PY, EXTENSION, MODEL, REASONING, SCRIPT, compare_one, observe_turn,
+    EXTENSION, MODEL, REASONING, SCRIPT, classify_turn_status, compare_one, observe_turn,
     prepare_harness_work, reuse_evidence, reuse_turn, seed, split_infinity, summarize,
     verify_upstreams,
 )
@@ -165,51 +165,101 @@ class HarnessCompareTests(unittest.TestCase):
             (work / "test_invoice.py").write_text("# tampered\n", encoding="utf-8")
             self.assertFalse(observe_turn(work, out, turns[0], expected)["checks"]["tests_unchanged"])
 
-    def test_verify_upstreams_checks_controlled_pin_and_api_for_both_harnesses(self):
+    def test_verify_upstreams_checks_pin_and_never_counts_unobserved_calls_as_wrong(self):
         omp_events = [
             {"type": "message_end", "message": {
                 "role": "assistant", "responseId": "gen-1",
                 "providerPayload": {"type": "openaiCompletions"},
             }},
+            {"type": "message_end", "message": {"role": "assistant", "responseId": "gen-2"}},
         ]
-        ok = verify_upstreams(
-            omp_events, True, pin_provider="nebius",
-            fetch_generation=lambda gid: "Nebius" if gid == "gen-1" else None,
-            process_state={"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"},
-        )
+        state = {"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"}
+
+        def verify(events, omp, lookup, **kw):
+            return verify_upstreams(events, omp, pin_provider="nebius", lookup=lookup, delays=(), **kw)
+
+        ok = verify(omp_events, True, lambda gid: ("Nebius", None), process_state=state)
         self.assertTrue(ok["routing_verified"])
         self.assertEqual(ok["unique_upstreams"], ["Nebius"])
         self.assertEqual(ok["api_mode"], "chat-completions")
 
-        wrong_provider = verify_upstreams(
-            omp_events, True, pin_provider="nebius",
-            fetch_generation=lambda _gid: "River",
-            process_state={"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"},
-        )
+        lagging = verify(omp_events, True, lambda gid: ("Nebius", None) if gid == "gen-1" else (None, "HTTP 404"),
+                         process_state=state)
+        self.assertIsNone(lagging["routing_verified"])
+        self.assertEqual(lagging["routing_lookup_errors"], [{"id": "gen-2", "error": "HTTP 404"}])
+
+        attempts = []
+
+        def late(gid):
+            attempts.append(gid)
+            return ("Nebius", None) if len(attempts) > 2 else (None, "HTTP 404")
+
+        retried = verify_upstreams(omp_events, True, pin_provider="nebius", lookup=late, delays=(0.0,),
+                                   process_state=state)
+        self.assertTrue(retried["routing_verified"])
+        self.assertEqual(attempts, ["gen-1", "gen-2", "gen-1", "gen-2"])
+
+        wrong_provider = verify(omp_events, True, lambda gid: ("River", None), process_state=state)
         self.assertFalse(wrong_provider["routing_verified"])
 
-        responses_api_events = [
-            {"type": "message_end", "message": {
-                "role": "assistant", "responseId": "gen-1",
-                "providerPayload": {"type": "openaiResponsesHistory"},
-            }},
-        ]
-        wrong_api = verify_upstreams(
-            responses_api_events, True, pin_provider="nebius",
-            fetch_generation=lambda _gid: "Nebius",
-            process_state={"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"},
-        )
+        responses_api_events = [{"type": "message_end", "message": {
+            "role": "assistant", "responseId": "gen-1",
+            "providerPayload": {"type": "openaiResponsesHistory"},
+        }}]
+        wrong_api = verify(responses_api_events, True, lambda gid: ("Nebius", None), process_state=state)
         self.assertFalse(wrong_api["routing_verified"])
 
+        pinned = {"only": ["nebius"], "allow_fallbacks": False}
         inf_events = [
-            {"kind": "model", "upstream_provider": "ModelRun",
-             "provider_routing": {"only": ["modelrun"], "allow_fallbacks": False}},
+            {"kind": "model", "upstream_provider": "Nebius", "provider_routing": pinned},
+            {"kind": "model", "provider_generation_id": "gen-9", "provider_routing": pinned},
             {"kind": "model", "error": "Observed USD budget reached"},
         ]
-        inf_ok = verify_upstreams(inf_events, False, pin_provider="modelrun")
+        looked_up = []
+        inf_ok = verify(inf_events, False, lambda gid: looked_up.append(gid) or ("Nebius", None))
         self.assertTrue(inf_ok["routing_verified"])
-        self.assertEqual(inf_ok["unique_upstreams"], ["ModelRun"])
-        self.assertEqual(summarize(inf_events, False)["model_calls"], 1)
+        self.assertEqual(looked_up, ["gen-9"])
+        self.assertEqual(summarize(inf_events, False)["model_calls"], 2)
+        self.assertIsNone(verify(inf_events, False, None)["routing_verified"])
+
+    def test_turn_status_separates_routing_doubt_from_task_failure(self):
+        solved = {"stats_exact": True, "completed": True}
+        self.assertEqual(classify_turn_status(solved, {}, None, None, True), "passed")
+        self.assertEqual(classify_turn_status(solved, {}, None, None, None), "unverified")
+        self.assertEqual(classify_turn_status(solved, {}, None, None, False), "routing_mismatch")
+        self.assertEqual(classify_turn_status({**solved, "stats_exact": False}, {}, None, None, True), "failed")
+
+    def test_file_tasks_require_exact_outputs_and_no_other_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            work, out = Path(root) / "work", Path(root) / "out"
+            work.mkdir()
+            out.mkdir()
+            turns, expected = seed(work, work, "count-errors")
+
+            def checks():
+                return observe_turn(work, out, turns[0], expected)["checks"]
+
+            self.assertFalse(checks()["expected_files_exact"])
+            (work / "error-count.txt").write_text("4\n", encoding="utf-8")
+            self.assertFalse(checks()["expected_files_exact"])
+            (work / "error-count.txt").write_text("3\n", encoding="utf-8")
+            self.assertTrue(all(checks().values()))
+            (work / "count.py").write_text("print(3)\n", encoding="utf-8")
+            self.assertFalse(checks()["only_expected_changes"])
+            (work / "count.py").unlink()
+            (work / "data/events.log").write_text("", encoding="utf-8")
+            self.assertFalse(checks()["only_expected_changes"])
+
+            work2 = Path(root) / "work2"
+            work2.mkdir()
+            turns, expected = seed(work2, work2, "set-retries")
+            config = work2 / "config/services.ini"
+            config.write_text(config.read_text().replace("retries = 3", "retries = 5"), encoding="utf-8")
+            self.assertFalse(observe_turn(work2, out, turns[0], expected)["checks"]["expected_files_exact"])
+            config.write_text(config.read_text().replace("retries = 5", "retries = 3", 1), encoding="utf-8")
+            config.write_text(config.read_text().replace(
+                "search.internal\nretries = 5", "search.internal\nretries = 3"), encoding="utf-8")
+            self.assertTrue(all(observe_turn(work2, out, turns[0], expected)["checks"].values()))
 
     def test_compare_one_reports_budget_status_and_cost_overshoot(self):
         turn = ("single", "", "stats.json", "logs/app.log")

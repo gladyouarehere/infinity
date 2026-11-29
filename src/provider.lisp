@@ -736,13 +736,10 @@ The owning transport reaps each child in its own cleanup."
                      ;; curl reads both the header and the body from its private config pipe.
                      (handler-case
                          (with-open-stream (input (sb-ext:process-input process))
-                           (let ((sid (and (hash-table-p request) (gethash "session_id" request))))
-                             (format input "header = ~A~%header = ~A~%~@[header = ~A~%~]data-binary = ~A~%"
-                                     (json-encode (concatenate 'string "Authorization: Bearer " key))
-                                     (json-encode "Content-Type: application/json")
-                                     (when (and (stringp sid) (plusp (length sid)))
-                                       (json-encode (concatenate 'string "x-session-id: " sid)))
-                                     (json-encode (json-encode request)))))
+                           (format input "header = ~A~%header = ~A~%data-binary = ~A~%"
+                                   (json-encode (concatenate 'string "Authorization: Bearer " key))
+                                   (json-encode "Content-Type: application/json")
+                                   (json-encode (json-encode request))))
                        (error () (openrouter-fail "Could not send the request to curl.")))
                      (handler-case (read-openrouter-response (sb-ext:process-output process) #'emit*)
                        (stream-error () (openrouter-fail "Could not read the OpenRouter stream.")))

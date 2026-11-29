@@ -62,7 +62,11 @@
                               "error" "Package UIOP does not exist.")))
         (uiop-fn (lisp-test-call (jobj "op" "eval" "code" "(uiop-read \"missing.json\")")))
         (inf-pkg (lisp-test-call (jobj "op" "eval" "code" "(infinity:foo)")))
-        (other-pkg (lisp-test-call (jobj "op" "eval" "code" "(no-such-pkg-xyz:foo)"))))
+        (other-pkg (lisp-test-call (jobj "op" "eval" "code" "(no-such-pkg-xyz:foo)")))
+        (json-pkg-hint (lisp-eval-error-hint
+                        (jobj "ok" :false
+                              "error_type" "SB-INT:SIMPLE-READER-PACKAGE-ERROR"
+                              "error" "Symbol \"ENCODE\" not found in the INFINITY-JSON package."))))
     (check "lisp eval returns actionable single-step hints for UIOP, INFINITY, and unknown package errors"
            (and (stringp uiop-pkg-hint)
                 (search "sb-posix:getcwd" uiop-pkg-hint)
@@ -71,7 +75,9 @@
                 (eq :false (gethash "ok" inf-pkg))
                 (search "CL-USER" (gethash "hint" inf-pkg))
                 (eq :false (gethash "ok" other-pkg))
-                (search "CL-USER" (gethash "hint" other-pkg)))))
+                (search "CL-USER" (gethash "hint" other-pkg))))
+    (check "a real INFINITY-JSON package error is not told that no INFINITY package exists"
+           (not (search "not a package named INFINITY" (or json-pkg-hint "")))))
   (let* ((log (make-string-output-stream))
          (thread (sb-thread:make-thread (lambda ()
                                           (let ((*error-output* log))

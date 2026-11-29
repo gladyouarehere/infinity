@@ -1,0 +1,25 @@
+{
+  "level": "5-reuse",
+  "harness": "omp",
+  "omp_version": "omp/19.2.1",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "reasoning": "max",
+  "mode": "controlled",
+  "pin_provider": "deepinfra",
+  "trials": 5,
+  "created": "20261129T230132Z",
+  "tasks": {
+    "reuse": {
+      "trials": 5,
+      "solved": 5,
+      "statuses": {
+        "passed": 5
+      },
+      "median_model_calls": 12,
+      "median_tool_calls": 12,
+      "median_tool_errors": 1,
+      "median_seconds": 32.2432,
+      "median_usd": 0.00224619
+    }
+  }
+}

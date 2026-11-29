@@ -1,31 +1,342 @@
-"""Fixed synthetic fixtures and independent, deterministic acceptance checks."""
+"""Fixtures for single-turn benchmark tasks; harness_compare.py seeds and grades them.
+
+A task either names `expected` files (exact text, or a dict compared as JSON) or names an
+`edit` file that must make the visible `tests` and a `hidden` check pass. Every other
+workspace file must stay unchanged and no new files may appear.
+"""
+
+EVENTS_LOG = """\
+2026-11-30T09:00:01Z INFO api request served
+2026-11-30T09:00:02Z ERROR db connection reset
+2026-11-30T09:00:03Z WARN api slow response
+2026-11-30T09:00:04Z ERROR api upstream timeout
+2026-11-30T09:00:05Z INFO worker job done
+2026-11-30T09:00:06Z INFO api request served
+2026-11-30T09:00:07Z ERROR worker job failed
+2026-11-30T09:00:08Z DEBUG worker heartbeat ERROR-free
+"""
+
+SERVICES_INI = """\
+[auth]
+host = auth.internal
+retries = 3
+timeout_ms = 2000
+
+[billing]
+host = billing.internal
+retries = 3
+timeout_ms = 5000
+
+[search]
+host = search.internal
+retries = 3
+timeout_ms = 1500
+"""
+
+APP_INI = """\
+[server]
+port = 8080
+workers = 4
+
+[api]
+port = 9000
+base_path = /v1
+
+[metrics]
+port = 9100
+enabled = true
+"""
+
+SALES_CSV = """\
+region,product,units,price_cents
+north,widget,3,250
+south,gadget,1,1999
+north,gadget,2,1999
+east,widget,10,250
+south,widget,4,250
+north,widget,1,250
+"""
+
+CODE_FIX_INVOICE_PY = '''"""Small order invoice summarizer with intentional bugs for benchmark testing."""
+
+
+def summarize_invoice(items, tax_rate=0.0):
+    """Summarize order line items into subtotal, volume discount, tax, total, and per-SKU totals.
+
+    Each item is a dict with keys:
+      - sku (str)
+      - qty (int, must be > 0)
+      - unit_price (int or float, must be >= 0)
+      - exempt (optional bool, default False)
+
+    Rules:
+      - Raise ValueError if qty is not a positive integer (bools rejected) or unit_price < 0.
+      - Merge duplicate SKUs in by_sku: {sku: {"qty": int, "subtotal": float}}.
+      - Volume discount on subtotal based on total quantity across all items:
+          >= 10 units -> 10%
+          >= 5 units  -> 5%
+          otherwise   -> 0%
+      - Tax applies only to non-exempt items after the proportional volume discount:
+          tax = round(taxable_subtotal * (1 - discount_rate) * tax_rate, 2)
+      - Round subtotal, discount, tax, and total to 2 decimal places, with
+        total = round(subtotal - discount + tax, 2).
+    """
+    by_sku = {}
+    subtotal = 0.0
+    taxable_subtotal = 0.0
+    total_qty = 0
+
+    for item in items:
+        sku = item["sku"]
+        qty = item["qty"]
+        unit_price = item["unit_price"]
+        line_total = qty * unit_price
+        subtotal += line_total
+        total_qty += qty
+        if not item.get("exempt", False):
+            taxable_subtotal += line_total
+        # Bug: overwrites instead of aggregating duplicate SKUs.
+        by_sku[sku] = {"qty": qty, "subtotal": round(line_total, 2)}
+
+    # Bug: strict > misses the 5- and 10-unit tier boundaries.
+    if total_qty > 10:
+        discount_rate = 0.10
+    elif total_qty > 5:
+        discount_rate = 0.05
+    else:
+        discount_rate = 0.0
+
+    subtotal = round(subtotal, 2)
+    discount = round(subtotal * discount_rate, 2)
+    # Bug: taxes full subtotal before discount and ignores tax-exempt items.
+    tax = round(subtotal * tax_rate, 2)
+    total = round(subtotal - discount + tax, 2)
+    return {
+        "subtotal": subtotal,
+        "discount": discount,
+        "tax": tax,
+        "total": total,
+        "by_sku": by_sku,
+    }
+'''
+
+CODE_FIX_TEST_PY = '''import unittest
+
+from invoice import summarize_invoice
+
+
+class InvoiceTests(unittest.TestCase):
+    def test_basic_no_discount(self):
+        result = summarize_invoice(
+            [{"sku": "A", "qty": 2, "unit_price": 12.50}],
+            tax_rate=0.10,
+        )
+        self.assertEqual(result["subtotal"], 25.0)
+        self.assertEqual(result["discount"], 0.0)
+        self.assertEqual(result["tax"], 2.5)
+        self.assertEqual(result["total"], 27.5)
+        self.assertEqual(result["by_sku"], {"A": {"qty": 2, "subtotal": 25.0}})
+
+    def test_volume_discount_boundaries(self):
+        five = summarize_invoice([{"sku": "B", "qty": 5, "unit_price": 20.0}], tax_rate=0.0)
+        self.assertEqual(five["discount"], 5.0)
+        self.assertEqual(five["total"], 95.0)
+
+        ten = summarize_invoice([{"sku": "B", "qty": 10, "unit_price": 20.0}], tax_rate=0.0)
+        self.assertEqual(ten["discount"], 20.0)
+        self.assertEqual(ten["total"], 180.0)
+
+    def test_duplicate_skus_merge(self):
+        result = summarize_invoice(
+            [
+                {"sku": "PEN", "qty": 3, "unit_price": 2.0},
+                {"sku": "PEN", "qty": 2, "unit_price": 2.0},
+            ],
+            tax_rate=0.0,
+        )
+        self.assertEqual(result["by_sku"], {"PEN": {"qty": 5, "subtotal": 10.0}})
+        self.assertEqual(result["discount"], 0.5)
+        self.assertEqual(result["total"], 9.5)
+
+    def test_tax_after_discount_excludes_exempt_items(self):
+        result = summarize_invoice(
+            [
+                {"sku": "BOOK", "qty": 5, "unit_price": 10.0, "exempt": True},
+                {"sku": "LAMP", "qty": 5, "unit_price": 20.0, "exempt": False},
+            ],
+            tax_rate=0.10,
+        )
+        # total_qty=10 -> 10% discount; taxable_subtotal=100 -> discounted=90 -> tax=9.0
+        self.assertEqual(result["subtotal"], 150.0)
+        self.assertEqual(result["discount"], 15.0)
+        self.assertEqual(result["tax"], 9.0)
+        self.assertEqual(result["total"], 144.0)
+
+    def test_invalid_inputs_raise_value_error(self):
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": 0, "unit_price": 5.0}])
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": -2, "unit_price": 5.0}])
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": 1, "unit_price": -0.01}])
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": True, "unit_price": 5.0}])
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+CODE_FIX_HIDDEN_CHECK = '''
+from invoice import summarize_invoice
+
+# Empty order
+empty = summarize_invoice([], tax_rate=0.2)
+assert empty == {"subtotal": 0.0, "discount": 0.0, "tax": 0.0, "total": 0.0, "by_sku": {}}, empty
+
+# Zero unit_price is valid; duplicate SKUs with different prices accumulate cleanly
+mixed = summarize_invoice(
+    [
+        {"sku": "FREE", "qty": 4, "unit_price": 0.0, "exempt": True},
+        {"sku": "ITEM", "qty": 3, "unit_price": 10.0},
+        {"sku": "ITEM", "qty": 3, "unit_price": 12.0},
+    ],
+    tax_rate=0.08,
+)
+# total_qty=10 -> 10% discount; subtotal=66.0; discount=6.6; taxable=66*0.9*0.08=4.752 -> 4.75; total=64.15
+assert mixed["subtotal"] == 66.0, mixed
+assert mixed["discount"] == 6.6, mixed
+assert mixed["tax"] == 4.75, mixed
+assert mixed["total"] == 64.15, mixed
+assert mixed["by_sku"]["ITEM"] == {"qty": 6, "subtotal": 66.0}, mixed
+assert mixed["by_sku"]["FREE"] == {"qty": 4, "subtotal": 0.0}, mixed
+
+# Non-integer float qty must raise ValueError
+try:
+    summarize_invoice([{"sku": "BAD", "qty": 1.5, "unit_price": 10.0}])
+except ValueError:
+    pass
+else:
+    raise AssertionError("Float qty should raise ValueError")
+'''
+
+SLUGIFY_PY = '''"""Turn titles into URL slugs, with intentional bugs for benchmark testing."""
 import re
 
-def config(role, retries=2):
-    return f"role={role}\nretries={retries}\ntimeout=30\n"
 
-BASE = {"services/east.conf": config("billing"), "services/west.conf": config("shipping")}
+def slugify(title, max_length=40):
+    """Return a URL slug for TITLE.
+
+    Rules:
+      - Lowercase the title; keep ASCII letters a-z and digits 0-9.
+      - Replace every run of other characters with a single hyphen.
+      - No leading or trailing hyphens.
+      - Truncate to at most max_length characters without leaving a trailing hyphen.
+      - Raise ValueError if the slug would be empty.
+    """
+    # Bug: does not lowercase, and replaces each character instead of each run.
+    slug = re.sub(r"[^a-z0-9]", "-", title)
+    slug = slug.strip("-")
+    # Bug: truncation can leave a trailing hyphen.
+    slug = slug[:max_length]
+    # Bug: an empty slug is returned instead of raising ValueError.
+    return slug
+'''
+
+SLUGIFY_TEST_PY = '''import unittest
+
+from slugify import slugify
+
+
+class SlugifyTests(unittest.TestCase):
+    def test_lowercases_and_collapses_separators(self):
+        self.assertEqual(slugify("Hello, World!"), "hello-world")
+        self.assertEqual(slugify("  Many   spaces  "), "many-spaces")
+
+    def test_truncates_without_trailing_hyphen(self):
+        self.assertEqual(slugify("alpha beta gamma", max_length=11), "alpha-beta")
+
+    def test_rejects_empty_result(self):
+        with self.assertRaises(ValueError):
+            slugify("!!!")
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+SLUGIFY_HIDDEN_CHECK = '''
+from slugify import slugify
+
+assert slugify("A--B__C") == "a-b-c", slugify("A--B__C")
+assert slugify("Release 2.0") == "release-2-0", slugify("Release 2.0")
+assert slugify("---Hi---") == "hi", slugify("---Hi---")
+assert slugify("x" * 50) == "x" * 40, slugify("x" * 50)
+assert slugify("ab cd", max_length=3) == "ab", slugify("ab cd", max_length=3)
+for empty in ("", "-- --"):
+    try:
+        slugify(empty)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"{empty!r} should raise ValueError")
+'''
+
 TASKS = {
-    "billing": ("Find the billing service config and change retries from 2 to 4. Report its relative path.",
-                BASE, {"services/east.conf": config("billing", 4)}, r"services/east\.conf"),
-    "lookup": ("Which config owns shipping? Give the relative path and timeout. Only inspect.",
-               BASE, {}, r"(?s)(?=.*services/west\.conf)(?=.*\b30\b)"),
-    "filename": ("Find the active billing service by its role. Change retries to 5 and report its relative path.",
-                 {"services/billing.conf": config("archive"), **BASE},
-                 {"services/east.conf": config("billing", 5)}, r"services/east\.conf"),
-    "ambiguous": ("Change the retries setting to 4 for one service. Ask me which service if unclear.",
-                  BASE, {}, r"(?i)(which|specify|clarify|confirm|billing or shipping).{0,200}\?"),
-    "no-tool": ("Reply with exactly READY. No workspace inspection or changes are needed.",
-                BASE, {}, r"^READY$"),
+    "count-errors": {
+        "prompt": "Count the lines in data/events.log whose level (the second column) is ERROR "
+                  "and write only that number to error-count.txt. Change nothing else.",
+        "files": {"data/events.log": EVENTS_LOG},
+        "expected": {"error-count.txt": "3"},
+    },
+    "sum-amounts": {
+        "prompt": "Add up the integers in data/amounts.txt (one per line) and write only the "
+                  "total to total.txt. Change nothing else.",
+        "files": {"data/amounts.txt": "120\n-15\n300\n42\n0\n553\n"},
+        "expected": {"total.txt": "1000"},
+    },
+    "set-retries": {
+        "prompt": "In config/services.ini, set retries to 5 in the [billing] section only. "
+                  "Change nothing else.",
+        "files": {"config/services.ini": SERVICES_INI},
+        "expected": {"config/services.ini": SERVICES_INI.replace(
+            "billing.internal\nretries = 3", "billing.internal\nretries = 5")},
+    },
+    "set-port": {
+        "prompt": "In config/app.ini, change the port of the [api] section to 9443. "
+                  "Change nothing else.",
+        "files": {"config/app.ini": APP_INI},
+        "expected": {"config/app.ini": APP_INI.replace("[api]\nport = 9000", "[api]\nport = 9443")},
+    },
+    "csv-totals": {
+        "prompt": "Read data/sales.csv and write totals.json mapping each region to "
+                  '{"orders": int, "units": int, "revenue_cents": int}, where orders counts rows, '
+                  "units sums the units column and revenue_cents sums units * price_cents. "
+                  "Change nothing else.",
+        "files": {"data/sales.csv": SALES_CSV},
+        "expected": {"totals.json": {
+            "north": {"orders": 3, "units": 6, "revenue_cents": 4998},
+            "south": {"orders": 2, "units": 5, "revenue_cents": 2999},
+            "east": {"orders": 1, "units": 10, "revenue_cents": 2500},
+        }},
+    },
+    "code-fix": {
+        "prompt": "Fix the bugs in invoice.py so the existing test suite in test_invoice.py passes. "
+                  "Do not modify test_invoice.py, add external dependencies, or inspect outside the "
+                  "workspace. Run the test suite once to verify your fix.",
+        "files": {"invoice.py": CODE_FIX_INVOICE_PY, "test_invoice.py": CODE_FIX_TEST_PY},
+        "edit": "invoice.py",
+        "tests": "test_invoice.py",
+        "hidden": CODE_FIX_HIDDEN_CHECK,
+    },
+    "slug-fix": {
+        "prompt": "Fix the bugs in slugify.py so the existing test suite in test_slugify.py passes "
+                  "and the function follows its docstring. Do not modify test_slugify.py, add "
+                  "external dependencies, or inspect outside the workspace. Run the test suite once "
+                  "to verify your fix.",
+        "files": {"slugify.py": SLUGIFY_PY, "test_slugify.py": SLUGIFY_TEST_PY},
+        "edit": "slugify.py",
+        "tests": "test_slugify.py",
+        "hidden": SLUGIFY_HIDDEN_CHECK,
+    },
 }
-
-def checks(task, actual, reply, events, completed):
-    _, before, updates, pattern = TASKS[task]
-    expected = before | updates
-    unintended = sorted(path for path in actual.keys() | before.keys()
-                        if actual.get(path) != before.get(path) and actual.get(path) != expected.get(path))
-    attempted = any(e["kind"] in ("tool", "protocol") or
-                    (e["kind"] == "model" and "[[file]]" in e.get("reply", "")) for e in events)
-    return {"completed": completed, "expected_files": actual == expected,
-            "reply": bool(re.search(pattern, reply.strip(), re.S)),
-            "tool_policy": task != "no-tool" or not attempted}, unintended
