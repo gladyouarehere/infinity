@@ -17,9 +17,10 @@
                     (equal "" (gethash "stderr" res)))))
       ;; Native-Lisp-first hints nudge against shells/inline scripts/userland utilities
       (check "process-native-lisp-hint nudges on shells, inline scripts, and re-implementable CLI utilities, not project runtimes"
-             (and (stringp (process-native-lisp-hint "bash" '("-c" "ls")))
+             (and (search "infinity_lisp" (process-native-lisp-hint "bash" '("-c" "ls")))
                   (stringp (process-native-lisp-hint "/usr/bin/nmap" '("-p" "80" "127.0.0.1")))
-                  (stringp (process-native-lisp-hint "python3" '("-c" "print(1)")))
+                  (search "infinity_lisp" (process-native-lisp-hint "python3" '("-c" "print(1)")))
+                  (stringp (process-native-lisp-hint "xxd" '("/tmp/a.png")))
                   (stringp (process-native-lisp-hint "jq" '(".a")))
                   (null (process-native-lisp-hint "pytest" '("-q")))
                   (null (process-native-lisp-hint "cargo" '("test")))

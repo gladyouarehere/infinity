@@ -125,7 +125,7 @@
          request #'identity)
         (check "XML-wrapped write executes once" (equal "from wrapper" (uiop:read-file-line "wrapped"))))
       (check "default tool call limit supports multi-step coding and self-modification workflows"
-             (>= *tool-call-limit* 40))
+             (>= *tool-call-limit* 96))
       (let ((*tool-call-limit* 12)
             (calls 0))
         (check "the thirteenth tool call fails before applying its edit"
@@ -282,8 +282,9 @@
       (let* ((specs (structured-tool-specs))
              (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
              (lisp-desc (gethash "description" (find "infinity_lisp" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
-             (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
-        (check "Tool descriptions clarify ON-DESKTOP-THREAD, reload/sync helpers, harness vs desktop image, and executables binaries-only scope"
+             (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
+             (proc-desc (gethash "description" (find "infinity_process" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
+        (check "Tool descriptions clarify ON-DESKTOP-THREAD, reload/sync helpers, harness vs desktop image, process Lisp-first nudge, and executables binaries-only scope"
                (and (search "ON-DESKTOP-THREAD" gui-desc)
                     (search "CALL-ON-DESKTOP-THREAD" gui-desc)
                     (search "RELOAD-DESKTOP-FILE" gui-desc)
@@ -291,4 +292,7 @@
                     (search "desktop/view.lisp" gui-desc)
                     (search "HARNESS" lisp-desc)
                     (search "infinity_gui" lisp-desc)
+                    (search "infinity_lisp" proc-desc)
+                    (search "src/extensions/" proc-desc)
+                    (search "never refuse" proc-desc)
                     (search "NOT source files" exe-desc)))))))

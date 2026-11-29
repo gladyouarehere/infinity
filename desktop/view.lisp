@@ -19,6 +19,24 @@
 (defparameter +chat-prompt-text+ '(233 241 255))
 (defparameter +chat-reply-text+ '(212 216 224))
 
+;; Flat, modern control palette: one filled primary action, quiet outlined
+;; secondary actions, and a warm outline for the destructive Stop. No bevels,
+;; no theme-table indirection -- the chat chrome owns these colours.
+(defparameter +chat-send-bg+ '(37 99 235))
+(defparameter +chat-send-bg-hover+ '(59 130 246))
+(defparameter +chat-send-bg-active+ '(29 78 216))
+(defparameter +chat-send-bg-off+ '(30 34 42))
+(defparameter +chat-send-text-off+ '(107 114 128))
+(defparameter +chat-ghost-bg+ '(22 24 30))
+(defparameter +chat-ghost-bg-hover+ '(34 38 48))
+(defparameter +chat-ghost-bg-active+ '(44 50 62))
+(defparameter +chat-ghost-border+ '(52 56 66))
+(defparameter +chat-ghost-text+ '(203 208 218))
+(defparameter +chat-ghost-text-off+ '(104 109 119))
+(defparameter +chat-danger-text+ '(248 113 113))
+(defparameter +chat-danger-text-off+ '(124 90 92))
+(defparameter +chat-focus-ring+ '(96 165 250))
+
 (defstruct chat-row
   kind index (label "") status (source "") (dirty t) markdown lines
   (top 0.0f0) (bottom 0.0f0) (height 0.0f0))
@@ -36,6 +54,8 @@
 
 (defvar *chat-view* nil)
 (defvar *desktop-dispatch* nil)
+(defvar *chat-hover* nil
+  "Id of the control under the pointer, for hover styling of flat buttons.")
 
 (defun on-desktop-thread (thunk)
   "Schedule THUNK without waiting; call on the SDL thread between frames."
@@ -124,6 +144,26 @@
         (chat-invalidate view index)
         (setf (gethash key (chat-view-row-index view)) row))))
 
+(defun chat-remove-row (view key)
+  "Remove the row registered under KEY so a later reply appends cleanly at the bottom."
+  (let ((row (gethash key (chat-view-row-index view))))
+    (when row
+      (when (chat-row-markdown row)
+        (iui:ns-markdown-destroy (chat-row-markdown row))
+        (setf (chat-row-markdown row) nil))
+      (let* ((rows (chat-view-rows view))
+             (idx (chat-row-index row))
+             (len (length rows)))
+        (when (and (integerp idx) (<= 0 idx) (< idx len) (eq (aref rows idx) row))
+          (loop for i from idx below (1- len) do
+            (let ((next (aref rows (1+ i))))
+              (setf (aref rows i) next
+                    (chat-row-index next) i)))
+          (setf (aref rows (1- len)) nil)
+          (decf (fill-pointer rows))
+          (chat-invalidate view idx)))
+      (remhash key (chat-view-row-index view)))))
+
 (defun chat-set-text (view row text)
   (unless (string= text (chat-row-source row))
     (setf (chat-row-source row) text (chat-row-dirty row) t)
@@ -210,21 +250,23 @@
                            (terminal nil) (reset "Responding")
                            (delta "Writing") ((equal status "running") "Running")
                            (t "Responding")))
-              (row (chat-row-for view (list :reply turn task message) :reply)))
-         (unless (equal (chat-row-status row) state)
-           (setf (chat-row-status row) state
-                 (chat-row-label row)
-                 (format nil "~A~@[  /  ~A~]" (if foreground "Assistant" task) state)))
-         (when (zerop (length (chat-row-label row)))
-           (setf (chat-row-label row) (if foreground "Assistant" task)))
-         (unless (eq (chat-row-kind row) (if failed :error :reply))
-           (setf (chat-row-kind row) (if failed :error :reply) (chat-row-dirty row) t)
-           (chat-invalidate view (chat-row-index row)))
-         (cond (failed (chat-set-text view row (or (chat-field event "error") text)))
-               (reset (chat-set-text view row ""))
-               ((and live delta) (chat-append-text view row text))
-               ((or terminal delta (equal status "responding") (not live))
-                (chat-set-text view row text)))
+              (key (list :reply turn task message)))
+         (if reset
+             (chat-remove-row view key)
+             (let ((row (chat-row-for view key :reply)))
+               (unless (equal (chat-row-status row) state)
+                 (setf (chat-row-status row) state
+                       (chat-row-label row)
+                       (format nil "~A~@[  /  ~A~]" (if foreground "Assistant" task) state)))
+               (when (zerop (length (chat-row-label row)))
+                 (setf (chat-row-label row) (if foreground "Assistant" task)))
+               (unless (eq (chat-row-kind row) (if failed :error :reply))
+                 (setf (chat-row-kind row) (if failed :error :reply) (chat-row-dirty row) t)
+                 (chat-invalidate view (chat-row-index row)))
+               (cond (failed (chat-set-text view row (or (chat-field event "error") text)))
+                     ((and live delta) (chat-append-text view row text))
+                     ((or terminal delta (equal status "responding") (not live))
+                      (chat-set-text view row text)))))
          (when (and foreground turn)
            (cond (terminal
                   (setf (chat-view-queued view) (delete turn (chat-view-queued view) :test #'equal))
@@ -566,27 +608,66 @@
                  (top (+ y (* (- h thumb) (/ (iui:ns-scroll-offset scroll) (- extent h))))))
             (chat-fill app scale (+ x w -5.0f0) top 2.0f0 thumb iui:+theme-border+)))))))
 
-(defun chat-button (app view rect scale id text enabled accent)
+(defun chat-button (app view rect scale id text enabled accent
+                   &key (style :ghost) (font 13.0f0) (align :center))
+  "Draw a flat modern control. STYLE is :primary (filled), :ghost (outlined) or
+:danger (outlined, warm). ACCENT is accepted for compatibility and ignored."
+  (declare (ignore accent))
   (let* ((x (chat-slot rect iui:ns-rect :x)) (y (chat-slot rect iui:ns-rect :y))
          (w (chat-slot rect iui:ns-rect :w)) (h (chat-slot rect iui:ns-rect :h))
-         (focused (and (not (chat-view-picker-open view)) (eq id (chat-view-focus view)))))
-    (chat-fill-rect app scale rect (if focused iui:+theme-focus+ iui:+theme-border+))
-    (chat-fill app scale (+ x 1.0f0) (+ y 1.0f0) (- w 2.0f0) (- h 2.0f0)
-               (cond ((not enabled) iui:+theme-toolbar-disabled+)
-                     ((or focused (eq id (chat-view-pressed view))) iui:+theme-connection-selected+)
-                     (accent iui:+theme-connection-active+) (t iui:+theme-toolbar-surface+)))
-    (chat-label app scale (+ x 8.0f0) (+ y (* h 0.5f0) 4.0f0) text 13.0f0 (- w 16.0f0)
-                (cond ((not enabled) iui:+theme-text-muted+) (accent iui:+theme-accent+)
-                      (t iui:+theme-text+)))))
+         (quiet (chat-view-picker-open view))
+         (focused (and (not quiet) (eq id (chat-view-focus view))))
+         (pressed (and (not quiet) (eq id (chat-view-pressed view))))
+         (hovered (and (not quiet) (not pressed) (eq id *chat-hover*)))
+         (text (or text ""))
+         (avail (max 0.0f0 (- w (if (eq align :left) 20.0f0 12.0f0))))
+         (est (min avail (* font 0.58f0 (length text))))
+         (tx (ecase align
+               (:center (+ x (max 6.0f0 (* 0.5f0 (- w est)))))
+               (:left (+ x 10.0f0))))
+         (baseline (+ y (* 0.5f0 h) (* 0.36f0 font))))
+    (when (and (plusp w) (plusp h))
+      (if (eq style :primary)
+          (destructuring-bind (r g b) (cond ((not enabled) +chat-send-bg-off+)
+                                            (pressed +chat-send-bg-active+)
+                                            (hovered +chat-send-bg-hover+)
+                                            (t +chat-send-bg+))
+            (chat-fill-rgb app scale x y w h r g b))
+          ;; Quiet controls stay hollow: a fill plus a one pixel outline.
+          (progn
+            (destructuring-bind (r g b) (cond (pressed +chat-ghost-bg-active+)
+                                              (hovered +chat-ghost-bg-hover+)
+                                              (t +chat-ghost-bg+))
+              (chat-fill-rgb app scale x y w h r g b))
+            (destructuring-bind (r g b)
+                (cond ((and (eq style :danger) enabled (or hovered pressed)) +chat-danger-text+)
+                      (t +chat-ghost-border+))
+              (chat-fill-rgb app scale x y w 1.0f0 r g b)
+              (chat-fill-rgb app scale x (- (+ y h) 1.0f0) w 1.0f0 r g b)
+              (chat-fill-rgb app scale x y 1.0f0 h r g b)
+              (chat-fill-rgb app scale (- (+ x w) 1.0f0) y 1.0f0 h r g b))))
+      (when focused
+        (destructuring-bind (r g b) +chat-focus-ring+
+          (chat-fill-rgb app scale x (- (+ y h) 2.0f0) w 2.0f0 r g b)))
+      (destructuring-bind (r g b)
+          (case style
+            (:primary (if enabled '(255 255 255) +chat-send-text-off+))
+            (:danger (if enabled +chat-danger-text+ +chat-danger-text-off+))
+            (t (if enabled +chat-ghost-text+ +chat-ghost-text-off+)))
+        (chat-label-rgb app scale tx baseline text font avail r g b)))))
 
 (defun chat-composer-layout (composer editor send stop)
+  "Lay out a compact composer: editor above, primary Send and outlined Stop right-aligned."
   (let* ((x (chat-slot composer iui:ns-rect :x)) (y (chat-slot composer iui:ns-rect :y))
          (w (chat-slot composer iui:ns-rect :w)) (h (chat-slot composer iui:ns-rect :h))
-         (button-h (min 30.0f0 (* h 0.45f0))) (button-w (min 80.0f0 (* w 0.30f0)))
+         (gap 8.0f0) (margin 6.0f0)
+         (button-h (min 28.0f0 (max 20.0f0 (- h 14.0f0))))
+         (stop-w (min 62.0f0 (max 44.0f0 (* w 0.20f0))))
+         (send-w (min 82.0f0 (max 54.0f0 (* w 0.26f0))))
          (right (+ x w)) (bottom (+ y h)))
-    (chat-rect editor x y w (- h button-h 7.0f0))
-    (chat-rect stop (- right button-w) (- bottom button-h) button-w button-h)
-    (chat-rect send (- right (* 2.0f0 button-w) 7.0f0) (- bottom button-h) button-w button-h)))
+    (chat-rect editor x y w (- h button-h margin))
+    (chat-rect stop (- right stop-w) (- bottom button-h) stop-w button-h)
+    (chat-rect send (- right stop-w gap send-w) (- bottom button-h) send-w button-h)))
 
 (defun chat-editor-event (view rect event type)
   (let* ((editor (chat-view-editor view)) (app (chat-view-app view))
@@ -623,6 +704,14 @@
         (scroll (chat-view-scroll view)))
     (when (= type iui:+focus-lost+)
       (setf (chat-view-preedit view) nil (chat-view-pressed view) nil))
+    ;; Track pointer hover so flat controls can light up without an extra skin.
+    (when (= type iui:+motion+)
+      (setf *chat-hover*
+            (and (not (chat-view-picker-open view))
+                 (cond ((chat-inside-p model event) :model)
+                       ((chat-inside-p send event) :send)
+                       ((chat-inside-p stop event) :stop)
+                       ((chat-inside-p latest event) :history)))))
     (cond
       ((chat-view-picker-open view)
        (cffi:with-foreign-object (out '(:struct iui:ns-picker-outcome))
@@ -688,9 +777,9 @@
     (unless (and (plusp w) (plusp h)) (return-from render-desktop-frame nil))
     (let* ((scale (/ (chat-slot frame iui:ns-frame :width) w))
            (pad (min 22.0f0 (* w 0.05f0))) (inner (- w (* 2.0f0 pad)))
-           (header (min 68.0f0 (* h 0.22f0))) (footer (min 36.0f0 (* h 0.14f0)))
+           (header (min 60.0f0 (* h 0.19f0))) (footer (min 28.0f0 (* h 0.11f0)))
            (body-h (- h header footer 12.0f0)) (model-w (min 380.0f0 (* inner 0.57f0)))
-           (toolbar (min 35.0f0 (* (max 0.0f0 body-h) 0.22f0))))
+           (toolbar (min 32.0f0 (* (max 0.0f0 body-h) 0.22f0))))
       (when (zerop scale) (return-from render-desktop-frame nil))
       (cffi:with-foreign-objects ((bounds '(:struct iui:ns-rect)) (parts '(:struct iui:ns-split-parts))
                                   (editor '(:struct iui:ns-rect)) (viewport '(:struct iui:ns-rect))
@@ -702,7 +791,7 @@
           (setf (chat-slot split iui:ns-split :min-first) (min 100.0f0 (* 0.35f0 (max 0.0f0 body-h)))
                 (chat-slot split iui:ns-split :min-second) (min 136.0f0 (* 0.45f0 (max 0.0f0 body-h))))
           (chat-rect bounds pad header inner body-h)
-          (chat-rect model (- w pad model-w) 10.0f0 model-w (min 42.0f0 (- header 17.0f0)))
+          (chat-rect model (- w pad model-w) 12.0f0 model-w (min 36.0f0 (- header 26.0f0)))
           (chat-rect latest (- w pad (min 144.0f0 (* inner 0.45f0))) (+ header 4.0f0)
                      (min 144.0f0 (* inner 0.45f0)) (- toolbar 8.0f0))
           (iui:ns-split-layout split bounds parts)
@@ -736,18 +825,20 @@
               (chat-fill app scale pad (- header 8.0f0) inner 1.0f0 iui:+theme-border+)
               (chat-label app scale pad (min 35.0f0 (- header 6.0f0)) "Infinity" 26.0f0
                           (- inner model-w 8.0f0) iui:+theme-text+)
-              (when (> header 55.0f0)
-                (chat-label app scale pad 54.0f0 "NATIVE CHAT" 11.0f0 (- inner model-w 8.0f0) iui:+theme-accent+))
-              (chat-label app scale (+ pad 10.0f0) (+ header (min 23.0f0 (- toolbar 2.0f0))) "TRANSCRIPT" 12.0f0
+              (when (> header 58.0f0)
+                (chat-label app scale pad (- header 13.0f0) "NATIVE CHAT" 10.0f0 (- inner model-w 8.0f0) iui:+theme-accent+))
+              (chat-label app scale (+ pad 10.0f0) (+ header (min 22.0f0 (- toolbar 2.0f0))) "TRANSCRIPT" 11.0f0
                           (- inner (chat-slot latest iui:ns-rect :w) 16.0f0) iui:+theme-text-muted+)
               (when (> (chat-slot latest iui:ns-rect :h) 14.0f0)
                 (let ((tail (chat-at-tail-p (chat-view-scroll view))))
-                  (chat-button app view latest scale :history (if tail "Latest" "Jump to latest") t (not tail))))
+                  (chat-button app view latest scale :history (if tail "Latest" "Jump to latest") t nil
+                               :style :ghost :font 12.0f0)))
               (let* ((chosen (chat-view-selection view))
                      (main (or (chat-field chosen "id") (chat-view-model view)))
                      (provider (or (chat-field chosen "provider") (chat-view-provider view))))
                 (chat-button app view model scale :model
-                             (if main (format nil "Model: ~A~@[ / ~A~]" main provider) "Choose model") t nil))
+                             (if main (format nil "Model: ~A~@[ / ~A~]" main provider) "Choose model") t nil
+                             :style :ghost :align :left))
               (iui:checked (iui:ns-split-draw app split bounds scale) app)
               (when (and (> (chat-slot editor iui:ns-rect :w) 14.0f0) (> (chat-slot editor iui:ns-rect :h) 10.0f0))
                 (iui:checked (iui:ns-textarea-draw app (chat-view-editor view) editor +chat-font+ scale
@@ -756,11 +847,16 @@
                   (chat-label app scale (+ pad 12.0f0) (+ (chat-slot editor iui:ns-rect :y) 23.0f0)
                               "Message Infinity…" 14.0f0 (- inner 24.0f0) iui:+theme-text-muted+)))
               (when (> (chat-slot send iui:ns-rect :h) 15.0f0)
-                (chat-button app view send scale :send (if (chat-view-sending view) "Sending" "Send") (chat-can-send-p view) t)
-                (chat-button app view stop scale :stop (if (chat-view-stopping view) "Stopping" "Stop") (chat-can-stop-p view) nil)
-                (chat-label app scale pad (- h footer 22.0f0)
-                            (if (chat-view-preedit view) (format nil "IME: ~A" (chat-view-preedit view)) "Enter sends  ·  Shift+Enter adds a line")
-                            12.0f0 (- (chat-slot send iui:ns-rect :x) pad 9.0f0) iui:+theme-text-muted+))
+                (chat-button app view send scale :send (if (chat-view-sending view) "Sending…" "Send")
+                             (chat-can-send-p view) t :style :primary)
+                (chat-button app view stop scale :stop (if (chat-view-stopping view) "Stopping…" "Stop")
+                             (chat-can-stop-p view) nil :style :danger)
+                ;; The old always-on shortcut legend is gone; only an active IME
+                ;; composition still needs a hint, and it appears just for it.
+                (when (chat-view-preedit view)
+                  (chat-label app scale pad (- h footer 6.0f0)
+                              (format nil "IME: ~A" (chat-view-preedit view))
+                              12.0f0 (- (chat-slot send iui:ns-rect :x) pad 9.0f0) iui:+theme-text-muted+)))
               (let* ((revision (or (chat-view-revision view) "—"))
                      (right (min (* inner 0.36f0) (* 7.2f0 (+ 11 (length revision)))))
                      (base (- h (* footer 0.5f0) -4.0f0))
