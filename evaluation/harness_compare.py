@@ -156,10 +156,6 @@ def read_events(path):
     return result
 
 
-def done(events, key, kind):
-    return any(event.get(key) == kind for event in events)
-
-
 def split_infinity(events):
     turns, start = [], 0
     for end, event in enumerate(events, 1):
@@ -208,6 +204,15 @@ def omp_messages(events):
         if event.get("type") == "message_end" and message.get("role") == "assistant":
             replies[message.get("responseId") or index] = message
     return list(replies.values())
+
+
+def turn_completed(events, omp):
+    if omp:
+        models = omp_messages(events)
+        return bool(models and models[-1].get("stopReason") == "stop" and
+                    any(e.get("type") == "agent_end" and e.get("isTerminal", True) for e in events))
+    return bool(events and events[-1].get("kind") == "outcome" and
+                (events[-1].get("event") or {}).get("event") == "assistant.completed")
 
 
 def summarize(events, omp):
@@ -312,12 +317,10 @@ def invoke_infinity(work, directory, turns, timeout, observe):
                                 env={**os.environ, "INFINITY_PROVIDER": "openrouter"})
         if len(turns) == 2:
             while not child.done():
-                events = read_events(trace)
-                if done(events, "kind", "outcome"):
-                    if sum(e.get("kind") == "outcome" for e in events) == 1:
-                        observe(0)
-                        boundary = True
-                    gate.touch()
+                groups = split_infinity(read_events(trace))
+                if groups and groups[0][-1].get("kind") == "outcome":
+                    atomic_write_json(gate, {"run": observe(0, groups[0])})
+                    boundary = True
                     break
                 time.sleep(0.05)
         try:
@@ -360,6 +363,8 @@ def invoke_omp(work, directory, turns, timeout, observe):
 
                 def next_event():
                     while True:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"OMP timed out after {timeout}s")
                         end = buffer.find(b"\n")
                         if end >= 0:
                             line = bytes(buffer[:end])
@@ -370,7 +375,7 @@ def invoke_omp(work, directory, turns, timeout, observe):
                                 continue  # Keep non-JSON lines in the raw trace.
                             if isinstance(event, dict):
                                 return event
-                        elif time.monotonic() >= deadline or not selector.select(max(0, deadline - time.monotonic())):
+                        elif not selector.select(max(0, deadline - time.monotonic())):
                             raise TimeoutError(f"OMP timed out after {timeout}s")
                         else:
                             data = os.read(proc.stdout.fileno(), 65536)
@@ -421,7 +426,8 @@ def invoke_omp(work, directory, turns, timeout, observe):
                         durations.append(time.monotonic() - turn_started)
                         if not events or events[-1].get("type") != "agent_end" or not events[-1].get("isTerminal", True):
                             raise RuntimeError("OMP ended before a turn completed")
-                        observe(index)
+                        if not observe(index, events):
+                            break
                         if cost >= OMP_MAX_COST and index + 1 < len(turns):
                             raise RuntimeError("OMP observed cost limit reached before follow-up")
                     proc.stdin.close()
@@ -454,35 +460,44 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
     invoke = invoke_omp if omp else invoke_infinity
     batches = (turns[:2], turns[2:]) if len(turns) == 3 else (turns,)
     for batch in batches:
+        skipped = None
+        before = None
         if batch[0][0] == "restart":
+            build = results[0]
+            before = build["artifact_after"]
+            if not all(build["checks"].values()):
+                skipped = "Build did not pass"
+            elif artifact(work) != before:
+                skipped = "Build artifact changed before restart"
+        if before is not None and skipped is None:
             seed_restart(work)
             journal = work / ".infinity/journal.jsonl"
             if not omp and journal.is_file():
                 shutil.move(journal, directory / "warm-journal.jsonl")
         scope = directory / batch[0][0]
         scope.mkdir()
-        before = artifact(work) if batch[0][0] == "restart" else None
         snapshots = {}
 
-        def observe(index):
-            prereq = snapshots[0]["artifact_after"] if index and 0 in snapshots else before
-            snapshots[index] = observe_turn(work, directory, batch[index], expected, prereq)
-            if index == 0 and len(batch) == 2:
+        def observe(index, events):
+            prereq = snapshots[0]["artifact_after"] if index else before
+            snapshot = observe_turn(work, directory, batch[index], expected, prereq)
+            snapshots[index] = snapshot
+            ready = turn_completed(events, omp) and all(snapshot["checks"].values())
+            if ready and index == 0 and len(batch) == 2:
                 (work / batch[1][3]).write_bytes(warm_input)
+            return ready
 
-        groups, process = invoke(work, scope, batch, timeout, observe)
-        runs.append(process)
+        groups, process = [], {}
+        if skipped is None:
+            groups, process = invoke(work, scope, batch, timeout, observe)
+            runs.append(process)
         prev_ms = 0
         for index, turn in enumerate(batch):
             name, prompt, _, _ = turn
             events = groups[index] if index < len(groups) else []
             if index not in snapshots:
-                if not omp and len(batch) == 2 and index == 0:
-                    snapshots[index] = observe_turn(work, directory, turn, expected)
-                    snapshots[index]["checks"]["artifact_persisted"] = False
-                    snapshots[index]["artifact_after"] = {}
-                else:
-                    observe(index)
+                prereq = snapshots[0]["artifact_after"] if index else before
+                snapshots[index] = observe_turn(work, directory, turn, expected, prereq)
             snapshot = snapshots[index]
             out = directory / name
             (out / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
@@ -490,19 +505,16 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
             if omp:
                 models = omp_messages(events)
                 outcome = models[-1] if models else {}
-                completed = any(e.get("type") == "agent_end" and e.get("isTerminal", True) for e in events)
-                completed = completed and outcome.get("stopReason") == "stop"
-                max_verified = bool(models and process["state"].get("thinking") == REASONING and all(
+                max_verified = bool(models and process.get("state", {}).get("thinking") == REASONING and all(
                     e.get("model") == MODEL and e.get("provider") == "openrouter" for e in models))
-                times = process["turn_seconds"]
+                times = process.get("turn_seconds", [])
                 seconds = times[index] if index < len(times) else None
-                pid = process["pid"]
+                pid = process.get("pid")
                 session_id = None  # RPC is ephemeral; no new_session command is sent.
                 model_error = outcome.get("errorMessage")
             else:
                 finished = events[-1] if events and events[-1].get("kind") == "outcome" else {}
                 outcome = finished.get("event") or {}
-                completed = outcome.get("event") == "assistant.completed"
                 models = [e for e in events if e.get("kind") == "model"]
                 max_verified = bool(models and all(e.get("provider") == "openrouter"
                                     and e.get("model") == MODEL and e.get("reasoning") == {"effort": REASONING}
@@ -514,7 +526,7 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
                 session_id = outcome.get("session_id")
                 model_error = outcome.get("error")
             checks = snapshot["checks"]
-            checks.update(completed=completed, max_verified=max_verified)
+            checks.update(completed=turn_completed(events, omp), max_verified=max_verified)
             evidence = None
             if name in ("warm", "restart"):
                 previous = results[0]
@@ -531,6 +543,9 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
                 if evidence["status"] == "not_observed" and all(checks.values()):
                     evidence["status"] = "inferred_from_exact_output_and_unchanged_artifact"
             result = {"turn": name, "seconds": seconds, "pid": pid, "session_id": session_id,
+                      "skipped": skipped or (
+                          "Build did not pass" if name == "warm" and not events
+                          and not all(results[0]["checks"].values()) else None),
                       "error": model_error,
                       **snapshot, **summarize(events, omp), "reuse_evidence": evidence}
             results.append(result)

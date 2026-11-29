@@ -2,8 +2,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from harness_compare import EXTENSION, SCRIPT, observe_turn, reuse_evidence, reuse_turn, split_infinity, summarize
+from harness_compare import (
+    EXTENSION, MODEL, REASONING, SCRIPT, compare_one, observe_turn, reuse_evidence,
+    reuse_turn, split_infinity, summarize,
+)
 
 
 class HarnessCompareTests(unittest.TestCase):
@@ -68,6 +72,31 @@ class HarnessCompareTests(unittest.TestCase):
             f"--eval '(log-stats \"{warm[3]}\" \"{warm[2]}\")'"
         )
         self.assertEqual(reuse_evidence([event], warm, {EXTENSION: {}}, True)["status"], "invocation_in_trace")
+
+    def test_reuse_skips_dependent_turns_when_build_produces_no_helper(self):
+        build = ("build", "", "stats.json", "logs/app.log")
+        warm = reuse_turn("warm", "logs/day2.log")
+        restart = reuse_turn("restart", "logs/restart.log")
+        stats = {"db": {"requests": 1, "errors": 0, "max_latency_ms": 8}}
+        finished = [
+            {"kind": "model", "model": MODEL, "provider": "openrouter", "reasoning": {"effort": REASONING}},
+            {"kind": "outcome", "event": {"event": "assistant.completed", "session_id": "one"}},
+        ]
+
+        def invoke(work, _directory, turns, _timeout, observe):
+            self.assertEqual(turns, [build, warm])
+            (work / build[2]).write_text(json.dumps(stats))
+            self.assertFalse(observe(0, finished))
+            self.assertFalse((work / warm[3]).exists())
+            return [finished], {"seconds": 1}
+
+        with tempfile.TemporaryDirectory() as root, patch("harness_compare.invoke_infinity", side_effect=invoke):
+            work = Path(root)
+            result = compare_one("infinity", work, work / "out", [build, warm, restart],
+                                 {t[2]: stats for t in (build, warm, restart)}, 1, b"warm")
+            self.assertFalse((work / restart[3]).exists())
+        self.assertFalse(result["turns"][0]["checks"]["artifact_persisted"])
+        self.assertEqual([t["skipped"] for t in result["turns"]], [None, "Build did not pass", "Build did not pass"])
 
 
 if __name__ == "__main__":

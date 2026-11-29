@@ -130,7 +130,9 @@
                                (result (run-model-step session event #'observed-transport (constantly nil))))
                           (evaluation-event "outcome" "event" result "ms" (elapsed-ms start) "pid" pid))
                         (when (and (rest turns) follow-up-gate)
-                          (loop until (probe-file follow-up-gate) do (sleep 0.02)))))))
+                          (loop until (probe-file follow-up-gate) do (sleep 0.02))
+                          (unless (eq :true (gethash "run" (bench-read-json-file follow-up-gate)))
+                            (return)))))))
       (ignore-errors (shutdown-cli-transports))
       (close-session session)
       (setf *evaluation-observer* nil
