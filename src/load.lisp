@@ -6,7 +6,7 @@
   (require :sb-introspect))
 
 (defparameter +core-source-files+
-  '("src/json.lisp" "src/journal.lisp" "src/http.lisp" "src/provider.lisp" "src/cli-rpc.lisp"
+  '("src/json.lisp" "src/live-dev.lisp" "src/journal.lisp" "src/http.lisp" "src/provider.lisp" "src/cli-rpc.lisp"
     "src/cli-codex.lisp" "src/cli-agy.lisp" "src/cli-claude.lisp"
     "src/commands.lisp"
     "src/file-pattern.lisp" "src/file-walk.lisp" "src/file-search.lisp"
@@ -23,7 +23,11 @@
   (dolist (rel +core-source-files+)
     (let ((file (subseq rel 4))
           (*lisp-loading-source-path* rel))
-      (load (merge-pathnames file *load-truename*) :external-format :utf-8))))
+      (load (merge-pathnames file *load-truename*) :external-format :utf-8)
+      (when (string= rel "src/json.lisp")
+        (import (mapcar (lambda (name) (find-symbol name "INFINITY-JSON"))
+                        '("JOBJ" "JSON-ENCODE" "JSON-DECODE"))
+                :cl-user)))))
 
 (unless *infinity-live-reload-p*
   (install-thread-failure-guard)

@@ -1,10 +1,13 @@
 (in-package :cl-user)
 
+(require :sb-posix)
+
 (defvar *infinity-root-directory*
   (make-pathname :name nil :type nil :defaults *load-truename*))
 
 (defvar *infinity-boot-revision*)
-(declaim (special *body-revision* +web-directory+ +benchmark-repo-root+)
+(declaim (special *body-revision* +web-directory+ +benchmark-repo-root+
+                  *infinity-headless* *infinity-shutdown-request*)
          (ftype (function (t t) *) infinity-main))
 
 (defun %boot-valid-revision-p (rev)
@@ -14,25 +17,25 @@
        (every #'digit-char-p (subseq rev 1))))
 
 (defun %boot-parse-args (args)
-  (let ((open-browser nil)
+  (let ((mode nil)
         (revision nil)
         (rest args))
     (loop while rest do
       (let ((arg (pop rest)))
         (cond
-          ((string= arg "--open-browser")
-           (when open-browser (return-from %boot-parse-args (values nil nil nil)))
-           (setf open-browser t))
+          ((member arg '("--open-browser" "--headless") :test #'string=)
+           (when mode (return-from %boot-parse-args (values nil nil nil)))
+           (setf mode (if (string= arg "--headless") :headless :browser)))
           ((string= arg "--revision")
            (when (or revision (null rest)) (return-from %boot-parse-args (values nil nil nil)))
            (setf revision (pop rest)))
           (t (return-from %boot-parse-args (values nil nil nil))))))
-    (values t open-browser revision)))
+    (values t mode revision)))
 
-(multiple-value-bind (ok open-browser revision)
+(multiple-value-bind (ok mode revision)
     (%boot-parse-args (rest sb-ext:*posix-argv*))
   (unless ok
-    (format *error-output* "Usage: sbcl --script boot.lisp [--open-browser] [--revision REV]~%")
+    (format *error-output* "Usage: sbcl --script boot.lisp [--headless | --open-browser] [--revision REV]~%")
     (sb-ext:exit :code 2))
   (handler-case
       (progn
@@ -57,9 +60,23 @@
                 (format t "Infinity | recovery mode: booting saved revision ~A (working edits and CURRENT preserved)~%"
                         revision)))
             (load (merge-pathnames "src/load.lisp" *infinity-root-directory*) :external-format :utf-8))
-        (when (eq :reload (infinity-main (make-pathname :name ".env" :type nil :defaults *infinity-root-directory*)
-                                         open-browser))
-          (sb-ext:exit :code 75)))
+        (when (and (eq mode :headless) (not (boundp '*infinity-headless*)))
+          (error "Saved revision ~A predates headless mode; boot it without --headless." revision))
+        (let ((*infinity-headless* (eq mode :headless))
+              (*infinity-shutdown-request* (when (boundp '*infinity-shutdown-request*) (list nil))))
+          (when *infinity-shutdown-request*
+            (let ((request *infinity-shutdown-request*))
+              (sb-sys:enable-interrupt
+               sb-posix:sigterm
+               (lambda (signal info context)
+                 (declare (ignore signal info context))
+                 ;; Only publish the request here; the service thread does the locking.
+                 (setf (car request) t)))))
+          (when (and (eq :reload (infinity-main (make-pathname :name ".env" :type nil
+                                                               :defaults *infinity-root-directory*)
+                                               (eq mode :browser)))
+                     (not (car *infinity-shutdown-request*)))
+            (sb-ext:exit :code 75))))
     (error (condition)
       (format *error-output* "Infinity: ~A~%" condition)
       (sb-ext:exit :code 1))))

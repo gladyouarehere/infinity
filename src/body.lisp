@@ -607,6 +607,9 @@ Returns (values default-provider default-model active-providers transport load-m
     (declare (ignore providers))
     (values provider model transport load-models)))
 
+(defvar *infinity-headless* nil)
+(defvar *infinity-shutdown-request* nil)
+
 (defun infinity-main (dotenv open-browser)
   ;; Validate provider configuration before opening the session or binding sockets.
   (configure-providers dotenv)
@@ -622,26 +625,46 @@ Returns (values default-provider default-model active-providers transport load-m
            (let* ((*active-provider* provider)
                   (*active-task-controller* task-ctrl)
                   (label (format nil "~{~A~^ + ~}" (mapcar #'provider-display-name active-providers)))
-                  (watch (when (sb-ext:posix-getenv "INFINITY_WATCH") (watch-site queue)))
+                  (shutdown *infinity-shutdown-request*)
+                  (control nil)
+                  (done nil)
+                  (watch nil)
                   (load-routing (when (member "openrouter" active-providers :test #'equal)
                                   (multiple-value-bind (key default-or-model) (openrouter-settings dotenv)
                                     (declare (ignore default-or-model))
                                     (lambda (model-id) (openrouter-model-routing model-id key)))))
                   (bench-mgr (make-benchmark-manager (web-default-benchmarks-dir session)))
-                  (web (start-web-viewer session queue model
-                                         :load-models load-models
-                                         :load-routing load-routing
-                                         :benchmark-manager bench-mgr
-                                         :task-controller task-ctrl
-                                         :provider provider
-                                         :providers active-providers))
-                  (url (format nil "http://127.0.0.1:~D/" (http-server-port web))))
+                  (web nil)
+                  (url nil))
              (unwind-protect
                   (progn
-                    (when open-browser
+                    (when shutdown
+                      (setf control
+                            (sb-thread:make-thread
+                             (lambda ()
+                               (loop until (or done (car shutdown)) do (sleep 0.05))
+                               (unless done
+                                 (close-prompt-queue queue :shutdown)
+                                 ;; Retry if the foreground began a turn just as TERM arrived.
+                                 (loop until done do
+                                   (task-controller-stop task-ctrl)
+                                   (sleep 0.05))))
+                             :name "infinity-shutdown")))
+                    (when (sb-ext:posix-getenv "INFINITY_WATCH")
+                      (setf watch (watch-site queue)))
+                    (setf web (start-web-viewer session queue model
+                                                :load-models load-models
+                                                :load-routing load-routing
+                                                :benchmark-manager bench-mgr
+                                                :task-controller task-ctrl
+                                                :provider provider
+                                                :providers active-providers)
+                          url (format nil "http://127.0.0.1:~D/" (http-server-port web)))
+                    (when (or open-browser (and *infinity-headless* watch))
                       (with-open-file (pid #P".infinity/start.pid" :direction :output
                                           :if-exists :supersede)
-                        (format pid "~D~%" (sb-posix:getpid)))
+                        (format pid "~D~%" (sb-posix:getpid))))
+                    (when open-browser
                       (unless (sb-ext:posix-getenv "INFINITY_RESTART")
                         (ignore-errors
                           (sb-ext:process-close
@@ -655,29 +678,32 @@ Returns (values default-provider default-model active-providers transport load-m
                                (let ((role (event-role event)))
                                  (when role (format t "~A> ~A~%" role (gethash "text" event)))))
                          (session-events session))
-                    (format t "Enter prompts here or on the page; EOF exits.~%")
+                    (unless *infinity-headless*
+                      (format t "Enter prompts here or on the page; EOF exits.~%"))
                     (finish-output)
-                    (sb-thread:make-thread
-                     (lambda ()
-                       (let ((*active-provider* provider)
-                             ;; Undecodable terminal bytes become U+FFFD instead of a decoding
-                             ;; error; only real EOF ends the session.
-                             (terminal (sb-sys:make-fd-stream
-                                        0 :input t :element-type 'character :buffering :full
-                                          :external-format '(:utf-8 :replacement #\Replacement_Character)
-                                          :name "Infinity terminal")))
-                         (unwind-protect
-                              (loop for line = (read-line terminal nil nil) while line
-                                    for trimmed = (string-trim '(#\Space #\Tab #\Return) line)
-                                    when (plusp (length trimmed))
-                                      do (handler-case (submit-prompt queue session model trimmed)
-                                           (error (condition)
-                                             (format *error-output* "~&Infinity: terminal prompt was not accepted: ~A~%"
-                                                     condition)
-                                             (finish-output *error-output*))))
-                           (close-prompt-queue queue))))
-                     :name "infinity-terminal")
+                    (unless *infinity-headless*
+                      (sb-thread:make-thread
+                       (lambda ()
+                         (let ((*active-provider* provider)
+                               ;; Undecodable terminal bytes become U+FFFD instead of a decoding
+                               ;; error; only real EOF ends the session.
+                               (terminal (sb-sys:make-fd-stream
+                                          0 :input t :element-type 'character :buffering :full
+                                            :external-format '(:utf-8 :replacement #\Replacement_Character)
+                                            :name "Infinity terminal")))
+                           (unwind-protect
+                                (loop for line = (read-line terminal nil nil) while line
+                                      for trimmed = (string-trim '(#\Space #\Tab #\Return) line)
+                                      when (plusp (length trimmed))
+                                        do (handler-case (submit-prompt queue session model trimmed)
+                                             (error (condition)
+                                               (format *error-output* "~&Infinity: terminal prompt was not accepted: ~A~%"
+                                                       condition)
+                                               (finish-output *error-output*))))
+                             (close-prompt-queue queue))))
+                       :name "infinity-terminal"))
                     (loop for prompt = (next-prompt queue)
+                          when (car shutdown) return :shutdown
                           when (keywordp prompt) return prompt do
                       (write-string "assistant> ")
                       (finish-output)
@@ -690,11 +716,13 @@ Returns (values default-provider default-model active-providers transport load-m
                                   (gethash "error" result))))
                       (terpri)
                       (finish-output)))
+               (setf done t)
+               (when control (sb-thread:join-thread control))
                (when watch
                  (ignore-errors (sb-ext:process-kill watch 15))
                  (sb-ext:process-wait watch)
                  (sb-ext:process-close watch))
                (stop-benchmark-manager bench-mgr)
-               (stop-http-server web)
+               (when web (stop-http-server web))
                (shutdown-cli-transports))))
       (close-session session))))

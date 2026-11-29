@@ -23,7 +23,7 @@
       (let ((suites '("file-pattern" "file-walk" "file-search" "file-edit" "file-ops" "file-tools"
                       "git-tools" "executable-tools" "process-tools" "lisp-runtime" "ecosystem"
                       "decision" "json" "journal" "provider" "cli-transports" "body" "http"
-                      "benchmark" "web")))
+                      "benchmark" "web" "live-dev" "headless" "desktop-client")))
         (dolist (name suites)
           (load (merge-pathnames (concatenate 'string name ".lisp") *tests-directory*)))
         (dolist (name (or (uiop:command-line-arguments) suites))

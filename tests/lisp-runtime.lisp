@@ -106,9 +106,11 @@
          (and (agent-managed-lisp-write-p "src/file-edit.lisp")
               (not (agent-managed-lisp-write-p "src/unmodified-human.lisp"))))
   (check "lisp-order-source-paths respects src/load.lisp dependency order before extensions"
-         (equal '("src/json.lisp" "src/commands.lisp" "src/body.lisp" "src/web.lisp" "src/extensions/alpha.lisp")
+         (equal '("src/json.lisp" "src/live-dev.lisp" "src/commands.lisp" "src/body.lisp" "src/web.lisp"
+                  "src/extensions/alpha.lisp")
                 (lisp-order-source-paths
-                 '("src/extensions/alpha.lisp" "src/web.lisp" "src/body.lisp" "src/commands.lisp" "src/json.lisp" "src/body.lisp"))))
+                 '("src/extensions/alpha.lisp" "src/web.lisp" "src/body.lisp" "src/commands.lisp"
+                   "src/live-dev.lisp" "src/json.lisp" "src/body.lisp"))))
 
   ;; 5. Full self-modification lifecycle in a disposable workspace copy:
   ;;    check -> activate new extension -> reject broken candidate -> rollback to r1

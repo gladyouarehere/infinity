@@ -1,6 +1,6 @@
 # Infinity
 
-Infinity is a local coding agent whose running Common Lisp program can rewrite itself. A builder can ask for a change in the browser, inspect the edits that made it happen, and use the new behavior in the same conversation. The editor, command dispatcher, model-request builder, and agent loop are all part of the editable program.
+Infinity is a coding agent whose running Common Lisp program can rewrite itself. Its editor, command dispatcher, model-request builder, and agent loop are part of the editable program. A native desktop client and the browser viewer can both connect to the same harness.
 
 ## First milestone
 
@@ -16,6 +16,23 @@ OPENROUTER_API_KEY=your-key-here
 ```
 
 Exported variables take precedence. Keep `.env` private; the server reads it and sends the key only to OpenRouter. The default OpenRouter model is [DeepSeek V4.1 Flash 1017](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017).
+
+### Native desktop
+
+Build [infinity-ui](https://codeberg.org/waterfall/infinity-ui) (ABI 7) with `make -C /path/to/infinity-ui`. It requires a C compiler, Make, SDL3 development files (3.2+) and pkg-config. The desktop also needs SBCL with CFFI available to ASDF and a Linux display with an SDL GPU driver. None of these graphics dependencies are needed on the harness host.
+
+Run the harness and desktop separately:
+
+```sh
+sbcl --script boot.lisp --headless
+INFINITY_UI_DIR=/path/to/infinity-ui sbcl --script desktop.lisp
+```
+
+The desktop shows the conversation, streams Markdown and tool activity, and can send, stop, and select a model. Enter sends; Shift+Enter inserts a newline. Closing the desktop does not stop the harness. Tools, Growth, and Benchmark management remain available in the browser. Use `./start.sh --headless` for the watched launcher, `./stop.sh` to stop it, or send SIGTERM to the printed PID for a direct headless boot.
+
+The native client uses the existing loopback HTTP/JSON and SSE endpoints. For a remote harness, forward its port over SSH (`ssh -N -L 8080:127.0.0.1:8080 server`) and point the desktop at the local port with `--url http://127.0.0.1:8080`. The API does not authenticate clients on loopback; do not publish it.
+
+### Browser and terminal
 
 ```sh
 ./start.sh
@@ -76,6 +93,16 @@ The orchestrator uses `[[lisp]]` to inspect and evaluate code in the running SBC
 ```
 
 `activate` validates in a fresh SBCL child before loading selected paths in the running process. An activation records a numbered revision and diffs under `.infinity/revisions/`. `rollback` restores saved Lisp files and removes extensions absent from the target revision. `history` is also available in Lisp as `(session-command-history)`. Files under `src/extensions/*.lisp` load on cold boot. See the [bootstrap guide](BOOTSTRAP.md) for the live provider runs, the limits of activation and rollback, and the cross-restart history issue.
+
+### Agent-driven development of another SBCL process
+
+The `infinity-live` ASDF system can be loaded by another SBCL application without the harness or graphics toolkit. It shares the JSON codec and live evaluator used by `[[lisp]]`. The target application explicitly starts `infinity-live:start-server` on an absolute Unix socket path in a private directory owned by its user and calls `infinity-live:stop-server` on exit. This opens the existing image to live development; it does not spawn a second copy or persist `eval` changes to source.
+
+To enable it for the desktop, pass `--debug-socket "$XDG_RUNTIME_DIR/infinity-desktop.sock"` when launching the GUI and set `INFINITY_GUI_SOCKET` to the same path in the harness environment. The orchestrator can address that one configured target with `[[gui]]{"op":"status"}`, `inspect`, or `eval`. `[[lisp]]` still targets the harness itself.
+
+The desktop keeps SDL work on its main thread. From `[[gui]]`, use `infinity-desktop::on-desktop-thread` to queue a thunk there, or `infinity-desktop::wake-desktop` to repaint after redefining `infinity-desktop::render-desktop-frame`.
+
+The debug socket is off by default and grants full code execution as the target process. It is separate from the HTTP API. Future network access should use an authenticated, explicitly authorized SSH channel; there is no network debug listener or custom cryptography.
 
 ### Git tools
 

@@ -9,11 +9,9 @@
 ;;; activate permanent live source changes without restarting SBCL, and roll back.
 
 (defparameter +lisp-tool-prefix+ "[[lisp]]")
-(defparameter *lisp-eval-default-timeout* 10)
-(defparameter *lisp-eval-max-timeout* 60)
 (defparameter *lisp-child-default-timeout* 30)
 (defparameter *lisp-child-max-timeout* 120)
-(defparameter *lisp-eval-max-output-chars* 16384)
+(defparameter *lisp-child-max-output-chars* 16384)
 (defparameter *lisp-revisions-dir* ".infinity/revisions")
 
 (defvar *lisp-image-lock* (sb-thread:make-mutex :name "lisp image activation"))
@@ -433,10 +431,13 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                                   :external-format :utf-8)
                (format out "(in-package :cl-user)~%")
                (format out "(require :sb-posix)~%")
+               (format out "(handler-case (let ((*compile-verbose* nil) (*load-verbose* nil) (*compile-print* nil))~%")
+               (format out "                (load #P\"src/load.lisp\" :external-format :utf-8 :verbose nil :print nil))~%")
+               (format out "  (serious-condition (c) (format *error-output* \"Validation load error (~~S): ~~A~~%\" (type-of c) c)~%")
+               (format out "    (sb-ext:exit :code 1)))~%")
                (format out "(handler-case~%")
                (format out "    (progn~%")
                (format out "      (let ((*compile-verbose* nil) (*load-verbose* nil) (*compile-print* nil))~%")
-               (format out "        (load #P\"src/load.lisp\" :external-format :utf-8 :verbose nil :print nil)~%")
                (dolist (p paths)
                  (format out "        (multiple-value-bind (fd fasl-tmp) (sb-posix:mkstemp \"/tmp/infinity-fasl-XXXXXX\")~%")
                  (format out "          (sb-posix:close fd)~%")
@@ -482,14 +483,14 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                   (lambda ()
                     (setf stdout-text
                           (process-bounded-read-stream (sb-ext:process-output proc)
-                                                       *lisp-eval-max-output-chars*)))
+                                                       *lisp-child-max-output-chars*)))
                   :name "lisp-check-stdout"))
            (setf err-thread
                  (sb-thread:make-thread
                   (lambda ()
                     (setf stderr-text
                           (process-bounded-read-stream (sb-ext:process-error proc)
-                                                       *lisp-eval-max-output-chars*)))
+                                                       *lisp-child-max-output-chars*)))
                   :name "lisp-check-stderr"))
            (let ((deadline (+ (get-internal-real-time)
                               (round (* timeout internal-time-units-per-second)))))
@@ -577,240 +578,35 @@ this test in the same activation."
 
 ;;; --- Live image eval, inspect, activate, rollback ---
 
-(defun lisp-resolve-package (pkg-name)
-  (if (or (null pkg-name) (eq pkg-name :null) (string= pkg-name ""))
-      (find-package :cl-user)
-      (or (find-package (string-upcase pkg-name))
-          (find-package pkg-name)
-          (error "Package ~S does not exist." pkg-name))))
 
-(defun lisp-format-value (val &optional (limit 2000))
-  (let ((*print-length* 50)
-        (*print-level* 8)
-        (*print-circle* t)
-        (*print-readably* nil)
-        (*print-pretty* nil))
-    (tool-truncate-text (handler-case (prin1-to-string val)
-                          (error () (format nil "#<unprintable ~S>" (type-of val))))
-                        limit)))
-
-(defun lisp-capture-backtrace (&optional (count 20))
-  "Return the calling thread's innermost COUNT frames as bounded strings."
-  (coerce (mapcar (lambda (frame)
-                    (tool-truncate-text (or (ignore-errors (princ-to-string frame)) "#<frame>") 240))
-                  (ignore-errors (sb-debug:list-backtrace :count count)))
-          'vector))
-
-(defun lisp-eval-tool (code &key package (timeout *lisp-eval-default-timeout*))
-  "Evaluate one or more Lisp forms live in the running SBCL image with timeout and capture."
-  (when (worker-cancelled-p *worker-cancellation*)
-    (worker-cancelled-fail))
-  (unless (and (stringp code) (plusp (length (string-trim '(#\Space #\Tab #\Return #\Newline) code))))
-    (error "code must be a nonempty Lisp source string."))
-  (let* ((pkg (lisp-resolve-package package))
-         (start (get-internal-real-time))
-         (token *worker-cancellation*)
-         (active-session *active-tool-session*)
-         (active-context *active-tool-context*)
-         (active-call-id *active-tool-call-id*)
-         (done-lock (sb-thread:make-mutex :name "lisp eval"))
-         (done-sem (sb-thread:make-semaphore :name "lisp eval"))
-         (finished nil)
-         (result-obj nil)
-         (timed-out nil)
-         (cancelled nil)
-         (thread
-           (sb-thread:make-thread
-            (lambda ()
-              (let* ((stdout (make-string-output-stream))
-                     (stderr (make-string-output-stream))
-                     (input (make-string-input-stream ""))
-                     (terminal (make-two-way-stream input stdout))
-                     (warnings '())
-                     (ok nil)
-                     (values-out #())
-                     (err-type nil)
-                     (err-msg nil)
-                     (bt #()))
-                (let ((*package* pkg)
-                      (*active-tool-session* active-session)
-                      (*active-tool-context* active-context)
-                      (*active-tool-call-id* active-call-id)
-                      (*worker-cancellation* token)
-                      (*standard-output* stdout)
-                      (*error-output* stderr)
-                      (*trace-output* stdout)
-                      (*print-length* 50)
-                      (*print-level* 8)
-                      (*print-circle* t)
-                      (*print-readably* nil)
-                      ;; Eval code must not consume the builder's terminal input.
-                      (*standard-input* input)
-                      (*terminal-io* terminal)
-                      (*debug-io* terminal)
-                      (*query-io* terminal)
-                      ;; Under --script any debugger entry (BREAK, INVOKE-DEBUGGER, an
-                      ;; unhandled non-error condition) exits SBCL; report it as a result.
-                      (*debugger-hook* nil)
-                      (sb-ext:*invoke-debugger-hook*
-                        (lambda (condition hook &rest more)
-                          (declare (ignore hook more))
-                          (throw '%lisp-eval-debugger-entry
-                            (cons condition (lisp-capture-backtrace))))))
-                  (let ((entered
-                          (catch '%lisp-eval-debugger-entry
-                            (block evaluation
-                              (handler-bind
-                                  ((warning (lambda (w)
-                                              (when (< (length warnings) 30)
-                                                (push (tool-truncate-text (princ-to-string w) 400) warnings))
-                                              (when (find-restart 'muffle-warning w)
-                                                (muffle-warning w))))
-                                   ;; HANDLER-BIND, not HANDLER-CASE: the backtrace must be taken
-                                   ;; before unwinding, while the failing frames still exist.
-                                   (serious-condition
-                                     (lambda (c)
-                                       (setf err-type (prin1-to-string (type-of c))
-                                             err-msg (tool-truncate-text
-                                                      (or (ignore-errors (princ-to-string c))
-                                                          "#<unprintable condition>")
-                                                      2000)
-                                             bt (lisp-capture-backtrace))
-                                       (return-from evaluation nil))))
-                                (let ((eof (gensym))
-                                      (last-vals '()))
-                                  (with-input-from-string (in code)
-                                    (loop for form = (read in nil eof)
-                                          until (eq form eof)
-                                          do (setf last-vals (multiple-value-list (eval form)))))
-                                  (setf values-out (coerce (mapcar #'lisp-format-value last-vals) 'vector)
-                                        ok t))))
-                            nil)))
-                    (when entered
-                      (setf ok nil
-                            err-type (prin1-to-string (type-of (car entered)))
-                            err-msg (tool-truncate-text
-                                     (format nil "Debugger invoked: ~A"
-                                             (or (ignore-errors (princ-to-string (car entered)))
-                                                 "#<unprintable condition>"))
-                                     2000)
-                            bt (cdr entered)))))
-                (let ((out-str (tool-truncate-text (get-output-stream-string stdout) *lisp-eval-max-output-chars*))
-                      (err-str (tool-truncate-text (get-output-stream-string stderr) *lisp-eval-max-output-chars*)))
-                  (sb-thread:with-mutex (done-lock)
-                    (setf result-obj
-                          (if ok
-                              (jobj "ok" :true
-                                    "package" (package-name pkg)
-                                    "values" values-out
-                                    "stdout" out-str
-                                    "stderr" err-str
-                                    "warnings" (coerce (nreverse warnings) 'vector)
-                                    "revision" *body-revision*
-                                    "pid" (sb-posix:getpid)
-                                    "elapsed_ms" (round (elapsed-ms start)))
-                              (jobj "ok" :false
-                                    "package" (package-name pkg)
-                                    "error_type" err-type
-                                    "error" err-msg
-                                    "backtrace" bt
-                                    "stdout" out-str
-                                    "stderr" err-str
-                                    "warnings" (coerce (nreverse warnings) 'vector)
-                                    "revision" *body-revision*
-                                    "pid" (sb-posix:getpid)
-                                    "elapsed_ms" (round (elapsed-ms start))))
-                          finished t))
-                  (sb-thread:signal-semaphore done-sem))))
-            :name "infinity-lisp-eval")))
-    (let ((deadline (+ (get-internal-real-time)
-                       (round (* timeout internal-time-units-per-second)))))
-      (loop
-        (when (sb-thread:with-mutex (done-lock) finished) (return))
-        (cond
-          ((worker-cancelled-p token)
-           (setf cancelled t)
-           (return))
-          ((>= (get-internal-real-time) deadline)
-           (setf timed-out t)
-           (return))
-          (t
-           (let ((rem (/ (- deadline (get-internal-real-time))
-                         internal-time-units-per-second)))
-             (sb-thread:wait-on-semaphore done-sem :timeout (min 0.05 (max 0.005 rem))))))))
-    (when (or timed-out cancelled)
-      (when (sb-thread:thread-alive-p thread)
-        (ignore-errors (sb-thread:terminate-thread thread)))
-      (ignore-errors (sb-thread:join-thread thread :timeout 1)))
-    (refresh-command-prompts)
-    (cond
-      (cancelled (worker-cancelled-fail))
-      (timed-out
-       (jobj "ok" :false
-             "timed_out" :true
-             "error" (format nil "Lisp evaluation timed out after ~Ds." timeout)
-             "revision" *body-revision*
-             "pid" (sb-posix:getpid)
-             "elapsed_ms" (round (elapsed-ms start))))
-      (t
-       (when (eq :true (gethash "ok" result-obj))
-         (ignore-errors (ecosystem-observe-eval code pkg)))
-       result-obj))))
-
-(defun lisp-find-symbol-from-string (spec &optional package-name)
-  "Look up an existing symbol from SPEC (like \"foo\" or \"pkg:foo\") without interning."
-  (let* ((colon (position #\: spec))
-         (pkg (if colon
-                  (lisp-resolve-package (if (zerop colon) "KEYWORD" (subseq spec 0 colon)))
-                  (lisp-resolve-package package-name)))
-         (sym-name (string-upcase
-                    (if colon
-                        (string-left-trim ":" (subseq spec colon))
-                        spec))))
-    (find-symbol sym-name pkg)))
+(defun lisp-eval-tool (code &key package (timeout infinity-live:eval-default-timeout))
+  (let ((token *worker-cancellation*))
+    (when (worker-cancelled-p token)
+      (worker-cancelled-fail))
+    (let ((result
+            (infinity-live:evaluate
+             code :package package :timeout timeout
+             :bindings (list (cons '*active-tool-session* *active-tool-session*)
+                             (cons '*active-tool-context* *active-tool-context*)
+                             (cons '*active-tool-call-id* *active-tool-call-id*)
+                             (cons '*worker-cancellation* token))
+             :cancelled-p (lambda () (worker-cancelled-p token)))))
+      (refresh-command-prompts)
+      (unless result (worker-cancelled-fail))
+      (setf (gethash "revision" result) *body-revision*)
+      (when (eq :true (gethash "ok" result))
+        (ignore-errors
+          (ecosystem-observe-eval code (infinity-live:resolve-package package))))
+      result)))
 
 (defun lisp-inspect-symbol (spec &optional package-name)
-  (multiple-value-bind (sym status) (lisp-find-symbol-from-string spec package-name)
-    (unless sym
-      (return-from lisp-inspect-symbol
-        (jobj "found" :false "symbol" spec "error" (format nil "Symbol ~S not found." spec))))
-    (let* ((fbound (fboundp sym))
-           (bound (boundp sym))
-           (kind (cond ((special-operator-p sym) "special-operator")
-                       ((macro-function sym) "macro")
-                       ((and fbound (typep (symbol-function sym) 'generic-function)) "generic-function")
-                       (fbound "function")
-                       (t "none")))
-           (arglist (when (and fbound (not (special-operator-p sym)))
-                      (ignore-errors
-                        (let ((ll (sb-introspect:function-lambda-list sym)))
-                          (if (eq ll :unknown) nil (lisp-format-value ll 500))))))
-           (src (when fbound
-                  (ignore-errors
-                    (let* ((ds (sb-introspect:find-definition-source (or (macro-function sym)
-                                                                         (symbol-function sym))))
-                           (pn (and ds (sb-introspect:definition-source-pathname ds))))
-                      (when pn (command-source-relative pn))))))
-           (fdoc (and fbound (ignore-errors (documentation sym 'function))))
-           (vdoc (and bound (ignore-errors (documentation sym 'variable)))))
-      (jobj "found" :true
-            "name" (symbol-name sym)
-            "package" (if (symbol-package sym) (package-name (symbol-package sym)) :null)
-            "status" (if status (string-downcase (symbol-name status)) "uninterned")
-            "fbound" (if fbound :true :false)
-            "kind" kind
-            "arglist" (or arglist :null)
-            "function_doc" (or fdoc :null)
-            "source_file" (or src :null)
-            "bound" (if bound :true :false)
-            "value" (if bound (lisp-format-value (symbol-value sym) 1000) :null)
-            "variable_doc" (or vdoc :null)))))
+  (infinity-live:inspect-symbol spec :package package-name :source-path #'command-source-relative))
 
 (defun lisp-apropos-tool (query &key package (limit 40))
   (let* ((needle (string-upcase query))
          (matches '())
          (all-pkgs (and (stringp package) (string= package "*")))
-         (pkgs (if all-pkgs (list-all-packages) (list (lisp-resolve-package package)))))
+         (pkgs (if all-pkgs (list-all-packages) (list (infinity-live:resolve-package package)))))
     (block done
       (dolist (pkg pkgs)
         (do-symbols (sym pkg)
@@ -1581,9 +1377,9 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
              (file-check-keys args '("op" "code" "package" "timeout"))
              (let ((code (gethash "code" args))
                    (pkg (file-opt-string args "package"))
-                   (timeout (file-opt-pos-int args "timeout" *lisp-eval-default-timeout*)))
-               (unless (<= 1 timeout *lisp-eval-max-timeout*)
-                 (error "timeout must be between 1 and ~D seconds." *lisp-eval-max-timeout*))
+                   (timeout (file-opt-pos-int args "timeout" infinity-live:eval-default-timeout)))
+               (unless (<= 1 timeout infinity-live:eval-max-timeout)
+                 (error "timeout must be between 1 and ~D seconds." infinity-live:eval-max-timeout))
                (lisp-eval-tool code :package pkg :timeout timeout)))
             ((equal op "check")
              (file-check-keys args '("op" "paths" "test_code" "timeout"))
@@ -1651,3 +1447,50 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
  :handler (lambda (call parsed)
             (declare (ignore parsed))
             (dispatch-lisp-call call)))
+
+(defun dispatch-gui-call (call)
+  (let* ((path (sb-ext:posix-getenv "INFINITY_GUI_SOCKET"))
+         (configured (and path (plusp (length path))))
+         (available nil)
+         (result
+           (handler-case
+               (let* ((args (json-decode (subseq call (length "[[gui]]"))))
+                      (op (and (hash-table-p args) (gethash "op" args))))
+                 (unless (hash-table-p args) (error "Expected a JSON object."))
+                 (file-check-keys args
+                                  (cond ((equal op "status") '("op"))
+                                        ((equal op "inspect") '("op" "symbol" "package"))
+                                        ((equal op "eval") '("op" "code" "package" "timeout"))
+                                        (t (error "Expected GUI op status, inspect, or eval."))))
+                 (cond (configured
+                        (let ((reply (infinity-live:request path args)))
+                          (unless (member (gethash "ok" reply) '(:true :false))
+                            (error "Invalid reply from the desktop live-dev socket."))
+                          (setf available t)
+                          reply))
+                       ((equal op "status") (jobj "ok" :true "status" "disabled"))
+                       (t (error "Desktop live dev is disabled: INFINITY_GUI_SOCKET is not set."))))
+             (worker-cancelled-error (c) (error c))
+             (serious-condition (c)
+               (jobj "ok" :false "error" (princ-to-string c))))))
+    (setf (gethash "scope" result) "gui"
+          (gethash "configured" result) (if configured :true :false)
+          (gethash "available" result) (if available :true :false))
+    result))
+
+(register-command
+ :name "gui"
+ :prefix "[[gui]]"
+ :title "Desktop Live Dev"
+ :category "Lisp Runtime"
+ :description "Inspect and evaluate in the separate desktop SBCL image over its opt-in private Unix socket."
+ :scope :orchestrator
+ :prompt-help "Send only [[gui]] followed by a JSON object. This targets the separate desktop image, never the harness. Use {\"op\":\"status\"} first to check availability and PID. Other ops: inspect (symbol, optional package) and eval (code, optional package and timeout in seconds). Requires INFINITY_GUI_SOCKET in the harness and --debug-socket in the desktop; the model cannot choose a socket path. Eval changes only the running desktop image. For Infinity Desktop, use INFINITY-DESKTOP::ON-DESKTOP-THREAD for SDL work or INFINITY-DESKTOP::WAKE-DESKTOP to repaint after a live redefinition."
+ :operations '(("Desktop live image" "Check availability and PID" "Inspect a symbol" "Evaluate Lisp with captured output"))
+ :readonly-p (lambda (args) (member (gethash "op" args) '("status" "inspect") :test #'equal))
+ :label "Desktop live result (untrusted data): "
+ :builtin-p t
+ :source-file "src/lisp-runtime.lisp"
+ :handler (lambda (call parsed)
+            (declare (ignore parsed))
+            (dispatch-gui-call call)))

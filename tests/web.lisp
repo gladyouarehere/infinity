@@ -1,24 +1,25 @@
 (in-package #:cl-user)
 
 (defmacro with-web-test-stream ((input port after &optional last-id) &body body)
-  `(let ((process (sb-ext:run-program
+  (let ((curl (gensym "SSE-CURL")))
+    `(let ((,curl (sb-ext:run-program
                    "curl" (append '("--silent" "--no-buffer" "--include" "--max-time" "4")
                                   (when ,last-id (list "-H" (format nil "Last-Event-ID: ~D" ,last-id)))
                                   (list (format nil "http://127.0.0.1:~D/api/events?after=~D" ,port ,after)))
                    :search t :wait nil :output :stream :error nil :external-format :utf-8)))
-     (unwind-protect
-          (let ((,input (sb-ext:process-output process)))
-            (let* ((status (openrouter-line ,input))
-                   (headers (loop for line = (openrouter-line ,input)
-                                  while (and line (plusp (length line))) collect line)))
-              (check "The connection is an SSE response"
-                     (and (equal "HTTP/1.1 200 OK" status)
-                          (member "Content-Type: text/event-stream; charset=utf-8"
-                                  headers :test #'equal))))
-            ,@body)
-       (sb-ext:process-kill process 15)
-       (sb-ext:process-wait process)
-       (sb-ext:process-close process))))
+       (unwind-protect
+            (let ((,input (sb-ext:process-output ,curl)))
+              (let* ((status (openrouter-line ,input))
+                     (headers (loop for line = (openrouter-line ,input)
+                                    while (and line (plusp (length line))) collect line)))
+                (check "The connection is an SSE response"
+                       (and (equal "HTTP/1.1 200 OK" status)
+                            (member "Content-Type: text/event-stream; charset=utf-8"
+                                    headers :test #'equal))))
+              ,@body)
+         (sb-ext:process-kill ,curl 15)
+         (sb-ext:process-wait ,curl)
+         (sb-ext:process-close ,curl)))))
 
 (defun check-web-event (input id name text)
   (check (format nil "SSE delivers ~A with ID ~D and its exact text" name id)

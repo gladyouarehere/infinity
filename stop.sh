@@ -9,8 +9,11 @@ esac
 
 root=$(pwd -P)
 is_infinity() {
-    [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null)" = "$root" ] &&
-        [ "$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")" = 'sbcl --script boot.lisp --open-browser ' ]
+    [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null)" = "$root" ] || return 1
+    case "$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")" in
+        'sbcl --script boot.lisp --open-browser '|'sbcl --script boot.lisp --headless ') return 0 ;;
+        *) return 1 ;;
+    esac
 }
 if ! is_infinity; then
     echo 'No launched Infinity instance is running.'

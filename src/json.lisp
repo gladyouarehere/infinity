@@ -1,4 +1,8 @@
-(in-package #:cl-user)
+(defpackage #:infinity-json
+  (:use #:cl)
+  (:export #:jobj #:json-encode #:json-decode))
+
+(in-package #:infinity-json)
 
 (defun jobj (&rest pairs)
   (let ((object (make-hash-table :test 'equal)))
