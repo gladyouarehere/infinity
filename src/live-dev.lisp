@@ -282,6 +282,7 @@ Return a JSON object, or NIL if the caller's CANCELLED-P function reports cancel
     (cond
       ((equal op "status")
        (jobj "ok" :true "pid" (sb-posix:getpid) "transport" "unix"
+             "cwd" (sb-posix:getcwd)
              "package" (package-name (resolve-package nil))
              "lisp_implementation" (format nil "~A ~A" (lisp-implementation-type) (lisp-implementation-version))))
       ((equal op "inspect")

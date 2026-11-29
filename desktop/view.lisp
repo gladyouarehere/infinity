@@ -1,9 +1,23 @@
 (in-package #:infinity-desktop)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
 
 (defconstant +chat-font+ 15.0f0)
 (defconstant +chat-line+ 22.0f0)
 (defconstant +chat-row-header+ 30.0f0)
 (defconstant +chat-row-gap+ 10.0f0)
+
+;; Input and output must be unmistakable at a glance: a prompt gets a tinted band
+;; plus a blue gutter, a reply keeps the bare document background and a green
+;; gutter, so the two never blur together on a dark theme.
+(defparameter +chat-prompt-band+ '(26 38 56))
+(defparameter +chat-prompt-accent+ '(96 165 250))
+(defparameter +chat-reply-accent+ '(52 211 153))
+(defparameter +chat-tool-accent+ '(251 191 36))
+(defparameter +chat-error-accent+ '(248 113 113))
+(defparameter +chat-revision-accent+ '(167 139 250))
+(defparameter +chat-prompt-text+ '(233 241 255))
+(defparameter +chat-reply-text+ '(212 216 224))
 
 (defstruct chat-row
   kind index (label "") status (source "") (dirty t) markdown lines
@@ -28,9 +42,62 @@
   (let ((dispatch *desktop-dispatch*))
     (when dispatch (funcall dispatch (lambda (view) (declare (ignore view)) (funcall thunk))))))
 
+(defun call-on-desktop-thread (thunk &key (timeout 5))
+  "Run THUNK on the desktop UI thread and return its value (or re-signal its error)."
+  (if (eq sb-thread:*current-thread* (sb-thread:main-thread))
+      (funcall thunk)
+      (let ((dispatch *desktop-dispatch*))
+        (unless dispatch (error "Desktop UI dispatch is not active."))
+        (let ((lock (sb-thread:make-mutex :name "desktop-sync"))
+              (ready (sb-thread:make-waitqueue :name "desktop-sync"))
+              (done nil)
+              (result nil)
+              (err nil))
+          (funcall dispatch
+                   (lambda (view)
+                     (declare (ignore view))
+                     (let ((value nil) (condition nil))
+                       (handler-case (setf value (funcall thunk))
+                         (serious-condition (c) (setf condition c)))
+                       (sb-thread:with-mutex (lock)
+                         (setf result value err condition done t)
+                         (sb-thread:condition-notify ready)))))
+          (let ((deadline (+ (get-internal-real-time)
+                             (round (* timeout internal-time-units-per-second)))))
+            (sb-thread:with-mutex (lock)
+              (loop until done do
+                (let ((remaining (/ (- deadline (get-internal-real-time))
+                                    internal-time-units-per-second)))
+                  (unless (plusp remaining)
+                    (error "Timed out waiting for desktop UI thread after ~As." timeout))
+                  (sb-thread:condition-wait ready lock :timeout remaining)))))
+          (when err (error err))
+          result))))
+
 (defun wake-desktop ()
   "Schedule a native frame after redefining RENDER-DESKTOP-FRAME in the live image."
   (on-desktop-thread (constantly nil)))
+
+(defun reload-desktop-file (&optional (path "desktop/view.lisp"))
+  "Compile PATH to a temporary FASL, load it live into the desktop image, clean up the temp file, and repaint."
+  (let* ((source (truename path))
+         (dir (sb-posix:mkdtemp "/tmp/infinity-desktop-fasl.XXXXXX"))
+         (fasl (concatenate 'string dir "/reload.fasl"))
+         (warnings '()))
+    (unwind-protect
+         (multiple-value-bind (output warnp failp)
+             (handler-bind ((warning (lambda (w) (push (princ-to-string w) warnings))))
+               (let ((*compile-verbose* nil) (*compile-print* nil))
+                 (compile-file source :output-file fasl)))
+           (when (or failp (null output))
+             (error "Compilation failed for ~A." (namestring source)))
+           (load output :verbose nil :print nil)
+           (wake-desktop)
+           (list :ok t :path (namestring source)
+                 :warnings-p (not (null warnp))
+                 :warnings (nreverse warnings)))
+      (ignore-errors (when (probe-file fasl) (delete-file fasl)))
+      (ignore-errors (sb-posix:rmdir dir)))))
 
 (defmacro chat-slot (pointer type slot)
   `(cffi:foreign-slot-value ,pointer '(:struct ,type) ,slot))
@@ -413,14 +480,34 @@
   (chat-fill app scale (chat-slot rect iui:ns-rect :x) (chat-slot rect iui:ns-rect :y)
              (chat-slot rect iui:ns-rect :w) (chat-slot rect iui:ns-rect :h) token))
 
-(defun chat-label (app scale x base text font width color)
+(defun chat-label-rgb (app scale x base text font width r g b &optional (a 255))
+  "Draw TEXT at X/BASE clipped to WIDTH in the explicit RGB colour."
   (let ((columns (max 0 (floor width (* font 0.6f0)))))
     (when (and (plusp columns) (plusp (length text)))
-      (multiple-value-bind (r g b a) (iui:theme-color color)
-        (iui:draw-text app (* x scale) (* base scale)
-                       (if (> (length text) columns)
-                           (concatenate 'string (subseq text 0 (1- columns)) "…") text)
-                       (* font scale) r g b a)))))
+      (iui:draw-text app (* x scale) (* base scale)
+                     (if (> (length text) columns)
+                         (concatenate 'string (subseq text 0 (1- columns)) "…") text)
+                     (* font scale) r g b a))))
+
+(defun chat-label (app scale x base text font width color)
+  (multiple-value-bind (r g b a) (iui:theme-color color)
+    (chat-label-rgb app scale x base text font width r g b a)))
+
+(defun chat-fill-rgb (app scale x y w h r g b)
+  "Fill a quad in an explicit RGB colour, bypassing the theme table."
+  (when (and (plusp w) (plusp h))
+    (iui:draw-quad app (* x scale) (* y scale) (* w scale) (* h scale) r g b)))
+
+(defun chat-row-accent (kind)
+  "Return the (R G B) gutter colour for transcript row KIND."
+  (case kind
+    (:prompt +chat-prompt-accent+)
+    (:reply +chat-reply-accent+)
+    (:tool +chat-tool-accent+)
+    (:error +chat-error-accent+)
+    (:revision +chat-revision-accent+)
+    (t (multiple-value-bind (r g b) (iui:theme-color iui:+theme-accent+)
+         (list r g b)))))
 
 (defun chat-draw-transcript (app view viewport scale now)
   (let* ((x (chat-slot viewport iui:ns-rect :x)) (y (chat-slot viewport iui:ns-rect :y))
@@ -440,26 +527,39 @@
               (loop for i from (chat-first-visible rows offset) below (length rows)
                     for row = (aref rows i) for top = (+ y (- (chat-row-top row) offset))
                     for body-y = (+ top +chat-row-header+) while (< top edge) do
-                (let ((kind (chat-row-kind row)))
+                (let* ((kind (chat-row-kind row))
+                       (prompt (eq kind :prompt))
+                       (accent (chat-row-accent kind))
+                       (band-bottom (min edge (+ body-y (max (chat-row-height row) 8.0f0) 6.0f0))))
+                  ;; Tint the user's own turns so input and output never blur together.
+                  (when prompt
+                    (let ((band-top (max y (+ top 1.0f0)))
+                          (band-left (max (+ x 8.0f0) (- left 14.0f0)))
+                          (band-right (min (- (+ x w) 16.0f0) (+ left body 14.0f0))))
+                      (when (and (< band-left band-right) (< band-top band-bottom))
+                        (destructuring-bind (r g b) +chat-prompt-band+
+                          (chat-fill-rgb app scale band-left band-top
+                                         (- band-right band-left) (- band-bottom band-top)
+                                         r g b)))))
                   (when (>= (+ top 22.0f0) y)
-                    (chat-fill app scale (- left 9.0f0) (+ top 7.0f0) 2.0f0 13.0f0
-                               (case kind (:error iui:+theme-syntax-constant+) (:tool iui:+theme-syntax-type+)
-                                     (:revision iui:+theme-syntax-string+) (t iui:+theme-accent+)))
-                    (chat-label app scale left (+ top 20.0f0) (chat-row-label row) 13.0f0 body
-                                (case kind (:error iui:+theme-syntax-constant+) (:tool iui:+theme-syntax-type+)
-                                      (:revision iui:+theme-syntax-string+) (:prompt iui:+theme-accent+)
-                                      (t iui:+theme-text-muted+))))
+                    (destructuring-bind (r g b) accent
+                      (chat-fill-rgb app scale (- left (if prompt 11.0f0 9.0f0)) (+ top 7.0f0)
+                                     (if prompt 3.0f0 2.0f0) 13.0f0 r g b)
+                      (chat-label-rgb app scale left (+ top 20.0f0) (chat-row-label row) 13.0f0 body
+                                      r g b)))
                   (when (< body-y edge)
                     (cond ((chat-row-markdown row)
                            (when (plusp (chat-row-height row))
                              (chat-rect area left body-y body (min (chat-row-height row) (- edge body-y)))
                              (iui:checked (iui:ns-markdown-draw app (chat-row-markdown row) area scale now) app)))
                           ((chat-row-lines row)
-                           (loop with lines = (chat-row-lines row)
-                                 for j from (max 0 (floor (- y body-y) +chat-line+)) below (length lines)
-                                 for baseline = (+ body-y 16.0f0 (* j +chat-line+))
-                                 while (< baseline (+ edge 9.0f0)) do
-                             (chat-label app scale left baseline (aref lines j) +chat-font+ body iui:+theme-text+))))))))))
+                           (destructuring-bind (r g b) (if prompt +chat-prompt-text+ +chat-reply-text+)
+                             (loop with lines = (chat-row-lines row)
+                                   for j from (max 0 (floor (- y body-y) +chat-line+)) below (length lines)
+                                   for baseline = (+ body-y 16.0f0 (* j +chat-line+))
+                                   while (< baseline (+ edge 9.0f0)) do
+                               (chat-label-rgb app scale left baseline (aref lines j) +chat-font+ body
+                                               r g b)))))))))))
       (let ((extent (chat-slot scroll iui:ns-scroll :extent)))
         (when (> extent h)
           (let* ((thumb (min h (max 12.0f0 (* h (/ h extent)))))
@@ -698,10 +798,25 @@
           (error 'iui:stack-error :message (or (iui:ns-last-error app) "Could not create the Chat window.")))
         app))))
 
+(defun chat-apply-theme ()
+  "Override the infinity-ui palette with a black background theme.
+Background and document surfaces go pure black; the remaining surfaces keep a
+slight lift so panels, borders and text stay readable on black."
+  (loop for (token r g b) in (list (list iui:+theme-background+ 0 0 0)
+                                   (list iui:+theme-document+ 0 0 0)
+                                   (list iui:+theme-surface+ 18 18 20)
+                                   (list iui:+theme-toolbar-surface+ 14 14 16)
+                                   (list iui:+theme-connection-surface+ 18 18 20)
+                                   (list iui:+theme-border+ 45 45 50)
+                                   (list iui:+theme-text+ 232 232 236)
+                                   (list iui:+theme-text-muted+ 150 155 165))
+        do (iui:set-theme-color token r g b)))
+
 (defun run-desktop (endpoint &key debug-socket (frames 0) capture script)
   (unless (eq sb-thread:*current-thread* (sb-thread:main-thread)) (error "Run the desktop on SBCL's main thread."))
   (iui:with-float-traps-masked
     (let ((app (chat-create-app frames capture script)))
+      (chat-apply-theme)
       (unwind-protect
            (cffi:with-foreign-objects ((editor '(:struct iui:ns-textarea)) (scroll '(:struct iui:ns-scroll))
                                       (split '(:struct iui:ns-split)))
@@ -715,7 +830,6 @@
                    (chat-slot split iui:ns-split :hit-second) 5.0f0)
              (let* ((picker (iui:ns-picker-create iui:+picker-ignore-query-spaces+))
                     (view (make-chat-view :app app :editor editor :scroll scroll :split split :picker picker))
-                    (*chat-view* view)
                     (lock (sb-thread:make-mutex :name "Infinity UI dispatch"))
                     (accepting t) pending client debug)
                (when (cffi:null-pointer-p picker) (error "Could not allocate the model picker."))
@@ -740,13 +854,15 @@
                               client (make-desktop-client endpoint (lambda (kind value)
                                                                     (post (lambda (view) (chat-notify view kind value)))))
                               (chat-view-client view) client
+                              *chat-view* view
                               *desktop-dispatch* #'post)
                         (when debug-socket (setf debug (infinity-live:start-server debug-socket)))
                         (start-desktop-client client)
                         (if (and debug (zerop frames) (not capture))
                             (iui:run-live-loop app 'render-desktop-frame)
                             (iui:run-live-loop app 'render-desktop-frame :frames frames :on-error nil)))
-                   (setf *desktop-dispatch* nil)
+                   (setf *desktop-dispatch* nil
+                         *chat-view* nil)
                    (sb-thread:with-mutex (lock) (setf accepting nil pending nil))
                    (unwind-protect (when client (stop-desktop-client client))
                      (unwind-protect (when debug (infinity-live:stop-server debug))

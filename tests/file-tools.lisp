@@ -283,8 +283,11 @@
              (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
              (lisp-desc (gethash "description" (find "infinity_lisp" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
              (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
-        (check "Tool descriptions clarify ON-DESKTOP-THREAD, harness vs desktop image, and executables binaries-only scope"
+        (check "Tool descriptions clarify ON-DESKTOP-THREAD, reload/sync helpers, harness vs desktop image, and executables binaries-only scope"
                (and (search "ON-DESKTOP-THREAD" gui-desc)
+                    (search "CALL-ON-DESKTOP-THREAD" gui-desc)
+                    (search "RELOAD-DESKTOP-FILE" gui-desc)
+                    (search "*CHAT-VIEW*" gui-desc)
                     (search "desktop/view.lisp" gui-desc)
                     (search "HARNESS" lisp-desc)
                     (search "infinity_gui" lisp-desc)

@@ -8,9 +8,10 @@
 (defun run-lisp-runtime-tests ()
   ;; 1. Status & introspection in the live image
   (let ((st (lisp-test-call (jobj "op" "status"))))
-    (check "lisp status reports live PID, implementation, revision, and registered commands"
+    (check "lisp status reports live PID, cwd, implementation, revision, and registered commands"
            (and (integerp (gethash "pid" st))
                 (eql (sb-posix:getpid) (gethash "pid" st))
+                (equal (sb-posix:getcwd) (gethash "cwd" st))
                 (search "SBCL" (gethash "lisp_implementation" st))
                 (vectorp (gethash "commands" st))
                 (plusp (length (gethash "commands" st))))))

@@ -60,6 +60,7 @@
                  (check "GUI targets the separate library-only SBCL PID"
                         (and (equal "gui" (gethash "scope" status))
                              (eq :true (gethash "available" status))
+                             (equal (sb-posix:getcwd) (gethash "cwd" status))
                              (eql pid (sb-ext:process-pid child))
                              (/= pid (sb-posix:getpid))
                              (equalp #("T") (gethash "values" defined))))

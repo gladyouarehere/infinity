@@ -628,6 +628,7 @@ this test in the same activation."
 (defun lisp-status-tool ()
   (let ((cmds (list-commands)))
     (jobj "pid" (sb-posix:getpid)
+          "cwd" (sb-posix:getcwd)
           "lisp_implementation" (format nil "~A ~A"
                                         (lisp-implementation-type)
                                         (lisp-implementation-version))
@@ -1485,7 +1486,7 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
  :category "Lisp Runtime"
  :description "Inspect and evaluate in the separate desktop SBCL image over its opt-in private Unix socket."
  :scope :orchestrator
- :prompt-help "Use native tool infinity_gui (text fallback [[gui]]{...} when native tools are unavailable). This targets the separate desktop SBCL image (which owns INFINITY-DESKTOP, INFINITY-UI, and CFFI; desktop source lives in desktop.lisp, desktop/view.lisp, desktop/client.lisp), never the harness. Use {\"op\":\"status\"} first to check availability and PID. Other ops: inspect (symbol, optional package) and eval (code, optional package and timeout in seconds). The standard launchers enable the connection automatically; the model cannot choose a socket path. Eval changes only the running desktop image. For Infinity Desktop, run ALL INFINITY-UI and SDL calls (including iui:set-theme-color and rendering mutations) on the UI main thread via INFINITY-DESKTOP::ON-DESKTOP-THREAD, then call INFINITY-DESKTOP::WAKE-DESKTOP to repaint."
+ :prompt-help "Use native tool infinity_gui (text fallback [[gui]]{...} when native tools are unavailable). This targets the separate desktop SBCL image (which owns INFINITY-DESKTOP, INFINITY-UI, and CFFI; desktop source lives in desktop.lisp, desktop/view.lisp, desktop/client.lisp), never the harness. Use {\"op\":\"status\"} first to check availability, PID, and cwd. Other ops: inspect (symbol, optional package) and eval (code, optional package and timeout in seconds). The standard launchers enable the connection automatically; the model cannot choose a socket path. Eval changes only the running desktop image. For Infinity Desktop: INFINITY-DESKTOP::*CHAT-VIEW* holds the active view globally; use INFINITY-DESKTOP::RELOAD-DESKTOP-FILE (default \"desktop/view.lisp\") to compile, load live, clean up temp FASLs, and repaint in one call; run ALL INFINITY-UI and SDL calls (including iui:set-theme-color and rendering mutations) on the UI main thread via INFINITY-DESKTOP::CALL-ON-DESKTOP-THREAD (synchronous, returns value) or INFINITY-DESKTOP::ON-DESKTOP-THREAD, then call INFINITY-DESKTOP::WAKE-DESKTOP to repaint."
  :operations '(("Desktop live image" "Check availability and PID" "Inspect a symbol" "Evaluate Lisp with captured output"))
  :readonly-p (lambda (args) (member (gethash "op" args) '("status" "inspect") :test #'equal))
  :label "Desktop live result (untrusted data): "

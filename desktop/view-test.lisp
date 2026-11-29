@@ -30,4 +30,53 @@
   (let ((rows (vector (make-chat-row :bottom 30.0f0) (make-chat-row :bottom 70.0f0))))
     (assert (= 1 (chat-first-visible rows 30.0f0)))
     (assert (= 2 (chat-first-visible rows 100.0f0))))
+  ;; chat-row-accent always returns a 3-element (R G B) list, including fallback branch.
+  (iui:ensure-library)
+  (dolist (kind '(:prompt :reply :tool :error :revision :other))
+    (let ((accent (chat-row-accent kind)))
+      (assert (and (listp accent) (= 3 (length accent)) (every #'integerp accent)))
+      (destructuring-bind (r g b) accent
+        (assert (and (<= 0 r 255) (<= 0 g 255) (<= 0 b 255))))))
+  ;; call-on-desktop-thread returns values and propagates errors from background threads.
+  (let ((saved-dispatch *desktop-dispatch*))
+    (unwind-protect
+         (progn
+           (setf *desktop-dispatch*
+                 (lambda (update)
+                   (sb-thread:make-thread (lambda () (funcall update nil)) :name "test-mock-ui")))
+           (let ((out nil)
+                 (err-caught nil))
+             (sb-thread:join-thread
+              (sb-thread:make-thread
+               (lambda () (setf out (call-on-desktop-thread (lambda () (+ 20 22)))))))
+             (assert (= 42 out))
+             (sb-thread:join-thread
+              (sb-thread:make-thread
+               (lambda ()
+                 (handler-case
+                     (call-on-desktop-thread (lambda () (error "boom-desktop-sync")))
+                   (error (c) (setf err-caught (search "boom-desktop-sync" (princ-to-string c))))))))
+             (assert err-caught)))
+      (setf *desktop-dispatch* saved-dispatch)))
+  ;; reload-desktop-file compiles, loads, and cleans up its temp FASL directory.
+  (let* ((tmp-dir (sb-posix:mkdtemp "/tmp/infinity-view-reload-test.XXXXXX"))
+         (good-file (concatenate 'string tmp-dir "/good.lisp"))
+         (bad-file (concatenate 'string tmp-dir "/bad.lisp"))
+         (before (directory "/tmp/infinity-desktop-fasl.*/")))
+    (unwind-protect
+         (progn
+           (with-open-file (out good-file :direction :output :if-exists :supersede)
+             (format out "(in-package #:infinity-desktop)~%(defparameter *reload-smoke-val* 99)~%"))
+           (let ((res (reload-desktop-file good-file)))
+             (assert (eq t (getf res :ok)))
+             (assert (= 99 (symbol-value (find-symbol "*RELOAD-SMOKE-VAL*" :infinity-desktop))))
+             (assert (= (length before) (length (directory "/tmp/infinity-desktop-fasl.*/")))))
+           (with-open-file (out bad-file :direction :output :if-exists :supersede)
+             (format out "(in-package #:infinity-desktop)~%(defun broken ("))
+           (assert (handler-case (progn (reload-desktop-file bad-file) nil)
+                     (error () t)))
+           (assert (= (length before) (length (directory "/tmp/infinity-desktop-fasl.*/")))))
+      (ignore-errors (delete-file good-file))
+      (ignore-errors (delete-file bad-file))
+      (ignore-errors (sb-posix:rmdir tmp-dir))))
   t)
