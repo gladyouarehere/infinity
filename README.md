@@ -102,6 +102,8 @@ The `infinity-live` ASDF system can be loaded by another SBCL application withou
 
 `./start.sh` and `./GUI.sh` enable the private local connection automatically. The orchestrator can then use `[[gui]]` to inspect or evaluate in the desktop. `[[lisp]]` still targets the harness itself.
 
+When Infinity builds a new application that runs in its own SBCL process, its system prompt requires the same local live-development setup in the application's normal launcher. Harness extensions stay in the harness image and use `[[lisp]]`.
+
 The desktop keeps SDL work on its main thread. From `[[gui]]`, use `infinity-desktop::on-desktop-thread` to queue a thunk there, or `infinity-desktop::wake-desktop` to repaint after redefining `infinity-desktop::render-desktop-frame`.
 
 The connection grants full code execution as the desktop process and is separate from the HTTP API. Set `INFINITY_GUI_SOCKET=` when launching either side to opt out. Direct SBCL launches do not enable the connection automatically. Future network access should use an authenticated, explicitly authorized SSH channel; there is no network debug listener.

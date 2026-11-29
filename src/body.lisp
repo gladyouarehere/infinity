@@ -69,10 +69,14 @@
 (defparameter +file-edit-guidance+
   "For targeted code edits prefer replace_text (multi-line exact match) or replace_lines; use write to create new files; for op=edit (line-wise regex), preview first and repeat with apply=true only for edits the user requested. ")
 
+(defparameter +external-lisp-guidance+
+  "External SBCL applications you build must be live-editable from Infinity by default. This applies only to programs running in a separate SBCL process, not to code extending this harness; use [[lisp]] for the harness's own image. In the external application, reuse the infinity-live library to start and stop a private, same-user Unix socket. Wire the application's normal launcher and the harness client to the same application-specific socket automatically, with no flags or setup for the user. Do not expose Eval over HTTP or the network. Before delivery, verify that a request from Infinity evaluates in the running target PID without restarting it. If delegated, have the orchestrator verify the connection. ")
+
 (defun subagent-system-prompt ()
   (concatenate 'string
                "You are an Infinity subagent. Answer only the given task concisely. You cannot delegate. "
                (commands-prompt-help :scope :all)
+               +external-lisp-guidance+
                +file-edit-guidance+))
 
 (defvar +subagent-system-prompt+ "")
@@ -98,6 +102,7 @@
                  "3. Choose the form before the first eval: If the operation would be useful on another occasion, with different inputs, or on another machine, write it directly as a small named function. Persist the operation, not today's result. Reserve one-shot expressions for genuinely one-off work. "
                  "4. Make reusable capabilities survive restart: Save the definition with a concise docstring in src/extensions/<topic>.lisp and activate it via [[lisp]]{\"op\":\"activate\",\"paths\":[\"src/extensions/<topic>.lisp\"],\"summary\":\"...\"}. A defun evaluated only in the running image is not saved. Call the activated function to answer the current request. "
                  "5. Live retrospection & self-debugging: You can inspect your own past and current-turn tool calls, exact inputs, outputs, errors, timings, diffs, and revision history at any time via [[lisp]]{\"op\":\"history\"} (e.g. {\"op\":\"history\",\"limit\":10} or {\"op\":\"history\",\"status\":\"error\"} or {\"op\":\"history\",\"call_id\":\"c12\"}) or programmatically in Lisp via (session-command-history). Whenever a step fails, looks wasteful, produces unexpected output, or the user asks what you just did, review your recent tool history, verify whether your actions made sense, diagnose any bug in your own tools or code, and fix it live. "
+                 +external-lisp-guidance+
                  (commands-prompt-help :scope :orchestrator)
                  +file-edit-guidance+
                  (if (plusp (length eco))
