@@ -63,13 +63,32 @@
       (unwind-protect
            (let* ((p-bal (accept-prompt session "some/model" "a" "low" "some/model" "low" "openrouter" "openrouter" :null :null))
                   (p-price (accept-prompt session "some/model" "b" "low" "some/model" "low" "openrouter" "openrouter" "price" "throughput"))
+                  (p-pin (accept-prompt session "some/model" "c" "low" "some/model" "low" "openrouter" "openrouter"
+                                        (jobj "only" #("nebius")) (jobj "only" #("river") "allow_fallbacks" :false)))
                   (req-bal (build-request session p-bal))
                   (req-price (build-request session p-price))
-                  (sub-req (delegation-request p-price "subtask")))
+                  (req-pin (build-request session p-pin))
+                  (sub-req (delegation-request p-price "subtask"))
+                  (sub-pin (delegation-request p-pin "subtask"))
+                  (pin-prov (gethash "provider" req-pin))
+                  (sub-pin-prov (gethash "provider" sub-pin)))
              (check "Balanced omits provider.sort while price and throughput set provider.sort"
                     (and (not (nth-value 1 (gethash "provider" req-bal)))
                          (equal "price" (gethash "sort" (gethash "provider" req-price)))
-                         (equal "throughput" (gethash "sort" (gethash "provider" sub-req))))))
+                         (equal "throughput" (gethash "sort" (gethash "provider" sub-req)))))
+             (check "OpenRouter requests attach session_id for sticky prompt caching on orchestrator and subagents"
+                    (and (equal (session-id session) (gethash "session_id" req-bal))
+                         (equal (session-id session) (gethash "session_id" req-price))
+                         (equal (session-id session) (gethash "session_id" sub-req))))
+             (check "OpenRouter provider.only allowlist pins upstreams and defaults allow_fallbacks to false"
+                    (and (hash-table-p pin-prov)
+                         (equalp #("nebius") (gethash "only" pin-prov))
+                         (eq :false (gethash "allow_fallbacks" pin-prov))
+                         (hash-table-p sub-pin-prov)
+                         (equalp #("river") (gethash "only" sub-pin-prov))
+                         (eq :false (gethash "allow_fallbacks" sub-pin-prov))
+                         (null (openrouter-provider-object (jobj "only" #())))
+                         (null (openrouter-provider-object (jobj "only" "nebius"))))))
         (close-session session)))
     (let ((session (open-session dir)) (model "some/model"))
       (unwind-protect
@@ -495,11 +514,13 @@
         ;; 6. Local HTTP server round-trip through provider-transport inside call-with-file-tools.
         (let* ((http-round 0)
                (captured-bodies '())
+               (captured-headers '())
                (server
                  (start-http-server
                   0
                   (lambda (method path headers body)
-                    (declare (ignore method path headers))
+                    (declare (ignore method path))
+                    (push headers captured-headers)
                     (push (json-decode (sb-ext:octets-to-string body :external-format :utf-8))
                           captured-bodies)
                     (http-response
@@ -527,17 +548,21 @@
                              (provider-transport url "test-key" req emit
                                                  :protocol "=http" :connect-timeout 5 :max-time 30))
                            (jobj "model" "test/with-tools" "stream" :true
+                                 "session_id" "sess-sticky-1"
                                  "messages" (vector (jobj "role" "user" "content" "Read hello.txt")))
                            (lambda (text) (write-string text out)))))
                       (bodies (nreverse captured-bodies))
+                      (hdrs (nreverse captured-headers))
                       (b1 (first bodies))
                       (b2 (second bodies))
                       (b2-msgs (gethash "messages" b2)))
-                 (check "provider-transport sends tools/tool_choice over HTTP and completes native tool round-trip"
+                 (check "provider-transport sends tools/tool_choice and x-session-id over HTTP and completes native tool round-trip"
                         (and (= http-round 2)
                              (equal "Read world." reply)
                              (vectorp (gethash "tools" b1))
                              (equal "auto" (gethash "tool_choice" b1))
+                             (equal "sess-sticky-1" (gethash "session_id" b1))
+                             (equal "sess-sticky-1" (cdr (assoc "x-session-id" (first hdrs) :test #'string-equal)))
                              (equal "tool" (gethash "role" (aref b2-msgs (1- (length b2-msgs)))))
                              (equal "http_tc_1" (gethash "tool_call_id" (aref b2-msgs (1- (length b2-msgs))))))))
             (stop-http-server server)))))))

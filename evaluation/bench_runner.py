@@ -29,6 +29,8 @@ POLYGLOT_SNAPSHOT = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 LOG_TAIL_LIMIT = 65536
 
 AGENT_TIMEOUT_S = 600
+TOTAL_RUN_TIMEOUT_S = 3600
+BUDGET_STOP_ERRORS = ("Issue token budget exhausted", "Observed USD budget reached")
 
 _stop_requested = False
 
@@ -142,12 +144,13 @@ def summarize_events(events: list):
     model_events = [
         e for e in events
         if e.get("kind") in ("model", "decision")
-        and e.get("error") != "Issue token budget exhausted"
+        and e.get("error") not in BUDGET_STOP_ERRORS
     ]
     tool_events = [e for e in events if e.get("kind") == "tool"]
     subagent_events = [
         e for e in events
         if e.get("kind") == "model"
+        and e.get("error") not in BUDGET_STOP_ERRORS
         and str(e.get("worker") or "").startswith("infinity-subagent-")
     ]
     tokens_vals = []
@@ -171,10 +174,10 @@ def summarize_events(events: list):
     }
 
 
-def build_agent_config(agents: dict, token_budget: int = 0) -> dict:
+def build_agent_config(agents: dict, token_budget: int = 0, max_usd: float = 0.0) -> dict:
     orch = (agents or {}).get("orchestrator") or {}
     sub = (agents or {}).get("subagents") or orch
-    return {
+    cfg = {
         "provider": orch.get("provider"),
         "model": orch.get("model"),
         "reasoning": orch.get("reasoning"),
@@ -185,14 +188,33 @@ def build_agent_config(agents: dict, token_budget: int = 0) -> dict:
         "subagent_routing": sub.get("routing") if "routing" in sub else orch.get("routing"),
         "token_budget": int(token_budget) if token_budget and int(token_budget) > 0 else 0,
     }
+    if max_usd and float(max_usd) > 0:
+        cfg["max_usd"] = float(max_usd)
+    return cfg
 
 
-def run_agent_turn(work: Path, prompt: str, agents: dict, token_budget: int = 0):
+def classify_failure_status(error) -> str:
+    text = str(error or "")
+    if "timed out" in text.lower():
+        return "timeout"
+    if any(marker in text for marker in BUDGET_STOP_ERRORS) or "budget" in text.lower():
+        return "budget_reached"
+    return "error"
+
+
+def resolve_total_deadline(options: dict, started_mono: float) -> float:
+    raw = (options or {}).get("max_total_seconds")
+    limit = float(raw) if raw is not None and float(raw) > 0 else float(TOTAL_RUN_TIMEOUT_S)
+    return started_mono + limit
+
+
+def run_agent_turn(work: Path, prompt: str, agents: dict, token_budget: int = 0,
+                   timeout: float = AGENT_TIMEOUT_S, max_usd: float = 0.0):
     hidden = work / ".infinity"
     hidden.mkdir(parents=True, exist_ok=True)
     (hidden / "prompt").write_text(prompt, encoding="utf-8")
     (hidden / "agent-config.json").write_text(
-        json.dumps(build_agent_config(agents, token_budget), indent=2),
+        json.dumps(build_agent_config(agents, token_budget, max_usd=max_usd), indent=2),
         encoding="utf-8",
     )
     started = time.monotonic()
@@ -200,7 +222,7 @@ def run_agent_turn(work: Path, prompt: str, agents: dict, token_budget: int = 0)
         ["sbcl", "--script", str(HERE / "bench-agent.lisp")],
         cwd=work,
         env=os.environ.copy(),
-        timeout=AGENT_TIMEOUT_S,
+        timeout=max(1, int(timeout)),
     )
     elapsed_ms = int(round((time.monotonic() - started) * 1000))
     if code != 0:
@@ -280,12 +302,15 @@ def run_workspace_suite(state: RunState):
     else:
         from tasks import TASKS as tasks, checks
 
-    trials = max(1, min(5, int(state.data.get("options", {}).get("trials") or 1)))
+    options = state.data.get("options") or {}
+    trials = max(1, min(5, int(options.get("trials") or 1)))
+    max_usd = float(options.get("max_usd") or 0)
+    total_deadline = resolve_total_deadline(options, state.started_mono)
     agents = state.data.get("agents") or {}
     task_names = list(tasks)
     total = len(task_names) * trials
     completed = 0
-    state.log(f"{suite}: {len(task_names)} tasks x {trials} trial(s)")
+    state.log(f"{suite}: {len(task_names)} tasks x {trials} trial(s) (total limit {int(total_deadline - state.started_mono)}s)")
     state.set_progress(0, total, f"Starting {suite}…")
 
     for trial in range(1, trials + 1):
@@ -293,8 +318,25 @@ def run_workspace_suite(state: RunState):
             if _stop_requested:
                 raise KeyboardInterrupt("Stopped")
             label = f"{task} (trial {trial}/{trials})" if trials > 1 else task
-            state.set_progress(completed, total, f"Running {label}…")
-            state.log(f"[{completed + 1}/{total}] {label} …")
+            remaining = total_deadline - time.monotonic()
+            if remaining <= 0:
+                item = {
+                    "id": f"{task}-t{trial}" if trials > 1 else task,
+                    "name": task,
+                    "trial": trial,
+                    "status": "skipped",
+                    "passed": False,
+                    "error": "Total run time limit reached",
+                    "duration_ms": 0,
+                }
+                state.data["items"].append(item)
+                completed += 1
+                state.log(f"[{completed}/{total}] {label} -> SKIPPED (total time limit reached)")
+                state.set_progress(completed, total, f"Skipped {label}")
+                continue
+            phase_timeout = min(AGENT_TIMEOUT_S, max(1, int(remaining)))
+            state.set_progress(completed, total, f"Running {label} (rem {int(remaining)}s)…")
+            state.log(f"[{completed + 1}/{total}] {label} (timeout {phase_timeout}s, rem {int(remaining)}s) …")
             prompt, before, expected = tasks[task][:3]
             if suite != "synthetic":
                 prompt = ("Prefer native Common Lisp operations; you may write your own tools. "
@@ -307,7 +349,8 @@ def run_workspace_suite(state: RunState):
                         target = work / rel_path
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(contents.encode("utf-8"))
-                    turn = run_agent_turn(work, prompt, agents, token_budget=0)
+                    turn = run_agent_turn(work, prompt, agents, token_budget=0,
+                                          timeout=phase_timeout, max_usd=max_usd)
                     if suite == "synthetic":
                         actual = {
                             str(p.relative_to(work)): p.read_bytes().decode("utf-8", errors="replace")
@@ -333,11 +376,14 @@ def run_workspace_suite(state: RunState):
                         if actual.get(p) != before.get(p)
                     }
                     passed = all(verified.values())
+                    status = "passed" if passed else (
+                        classify_failure_status(turn["error"]) if turn["error"] else "failed"
+                    )
                     item = {
                         "id": f"{task}-t{trial}" if trials > 1 else task,
                         "name": task,
                         "trial": trial,
-                        "status": "passed" if passed else "failed",
+                        "status": status,
                         "passed": passed,
                         "checks": verified,
                         "unintended": unintended,
@@ -358,7 +404,7 @@ def run_workspace_suite(state: RunState):
                     "id": f"{task}-t{trial}" if trials > 1 else task,
                     "name": task,
                     "trial": trial,
-                    "status": "error",
+                    "status": classify_failure_status(exc),
                     "passed": False,
                     "error": str(exc),
                     "duration_ms": 0,
@@ -394,6 +440,8 @@ def run_swe_bench(state: RunState):
     options = state.data.get("options") or {}
     limit = max(1, min(20, int(options.get("limit") or 5)))
     token_budget = max(0, int(options.get("token_budget") if options.get("token_budget") is not None else 100000))
+    max_usd = float(options.get("max_usd") or 0)
+    total_deadline = resolve_total_deadline(options, state.started_mono)
     agents = state.data.get("agents") or {}
 
     state.set_progress(0, limit, "Checking Docker and SWE-bench dependencies…")
@@ -433,8 +481,30 @@ def run_swe_bench(state: RunState):
         if _stop_requested:
             raise KeyboardInterrupt("Stopped")
         issue_id = row["instance_id"]
-        state.set_progress(idx - 1, limit, f"Running {issue_id} ({idx}/{limit})…")
-        state.log(f"[{idx}/{limit}] {issue_id} …")
+        remaining = total_deadline - time.monotonic()
+        if remaining <= 0:
+            item = {
+                "id": issue_id,
+                "name": issue_id,
+                "repo": row["repo"],
+                "status": "skipped",
+                "passed": False,
+                "has_patch": False,
+                "error": "Total run time limit reached",
+                "duration_ms": 0,
+            }
+            predictions.append({
+                "instance_id": issue_id,
+                "model_patch": "",
+                "model_name_or_path": state.data["id"],
+            })
+            state.data["items"].append(item)
+            state.log(f"[{idx}/{limit}] {issue_id} -> SKIPPED (total time limit reached)")
+            state.set_progress(idx, limit, f"Skipped {idx}/{limit}: {issue_id}")
+            continue
+        phase_timeout = min(AGENT_TIMEOUT_S, max(1, int(remaining)))
+        state.set_progress(idx - 1, limit, f"Running {issue_id} ({idx}/{limit}, rem {int(remaining)}s)…")
+        state.log(f"[{idx}/{limit}] {issue_id} (timeout {phase_timeout}s, rem {int(remaining)}s) …")
 
         bare_repo = repo_cache / row["repo"].replace("/", "__")
         if not bare_repo.exists():
@@ -457,7 +527,8 @@ def run_swe_bench(state: RunState):
                     "commit", "-qm", "base", cwd=work,
                 )
                 base_sha = check_cmd("git", "rev-parse", "HEAD", cwd=work).strip()
-                turn = run_agent_turn(work, row["problem_statement"], agents, token_budget=token_budget)
+                turn = run_agent_turn(work, row["problem_statement"], agents, token_budget=token_budget,
+                                      timeout=phase_timeout, max_usd=max_usd)
                 check_cmd("git", "add", "-A", "--", ".", ":(exclude).infinity", cwd=work)
                 patch = check_cmd(
                     "git", "diff", "--cached", "--binary", base_sha, "--", ".", ":(exclude).infinity", cwd=work
@@ -500,7 +571,7 @@ def run_swe_bench(state: RunState):
                 "id": issue_id,
                 "name": issue_id,
                 "repo": row["repo"],
-                "status": "error",
+                "status": classify_failure_status(exc),
                 "passed": False,
                 "has_patch": False,
                 "error": str(exc),
@@ -595,6 +666,8 @@ def run_polyglot(state: RunState):
     options = state.data.get("options") or {}
     repo_path = Path(str(options.get("repo_path") or "/tmp/polyglot")).expanduser().resolve()
     token_budget = max(0, int(options.get("token_budget") if options.get("token_budget") is not None else 100000))
+    max_usd = float(options.get("max_usd") or 0)
+    total_deadline = resolve_total_deadline(options, state.started_mono)
     agents = state.data.get("agents") or {}
     exercises = ("zipper", "wordy", "zebra-puzzle")
     total = len(exercises)
@@ -623,8 +696,23 @@ def run_polyglot(state: RunState):
         for idx, name in enumerate(exercises, 1):
             if _stop_requested:
                 raise KeyboardInterrupt("Stopped")
-            state.set_progress(idx - 1, total, f"Running {name} ({idx}/{total})…")
-            state.log(f"[{idx}/{total}] {name} …")
+            remaining = total_deadline - time.monotonic()
+            if remaining <= 0:
+                item = {
+                    "id": name,
+                    "name": name,
+                    "status": "skipped",
+                    "passed": False,
+                    "error": "Total run time limit reached",
+                    "duration_ms": 0,
+                }
+                state.data["items"].append(item)
+                state.log(f"[{idx}/{total}] {name} -> SKIPPED (total time limit reached)")
+                state.set_progress(idx, total, f"Skipped {name}")
+                continue
+            phase_timeout = min(AGENT_TIMEOUT_S, max(1, int(remaining)))
+            state.set_progress(idx - 1, total, f"Running {name} ({idx}/{total}, rem {int(remaining)}s)…")
+            state.log(f"[{idx}/{total}] {name} (timeout {phase_timeout}s, rem {int(remaining)}s) …")
             original = source / "python/exercises/practice" / name
             work = temp / f"work-{name}"
             work.mkdir()
@@ -634,7 +722,8 @@ def run_polyglot(state: RunState):
                 p.read_text(encoding="utf-8") for p in sorted((original / ".docs").glob("instructions*.md"))
             )
             try:
-                turn = run_agent_turn(work, prompt, agents, token_budget=token_budget)
+                turn = run_agent_turn(work, prompt, agents, token_budget=token_budget,
+                                      timeout=phase_timeout, max_usd=max_usd)
                 shutil.copy(original / (solution_name[:-3] + "_test.py"), work)
                 tcode, tout, _ = run_child(
                     [
@@ -670,7 +759,7 @@ def run_polyglot(state: RunState):
                 item = {
                     "id": name,
                     "name": name,
-                    "status": "error",
+                    "status": classify_failure_status(exc),
                     "passed": False,
                     "error": str(exc),
                     "duration_ms": 0,

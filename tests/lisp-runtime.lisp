@@ -55,6 +55,23 @@
     (check "lisp eval enforces timeout on runaway infinite loops"
            (and (eq :false (gethash "ok" to))
                 (eq :true (gethash "timed_out" to)))))
+  ;; Replay observed missing-package / UIOP eval failures so fixes remain single-step recoverable.
+  (let ((uiop-pkg-hint (lisp-eval-error-hint
+                        (jobj "ok" :false
+                              "error_type" "SB-INT:SIMPLE-READER-PACKAGE-ERROR"
+                              "error" "Package UIOP does not exist.")))
+        (uiop-fn (lisp-test-call (jobj "op" "eval" "code" "(uiop-read \"missing.json\")")))
+        (inf-pkg (lisp-test-call (jobj "op" "eval" "code" "(infinity:foo)")))
+        (other-pkg (lisp-test-call (jobj "op" "eval" "code" "(no-such-pkg-xyz:foo)"))))
+    (check "lisp eval returns actionable single-step hints for UIOP, INFINITY, and unknown package errors"
+           (and (stringp uiop-pkg-hint)
+                (search "sb-posix:getcwd" uiop-pkg-hint)
+                (eq :false (gethash "ok" uiop-fn))
+                (search "with-open-file" (gethash "hint" uiop-fn))
+                (eq :false (gethash "ok" inf-pkg))
+                (search "CL-USER" (gethash "hint" inf-pkg))
+                (eq :false (gethash "ok" other-pkg))
+                (search "CL-USER" (gethash "hint" other-pkg)))))
   (let* ((log (make-string-output-stream))
          (thread (sb-thread:make-thread (lambda ()
                                           (let ((*error-output* log))

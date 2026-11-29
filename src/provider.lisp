@@ -5,6 +5,26 @@
 (defparameter +openrouter-efforts+ #("none" "minimal" "low" "medium" "high" "xhigh" "max" "ultra"))
 (defparameter +openrouter-routings+ #("price" "throughput"))
 
+(defun openrouter-provider-object (routing)
+  "Normalize OpenRouter routing into a provider request object, or NIL."
+  (cond
+    ((and (stringp routing) (find routing +openrouter-routings+ :test #'equal))
+     (jobj "sort" routing))
+    ((hash-table-p routing)
+     (let ((only (gethash "only" routing))
+           (sort (gethash "sort" routing))
+           (fallbacks (gethash "allow_fallbacks" routing :missing))
+           (obj (jobj)))
+       (when (and (vectorp only) (not (stringp only)) (plusp (length only))
+                  (every (lambda (slug) (and (stringp slug) (plusp (length slug)))) only))
+         (setf (gethash "only" obj) only
+               (gethash "allow_fallbacks" obj)
+               (if (member fallbacks '(:true :false)) fallbacks :false)))
+       (when (and (stringp sort) (find sort +openrouter-routings+ :test #'equal))
+         (setf (gethash "sort" obj) sort))
+       (when (plusp (hash-table-count obj))
+         obj)))))
+
 (defun dotenv-settings (path)
   (with-open-file (input path :if-does-not-exist nil :external-format :utf-8)
     (when input
@@ -716,10 +736,13 @@ The owning transport reaps each child in its own cleanup."
                      ;; curl reads both the header and the body from its private config pipe.
                      (handler-case
                          (with-open-stream (input (sb-ext:process-input process))
-                           (format input "header = ~A~%header = ~A~%data-binary = ~A~%"
-                                   (json-encode (concatenate 'string "Authorization: Bearer " key))
-                                   (json-encode "Content-Type: application/json")
-                                   (json-encode (json-encode request))))
+                           (let ((sid (and (hash-table-p request) (gethash "session_id" request))))
+                             (format input "header = ~A~%header = ~A~%~@[header = ~A~%~]data-binary = ~A~%"
+                                     (json-encode (concatenate 'string "Authorization: Bearer " key))
+                                     (json-encode "Content-Type: application/json")
+                                     (when (and (stringp sid) (plusp (length sid)))
+                                       (json-encode (concatenate 'string "x-session-id: " sid)))
+                                     (json-encode (json-encode request)))))
                        (error () (openrouter-fail "Could not send the request to curl.")))
                      (handler-case (read-openrouter-response (sb-ext:process-output process) #'emit*)
                        (stream-error () (openrouter-fail "Could not read the OpenRouter stream.")))

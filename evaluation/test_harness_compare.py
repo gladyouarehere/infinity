@@ -5,8 +5,9 @@ import unittest
 from unittest.mock import patch
 
 from harness_compare import (
-    EXTENSION, MODEL, REASONING, SCRIPT, compare_one, observe_turn, reuse_evidence,
-    reuse_turn, split_infinity, summarize,
+    CODE_FIX_INVOICE_PY, EXTENSION, MODEL, REASONING, SCRIPT, compare_one, observe_turn,
+    prepare_harness_work, reuse_evidence, reuse_turn, seed, split_infinity, summarize,
+    verify_upstreams,
 )
 
 
@@ -97,6 +98,146 @@ class HarnessCompareTests(unittest.TestCase):
             self.assertFalse((work / restart[3]).exists())
         self.assertFalse(result["turns"][0]["checks"]["artifact_persisted"])
         self.assertEqual([t["skipped"] for t in result["turns"]], [None, "Build did not pass", "Build did not pass"])
+        self.assertEqual([t["status"] for t in result["turns"]], ["failed", "skipped", "skipped"])
+
+    def test_prepare_harness_work_isolates_infinity_src_from_omp(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            fake_src = base / "repo"
+            (fake_src / "src").mkdir(parents=True)
+            (fake_src / "src/load.lisp").write_text("; loader\n", encoding="utf-8")
+            for workload in ("log-stats", "reuse", "code-fix"):
+                staging = base / f"staging-{workload}"
+                staging.mkdir()
+                seed(staging, fake_src, workload)
+                omp_work = base / f"omp-{workload}"
+                inf_work = base / f"inf-{workload}"
+                prepare_harness_work(staging, omp_work, "omp", fake_src, workload)
+                prepare_harness_work(staging, inf_work, "infinity", fake_src, workload)
+                self.assertFalse((omp_work / "src").exists(), workload)
+                self.assertEqual((inf_work / "src/load.lisp").exists(), workload == "reuse", workload)
+
+    def test_code_fix_fixture_rejects_starter_and_tampering_and_passes_fixed(self):
+        fixed_invoice = '''def summarize_invoice(items, tax_rate=0.0):
+    by_sku = {}
+    subtotal = 0.0
+    taxable_subtotal = 0.0
+    total_qty = 0
+    for item in items:
+        sku = item["sku"]
+        qty = item["qty"]
+        unit_price = item["unit_price"]
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            raise ValueError("qty must be a positive int")
+        if isinstance(unit_price, bool) or not isinstance(unit_price, (int, float)) or unit_price < 0:
+            raise ValueError("unit_price must be non-negative")
+        line_total = qty * unit_price
+        subtotal += line_total
+        total_qty += qty
+        if not item.get("exempt", False):
+            taxable_subtotal += line_total
+        entry = by_sku.setdefault(sku, {"qty": 0, "subtotal": 0.0})
+        entry["qty"] += qty
+        entry["subtotal"] = round(entry["subtotal"] + line_total, 2)
+    discount_rate = 0.10 if total_qty >= 10 else (0.05 if total_qty >= 5 else 0.0)
+    subtotal = round(subtotal, 2)
+    discount = round(subtotal * discount_rate, 2)
+    tax = round(taxable_subtotal * (1 - discount_rate) * tax_rate, 2)
+    total = round(subtotal - discount + tax, 2)
+    return {"subtotal": subtotal, "discount": discount, "tax": tax, "total": total, "by_sku": by_sku}
+'''
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "work"
+            out = Path(root) / "out"
+            work.mkdir()
+            out.mkdir()
+            turns, expected = seed(work, work, "code-fix")
+            starter = observe_turn(work, out, turns[0], expected)["checks"]
+            self.assertTrue(starter["tests_unchanged"])
+            self.assertFalse(starter["existing_tests_pass"])
+            self.assertFalse(starter["hidden_tests_pass"])
+            (work / "invoice.py").write_text(fixed_invoice, encoding="utf-8")
+            good = observe_turn(work, out, turns[0], expected)["checks"]
+            self.assertTrue(all(good.values()), good)
+            (work / "stray.txt").write_text("oops", encoding="utf-8")
+            self.assertFalse(observe_turn(work, out, turns[0], expected)["checks"]["only_expected_changes"])
+            (work / "stray.txt").unlink()
+            (work / "test_invoice.py").write_text("# tampered\n", encoding="utf-8")
+            self.assertFalse(observe_turn(work, out, turns[0], expected)["checks"]["tests_unchanged"])
+
+    def test_verify_upstreams_checks_controlled_pin_and_api_for_both_harnesses(self):
+        omp_events = [
+            {"type": "message_end", "message": {
+                "role": "assistant", "responseId": "gen-1",
+                "providerPayload": {"type": "openaiCompletions"},
+            }},
+        ]
+        ok = verify_upstreams(
+            omp_events, True, pin_provider="nebius",
+            fetch_generation=lambda gid: "Nebius" if gid == "gen-1" else None,
+            process_state={"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"},
+        )
+        self.assertTrue(ok["routing_verified"])
+        self.assertEqual(ok["unique_upstreams"], ["Nebius"])
+        self.assertEqual(ok["api_mode"], "chat-completions")
+
+        wrong_provider = verify_upstreams(
+            omp_events, True, pin_provider="nebius",
+            fetch_generation=lambda _gid: "River",
+            process_state={"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"},
+        )
+        self.assertFalse(wrong_provider["routing_verified"])
+
+        responses_api_events = [
+            {"type": "message_end", "message": {
+                "role": "assistant", "responseId": "gen-1",
+                "providerPayload": {"type": "openaiResponsesHistory"},
+            }},
+        ]
+        wrong_api = verify_upstreams(
+            responses_api_events, True, pin_provider="nebius",
+            fetch_generation=lambda _gid: "Nebius",
+            process_state={"openrouter_routing": {"only": ["nebius"]}, "openrouter_api": "chat-completions"},
+        )
+        self.assertFalse(wrong_api["routing_verified"])
+
+        inf_events = [
+            {"kind": "model", "upstream_provider": "ModelRun",
+             "provider_routing": {"only": ["modelrun"], "allow_fallbacks": False}},
+            {"kind": "model", "error": "Observed USD budget reached"},
+        ]
+        inf_ok = verify_upstreams(inf_events, False, pin_provider="modelrun")
+        self.assertTrue(inf_ok["routing_verified"])
+        self.assertEqual(inf_ok["unique_upstreams"], ["ModelRun"])
+        self.assertEqual(summarize(inf_events, False)["model_calls"], 1)
+
+    def test_compare_one_reports_budget_status_and_cost_overshoot(self):
+        turn = ("single", "", "stats.json", "logs/app.log")
+        stats = {"a": {"requests": 1, "errors": 0, "max_latency_ms": 5}}
+        events = [
+            {"kind": "ready", "ms": 200},
+            {"kind": "model", "model": MODEL, "provider": "openrouter", "reasoning": {"effort": REASONING},
+             "upstream_provider": "Nebius", "usage": {"prompt_tokens": 100, "completion_tokens": 10,
+             "total_tokens": 110, "cost": 0.015, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+             "completion_tokens_details": {"reasoning_tokens": 0}}},
+            {"kind": "model", "error": "Observed USD budget reached"},
+            {"kind": "outcome", "ms": 1200, "pid": 42,
+             "event": {"event": "task.status", "status": "failed", "error": "Observed USD budget reached"}},
+        ]
+        with tempfile.TemporaryDirectory() as root, patch(
+            "harness_compare.invoke_infinity",
+            return_value=([events], {"exit": 0, "error": "Infinity observed cost limit reached",
+                                     "seconds": 1.2, "startup_seconds": 0.2, "timed_out": False,
+                                     "budget_reached": True}),
+        ):
+            work = Path(root)
+            result = compare_one("infinity", work, work / "out", [turn], {"stats.json": stats},
+                                 10, None, max_cost=0.01)
+        self.assertEqual(result["status"], "budget_reached")
+        self.assertEqual(result["turns"][0]["status"], "budget_reached")
+        self.assertAlmostEqual(result["observed_usd"], 0.015)
+        self.assertAlmostEqual(result["cost_overshoot_usd"], 0.005)
+        self.assertAlmostEqual(result["turns"][0]["seconds"], 1.0)
 
 
 if __name__ == "__main__":

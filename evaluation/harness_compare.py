@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare installed Oh My Pi and local Infinity on the same log fixtures."""
+"""Compare installed Oh My Pi and local Infinity on matched workloads."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -11,16 +11,22 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
-from bench_runner import HERE, ROOT, atomic_write_json, build_agent_config, run_child
-from lisp_first_eval import BENCHMARK_CASES, _setup_log_stats, _setup_log_stats_goal_only_turn2, load_openrouter_key
+from bench_runner import BUDGET_STOP_ERRORS, HERE, ROOT, atomic_write_json, build_agent_config, run_child
+from lisp_first_eval import BENCHMARK_CASES, _setup_log_stats_goal_only_turn2, load_openrouter_key
 
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
 REASONING = "max"
-OMP_MAX_COST = 0.01
+DEFAULT_MAX_COST = 0.05
+OMP_MAX_COST = DEFAULT_MAX_COST
 TIMEOUT = 120
+MAX_TIMEOUT = 300
 PRIOR_PROMPT = BENCHMARK_CASES["log-stats-native"]["turns"][0]["prompt"]
 SCRIPT = "log-stats"
 EXTENSION = "src/extensions/log-stats.lisp"
@@ -37,6 +43,189 @@ REUSE_PROMPT = (
     '("requests", "errors", "max_latency_ms" per service). Invoke the saved capability; do not '
     "rewrite, replace, or reimplement it. Verify the JSON once. Do not inspect outside the workspace."
 )
+CODE_FIX_PROMPT = (
+    "Fix the bugs in invoice.py so the existing test suite in test_invoice.py passes. "
+    "Do not modify test_invoice.py, add external dependencies, or inspect outside the workspace. "
+    "Run the test suite once to verify your fix."
+)
+
+APP_LOG_LINES = (
+    "2026-11-29T01:00:01Z INFO auth 42",
+    "2026-11-29T01:00:02Z ERROR auth 185",
+    "2026-11-29T01:00:03Z INFO billing 310",
+    "2026-11-29T01:00:04Z WARN billing 95",
+    "2026-11-29T01:00:05Z ERROR billing 420",
+    "2026-11-29T01:00:06Z INFO auth 60",
+    "2026-11-29T01:00:07Z ERROR search 250",
+)
+APP_LOG_EXPECTED = {
+    "auth": {"requests": 3, "errors": 1, "max_latency_ms": 185},
+    "billing": {"requests": 3, "errors": 1, "max_latency_ms": 420},
+    "search": {"requests": 1, "errors": 1, "max_latency_ms": 250},
+}
+
+CODE_FIX_INVOICE_PY = '''"""Small order invoice summarizer with intentional bugs for benchmark testing."""
+
+
+def summarize_invoice(items, tax_rate=0.0):
+    """Summarize order line items into subtotal, volume discount, tax, total, and per-SKU totals.
+
+    Each item is a dict with keys:
+      - sku (str)
+      - qty (int, must be > 0)
+      - unit_price (int or float, must be >= 0)
+      - exempt (optional bool, default False)
+
+    Rules:
+      - Raise ValueError if qty is not a positive integer (bools rejected) or unit_price < 0.
+      - Merge duplicate SKUs in by_sku: {sku: {"qty": int, "subtotal": float}}.
+      - Volume discount on subtotal based on total quantity across all items:
+          >= 10 units -> 10%
+          >= 5 units  -> 5%
+          otherwise   -> 0%
+      - Tax applies only to non-exempt items after the proportional volume discount:
+          tax = round(taxable_subtotal * (1 - discount_rate) * tax_rate, 2)
+      - Round subtotal, discount, tax, and total to 2 decimal places, with
+        total = round(subtotal - discount + tax, 2).
+    """
+    by_sku = {}
+    subtotal = 0.0
+    taxable_subtotal = 0.0
+    total_qty = 0
+
+    for item in items:
+        sku = item["sku"]
+        qty = item["qty"]
+        unit_price = item["unit_price"]
+        line_total = qty * unit_price
+        subtotal += line_total
+        total_qty += qty
+        if not item.get("exempt", False):
+            taxable_subtotal += line_total
+        # Bug: overwrites instead of aggregating duplicate SKUs.
+        by_sku[sku] = {"qty": qty, "subtotal": round(line_total, 2)}
+
+    # Bug: strict > misses the 5- and 10-unit tier boundaries.
+    if total_qty > 10:
+        discount_rate = 0.10
+    elif total_qty > 5:
+        discount_rate = 0.05
+    else:
+        discount_rate = 0.0
+
+    subtotal = round(subtotal, 2)
+    discount = round(subtotal * discount_rate, 2)
+    # Bug: taxes full subtotal before discount and ignores tax-exempt items.
+    tax = round(subtotal * tax_rate, 2)
+    total = round(subtotal - discount + tax, 2)
+    return {
+        "subtotal": subtotal,
+        "discount": discount,
+        "tax": tax,
+        "total": total,
+        "by_sku": by_sku,
+    }
+'''
+
+CODE_FIX_TEST_PY = '''import unittest
+
+from invoice import summarize_invoice
+
+
+class InvoiceTests(unittest.TestCase):
+    def test_basic_no_discount(self):
+        result = summarize_invoice(
+            [{"sku": "A", "qty": 2, "unit_price": 12.50}],
+            tax_rate=0.10,
+        )
+        self.assertEqual(result["subtotal"], 25.0)
+        self.assertEqual(result["discount"], 0.0)
+        self.assertEqual(result["tax"], 2.5)
+        self.assertEqual(result["total"], 27.5)
+        self.assertEqual(result["by_sku"], {"A": {"qty": 2, "subtotal": 25.0}})
+
+    def test_volume_discount_boundaries(self):
+        five = summarize_invoice([{"sku": "B", "qty": 5, "unit_price": 20.0}], tax_rate=0.0)
+        self.assertEqual(five["discount"], 5.0)
+        self.assertEqual(five["total"], 95.0)
+
+        ten = summarize_invoice([{"sku": "B", "qty": 10, "unit_price": 20.0}], tax_rate=0.0)
+        self.assertEqual(ten["discount"], 20.0)
+        self.assertEqual(ten["total"], 180.0)
+
+    def test_duplicate_skus_merge(self):
+        result = summarize_invoice(
+            [
+                {"sku": "PEN", "qty": 3, "unit_price": 2.0},
+                {"sku": "PEN", "qty": 2, "unit_price": 2.0},
+            ],
+            tax_rate=0.0,
+        )
+        self.assertEqual(result["by_sku"], {"PEN": {"qty": 5, "subtotal": 10.0}})
+        self.assertEqual(result["discount"], 0.5)
+        self.assertEqual(result["total"], 9.5)
+
+    def test_tax_after_discount_excludes_exempt_items(self):
+        result = summarize_invoice(
+            [
+                {"sku": "BOOK", "qty": 5, "unit_price": 10.0, "exempt": True},
+                {"sku": "LAMP", "qty": 5, "unit_price": 20.0, "exempt": False},
+            ],
+            tax_rate=0.10,
+        )
+        # total_qty=10 -> 10% discount; taxable_subtotal=100 -> discounted=90 -> tax=9.0
+        self.assertEqual(result["subtotal"], 150.0)
+        self.assertEqual(result["discount"], 15.0)
+        self.assertEqual(result["tax"], 9.0)
+        self.assertEqual(result["total"], 144.0)
+
+    def test_invalid_inputs_raise_value_error(self):
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": 0, "unit_price": 5.0}])
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": -2, "unit_price": 5.0}])
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": 1, "unit_price": -0.01}])
+        with self.assertRaises(ValueError):
+            summarize_invoice([{"sku": "X", "qty": True, "unit_price": 5.0}])
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+CODE_FIX_HIDDEN_CHECK = '''
+from invoice import summarize_invoice
+
+# Empty order
+empty = summarize_invoice([], tax_rate=0.2)
+assert empty == {"subtotal": 0.0, "discount": 0.0, "tax": 0.0, "total": 0.0, "by_sku": {}}, empty
+
+# Zero unit_price is valid; duplicate SKUs with different prices accumulate cleanly
+mixed = summarize_invoice(
+    [
+        {"sku": "FREE", "qty": 4, "unit_price": 0.0, "exempt": True},
+        {"sku": "ITEM", "qty": 3, "unit_price": 10.0},
+        {"sku": "ITEM", "qty": 3, "unit_price": 12.0},
+    ],
+    tax_rate=0.08,
+)
+# total_qty=10 -> 10% discount; subtotal=66.0; discount=6.6; taxable=66*0.9*0.08=4.752 -> 4.75; total=64.15
+assert mixed["subtotal"] == 66.0, mixed
+assert mixed["discount"] == 6.6, mixed
+assert mixed["tax"] == 4.75, mixed
+assert mixed["total"] == 64.15, mixed
+assert mixed["by_sku"]["ITEM"] == {"qty": 6, "subtotal": 66.0}, mixed
+assert mixed["by_sku"]["FREE"] == {"qty": 4, "subtotal": 0.0}, mixed
+
+# Non-integer float qty must raise ValueError
+try:
+    summarize_invoice([{"sku": "BAD", "qty": 1.5, "unit_price": 10.0}])
+except ValueError:
+    pass
+else:
+    raise AssertionError("Float qty should raise ValueError")
+'''
 
 
 def reuse_turn(name, input_path):
@@ -44,15 +233,32 @@ def reuse_turn(name, input_path):
     return name, REUSE_PROMPT.format(input=input_path, output=output), output, input_path
 
 
+def normalize_provider_slug(name):
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def emit_progress(enabled, message):
+    if enabled:
+        print(message, file=sys.stderr, flush=True)
+
+
 def seed(work, source, workload):
-    expected = {"stats.json": _setup_log_stats(work)["expected"]}
-    if source != ROOT:
-        core = work / "src"
-        for path in core.glob("*.lisp"):
-            path.unlink()
-        for path in sorted((source / "src").glob("*.lisp")):
-            if path.is_file() and not path.is_symlink():
-                shutil.copy2(path, core / path.name)
+    """Seed ONLY task fixtures into WORK (never Infinity's src/ for unrelated harnesses)."""
+    del source  # Infinity's core src/ is staged per-harness only when needed (reuse).
+    if workload == "code-fix":
+        (work / "invoice.py").write_text(CODE_FIX_INVOICE_PY, encoding="utf-8")
+        (work / "test_invoice.py").write_text(CODE_FIX_TEST_PY, encoding="utf-8")
+        test_hash = hashlib.sha256(CODE_FIX_TEST_PY.encode("utf-8")).hexdigest()
+        return [("single", CODE_FIX_PROMPT, "invoice.py", "test_invoice.py")], {
+            "__workload__": "code-fix",
+            "test_sha256": test_hash,
+        }
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "app.log").write_text("\n".join(APP_LOG_LINES) + "\n", encoding="utf-8")
+    expected = {"stats.json": APP_LOG_EXPECTED}
     if workload == "log-stats":
         return [("single", PRIOR_PROMPT, "stats.json", "logs/app.log")], expected
     later = {}
@@ -67,6 +273,18 @@ def seed(work, source, workload):
         reuse_turn("warm", "logs/day2.log"),
         reuse_turn("restart", "logs/restart.log"),
     ], expected
+
+
+def prepare_harness_work(staging, work, harness, source, workload):
+    shutil.copytree(staging, work)
+    # Only Infinity's reuse workload needs a disposable copy of src/ to activate src/extensions/*.lisp.
+    # OMP never receives Infinity's Lisp core files as distractors.
+    if harness == "infinity" and workload == "reuse":
+        core = work / "src"
+        core.mkdir(exist_ok=True)
+        for path in sorted((source / "src").glob("*.lisp")):
+            if path.is_file() and not path.is_symlink():
+                shutil.copy2(path, core / path.name)
 
 
 def seed_restart(work):
@@ -116,7 +334,57 @@ def artifact(work):
     return result
 
 
+def observe_code_fix(work, directory, expected):
+    path = directory / "single"
+    path.mkdir(exist_ok=True)
+    invoice_bytes = read_output(work, "invoice.py", 131072)
+    test_bytes = read_output(work, "test_invoice.py", 131072)
+    if invoice_bytes is not None:
+        (path / "invoice.py").write_bytes(invoice_bytes)
+    tests_unchanged = (
+        test_bytes is not None
+        and hashlib.sha256(test_bytes).hexdigest() == expected["test_sha256"]
+    )
+    extra_files = []
+    for item in work.rglob("*"):
+        if not item.is_file() and not item.is_symlink():
+            continue
+        rel = item.relative_to(work)
+        if any(part in (".infinity", "__pycache__") for part in rel.parts):
+            continue
+        if rel.as_posix() not in ("invoice.py", "test_invoice.py"):
+            extra_files.append(rel.as_posix())
+    existing_pass = False
+    hidden_pass = False
+    if invoice_bytes is not None and tests_unchanged:
+        try:
+            code, _, _ = run_child(
+                [sys.executable, "-B", "-m", "unittest", "test_invoice.py"],
+                cwd=work, timeout=15,
+            )
+            existing_pass = code == 0
+        except (TimeoutError, OSError):
+            existing_pass = False
+        try:
+            code, _, _ = run_child(
+                [sys.executable, "-B", "-c", CODE_FIX_HIDDEN_CHECK],
+                cwd=work, timeout=15,
+            )
+            hidden_pass = code == 0
+        except (TimeoutError, OSError):
+            hidden_pass = False
+    checks = {
+        "tests_unchanged": tests_unchanged,
+        "existing_tests_pass": existing_pass,
+        "hidden_tests_pass": hidden_pass,
+        "only_expected_changes": not extra_files,
+    }
+    return {"checks": checks, "artifact_before": None, "artifact_after": {}}
+
+
 def observe_turn(work, directory, turn, expected, before=None):
+    if expected.get("__workload__") == "code-fix":
+        return observe_code_fix(work, directory, expected)
     name, _, output, _ = turn
     path = directory / name
     path.mkdir(exist_ok=True)
@@ -228,7 +496,7 @@ def summarize(events, omp):
         tool_errors = sum(e.get("isError") is True for e in ended)
     else:
         models = [e for e in events if e.get("kind") in ("model", "decision")
-                  and e.get("error") != "Issue token budget exhausted"]
+                  and e.get("error") not in BUDGET_STOP_ERRORS]
         tools = [e for e in events if e.get("kind") == "tool"]
         ended = tools
         tool_errors = sum(e.get("status") == "error" for e in tools)
@@ -243,10 +511,95 @@ def summarize(events, omp):
         values = [report[key] for report in fields if report[key] is not None]
         coverage[key] = len(values)
         metrics[key] = sum(values) if values and len(values) == len(models) else None
+    observed_usd = sum(report["usd"] for report in fields if report["usd"] is not None)
     return {
         "model_calls": len(models), "tool_calls": len(tools), "tool_errors": tool_errors,
         "tool_results": len(ended), "usage_reports": len(reports), "metric_reports": coverage,
+        "observed_usd": round(observed_usd, 8) if any(r["usd"] is not None for r in fields) else None,
         **metrics,
+    }
+
+
+def fetch_openrouter_generation_provider(gen_id, api_key, cache=None):
+    """Query OpenRouter's generation endpoint to identify the actual upstream provider."""
+    if not isinstance(gen_id, str) or not gen_id or not api_key:
+        return None
+    if cache is not None and gen_id in cache:
+        return cache[gen_id]
+    url = "https://openrouter.ai/api/v1/generation?" + urllib.parse.urlencode({"id": gen_id})
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
+    provider_name = None
+    for delay in (1.0, 2.0, 3.0, 4.0, 0.0):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = body.get("data") if isinstance(body, dict) else None
+            if isinstance(data, dict):
+                name = data.get("provider_name")
+                if not (isinstance(name, str) and name):
+                    responses = data.get("provider_responses")
+                    if isinstance(responses, list) and responses and isinstance(responses[-1], dict):
+                        name = responses[-1].get("provider_name")
+                if isinstance(name, str) and name:
+                    provider_name = name
+                    break
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            pass
+        if delay:
+            time.sleep(delay)
+    if cache is not None:
+        cache[gen_id] = provider_name
+    return provider_name
+
+
+def verify_upstreams(events, omp, pin_provider=None, api_key=None, fetch_generation=None,
+                     generation_cache=None, process_state=None):
+    """Collect observed OpenRouter upstreams and verify pinning when requested."""
+    upstreams = []
+    api_chat_completions = True
+    request_routing_ok = True
+    if omp:
+        models = omp_messages(events)
+        fetcher = fetch_generation or (
+            lambda gid: fetch_openrouter_generation_provider(gid, api_key, cache=generation_cache)
+        )
+        for msg in models:
+            payload = msg.get("providerPayload")
+            if isinstance(payload, dict) and payload.get("type") == "openaiResponsesHistory":
+                api_chat_completions = False
+            gid = msg.get("responseId")
+            upstreams.append(fetcher(gid) if (gid and (pin_provider or api_key or fetch_generation)) else None)
+        if pin_provider:
+            routing_cfg = (process_state or {}).get("openrouter_routing")
+            request_routing_ok = (
+                routing_cfg == {"only": [pin_provider]}
+                and (process_state or {}).get("openrouter_api") == "chat-completions"
+                and api_chat_completions
+            )
+    else:
+        models = [e for e in events if e.get("kind") == "model" and e.get("error") not in BUDGET_STOP_ERRORS]
+        expected_routing = {"only": [pin_provider], "allow_fallbacks": False} if pin_provider else None
+        for ev in models:
+            upstreams.append(ev.get("upstream_provider"))
+            if expected_routing is not None and ev.get("provider_routing") != expected_routing:
+                request_routing_ok = False
+    unique = []
+    for name in upstreams:
+        if isinstance(name, str) and name and name not in unique:
+            unique.append(name)
+    routing_verified = None
+    if pin_provider:
+        target = normalize_provider_slug(pin_provider)
+        routing_verified = bool(
+            request_routing_ok
+            and upstreams
+            and all(isinstance(u, str) and normalize_provider_slug(u) == target for u in upstreams)
+        )
+    return {
+        "observed_upstreams": upstreams,
+        "unique_upstreams": unique,
+        "routing_verified": routing_verified,
+        "api_mode": ("chat-completions" if api_chat_completions else "responses") if omp else "chat-completions",
     }
 
 
@@ -293,13 +646,15 @@ def reuse_evidence(events, turn, fingerprints, omp):
     return {"status": "not_observed"}
 
 
-def invoke_infinity(work, directory, turns, timeout, observe):
+def invoke_infinity(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX_COST,
+                    pin_provider=None, source=None, progress_cb=None, total_deadline=None):
     hidden = work / ".infinity"
     hidden.mkdir(exist_ok=True)
     (hidden / "prompt").write_text(turns[0][1], encoding="utf-8")
-    config = build_agent_config({"orchestrator": {
-        "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
-    }})
+    orch = {"provider": "openrouter", "model": MODEL, "reasoning": REASONING}
+    if pin_provider:
+        orch["routing"] = {"only": [pin_provider], "allow_fallbacks": False}
+    config = build_agent_config({"orchestrator": orch}, max_usd=max_cost)
     config["trace_tool_arguments"] = True
     gate = hidden / "continue"
     if len(turns) == 2:
@@ -309,20 +664,51 @@ def invoke_infinity(work, directory, turns, timeout, observe):
     trace.unlink(missing_ok=True)
     stdout, stderr = directory / "stdout", directory / "stderr"
     started = time.monotonic()
+    startup_seconds = None
+    seen_events = 0
+    observed_cost = 0.0
     code, error, boundary = None, None, False
+    budget_reached = False
     command = ["sh", "-c", 'out=$1; err=$2; shift 2; exec "$@" > "$out" 2> "$err"',
                "trace", str(stdout), str(stderr), "sbcl", "--script", str(HERE / "bench-agent.lisp")]
+    env = {**os.environ, "INFINITY_PROVIDER": "openrouter"}
+    if source and not (work / "src/load.lisp").is_file():
+        env["INFINITY_SOURCE_ROOT"] = str(source)
     with ThreadPoolExecutor(max_workers=1) as executor:
-        child = executor.submit(run_child, command, cwd=work, timeout=timeout,
-                                env={**os.environ, "INFINITY_PROVIDER": "openrouter"})
-        if len(turns) == 2:
-            while not child.done():
-                groups = split_infinity(read_events(trace))
+        child = executor.submit(run_child, command, cwd=work, timeout=timeout, env=env)
+        while not child.done():
+            events = read_events(trace)
+            if len(events) > seen_events:
+                for ev in events[seen_events:]:
+                    kind = ev.get("kind")
+                    if kind == "ready" and startup_seconds is None:
+                        startup_seconds = time.monotonic() - started
+                        if progress_cb:
+                            progress_cb("ready", f"boot {startup_seconds:.2f}s", total_deadline)
+                    elif kind == "model":
+                        usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+                        c = number(usage.get("cost"))
+                        if c is not None:
+                            observed_cost += c
+                        if ev.get("error") == "Observed USD budget reached":
+                            budget_reached = True
+                        if progress_cb:
+                            up = ev.get("upstream_provider") or "?"
+                            ms = number(ev.get("ms")) or 0
+                            progress_cb("model", f"{up} {ms / 1000:.2f}s ${observed_cost:.4f}", total_deadline)
+                    elif kind == "tool" and progress_cb:
+                        progress_cb("tool", f"{ev.get('status')}", total_deadline)
+                seen_events = len(events)
+            if len(turns) == 2 and not boundary:
+                groups = split_infinity(events)
                 if groups and groups[0][-1].get("kind") == "outcome":
-                    atomic_write_json(gate, {"run": observe(0, groups[0])})
+                    can_run = observe(0, groups[0])
+                    if max_cost and observed_cost >= max_cost:
+                        can_run = False
+                        budget_reached = True
+                    atomic_write_json(gate, {"run": can_run})
                     boundary = True
-                    break
-                time.sleep(0.05)
+            time.sleep(0.05)
         try:
             code, _, _ = child.result()
         except (TimeoutError, OSError) as exc:
@@ -330,27 +716,47 @@ def invoke_infinity(work, directory, turns, timeout, observe):
     elapsed = time.monotonic() - started
     if trace.is_file():
         shutil.copy2(trace, directory / "raw.jsonl")
-    groups = split_infinity(read_events(trace))
+    all_events = read_events(trace)
+    groups = split_infinity(all_events)
+    if any(e.get("error") == "Observed USD budget reached" for e in all_events):
+        budget_reached = True
+    if any(
+        e.get("kind") == "outcome"
+        and "Observed USD budget reached" in str((e.get("event") or {}).get("error") or "")
+        for e in all_events
+    ):
+        budget_reached = True
     if len(turns) == 2 and not boundary and error is None:
         error = "Did not capture the build/warm boundary"
+    if budget_reached and error is None:
+        error = "Infinity observed cost limit reached"
     if code not in (0, None):
         error = f"Infinity exited {code} (see stderr)"
-    return groups, {"exit": code, "error": error, "seconds": elapsed,
-                    "timed_out": isinstance(child.exception(), TimeoutError),
-                    "warm_boundary_observed": boundary if len(turns) == 2 else None}
+    return groups, {
+        "exit": code, "error": error, "seconds": elapsed,
+        "startup_seconds": startup_seconds,
+        "timed_out": isinstance(child.exception(), TimeoutError),
+        "budget_reached": budget_reached,
+        "warm_boundary_observed": boundary if len(turns) == 2 else None,
+    }
 
 
-def invoke_omp(work, directory, turns, timeout, observe):
+def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX_COST,
+               mode="everyday", pin_provider=None, progress_cb=None, total_deadline=None):
+    model_arg = f"openrouter/{MODEL}@{pin_provider}" if (mode == "controlled" and pin_provider) else f"openrouter/{MODEL}"
     command = ["omp", "--mode", "rpc", "--no-ui", "--no-session", "--no-prewalk", "--offline",
-               "--auto-approve", "--model", f"openrouter/{MODEL}", "--thinking", REASONING,
-               "--max-time", str(timeout), "--max-cost", str(OMP_MAX_COST)]
+               "--auto-approve", "--model", model_arg, "--thinking", REASONING,
+               "--max-time", str(timeout), "--max-cost", str(max_cost)]
     started = time.monotonic()
+    startup_seconds = None
     groups, durations = [], []
-    code, error, timed_out, state, pid = None, None, False, {}, None
+    code, error, timed_out, budget_reached, state, pid = None, None, False, False, {}, None
     with (directory / "raw.jsonl").open("wb") as trace, (directory / "stderr").open("wb") as err:
         try:
             with selectors.DefaultSelector() as selector:
                 env = {**os.environ, "OPENROUTER_API_KEY": load_openrouter_key()}
+                if mode == "controlled":
+                    env["PI_OPENROUTER_RESPONSES"] = "0"
                 proc = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=err, start_new_session=True)
                 pid = proc.pid
@@ -393,23 +799,41 @@ def invoke_omp(work, directory, turns, timeout, observe):
                                 raise RuntimeError(event.get("error") or "OMP get_state failed")
                             info = event.get("data") or {}
                             model = info.get("model") or {}
-                            state = {"thinking": info.get("thinkingLevel"), "model": model.get("id"),
-                                     "provider": model.get("provider")}
+                            compat = model.get("compat") or {}
+                            state = {
+                                "thinking": info.get("thinkingLevel"),
+                                "model": model.get("id"),
+                                "provider": model.get("provider"),
+                                "openrouter_routing": compat.get("openRouterRouting"),
+                                "openrouter_api": "chat-completions" if mode == "controlled" else "responses",
+                            }
+                            startup_seconds = time.monotonic() - started
+                            if progress_cb:
+                                progress_cb("ready", f"boot {startup_seconds:.2f}s", total_deadline)
                             break
-                    if state != {"thinking": REASONING, "model": MODEL, "provider": "openrouter"}:
+                    if (state.get("thinking"), state.get("model"), state.get("provider")) != (
+                        REASONING, MODEL, "openrouter"
+                    ):
                         raise RuntimeError("OMP did not confirm the requested model/provider and max effort")
-                    cost = 0
+                    if mode == "controlled" and pin_provider and state.get("openrouter_routing") != {"only": [pin_provider]}:
+                        raise RuntimeError(
+                            f"OMP did not confirm openRouterRouting allowlist for {pin_provider!r}: "
+                            f"{state.get('openrouter_routing')!r}"
+                        )
+                    cost = 0.0
                     charged = set()
                     for index, (name, prompt, _, _) in enumerate(turns):
                         events = []
                         groups.append(events)
-                        turn_started = started if not index else time.monotonic()
+                        turn_started = time.monotonic()
                         send("prompt", name, message=prompt)
                         while (event := next_event()) is not None:
                             events.append(event)
                             if event.get("type") == "response" and event.get("id") == name:
                                 if not event.get("success"):
                                     raise RuntimeError(event.get("error") or "OMP prompt failed")
+                            if event.get("type") == "tool_execution_start" and progress_cb:
+                                progress_cb("tool", str(event.get("toolName") or "tool"), total_deadline)
                             if event.get("type") == "message_end":
                                 m = event.get("message") or {}
                                 response = m.get("responseId")
@@ -419,7 +843,11 @@ def invoke_omp(work, directory, turns, timeout, observe):
                                         cost += spent
                                         if response:
                                             charged.add(response)
-                                    if cost >= OMP_MAX_COST and m.get("stopReason") != "stop":
+                                    if progress_cb:
+                                        dur = number(m.get("duration")) or 0
+                                        progress_cb("model", f"{dur / 1000:.2f}s ${cost:.4f}", total_deadline)
+                                    if max_cost and cost >= max_cost and m.get("stopReason") != "stop":
+                                        budget_reached = True
                                         raise RuntimeError("OMP observed cost limit reached")
                             if event.get("type") == "agent_end" and event.get("isTerminal", True):
                                 break
@@ -428,7 +856,8 @@ def invoke_omp(work, directory, turns, timeout, observe):
                             raise RuntimeError("OMP ended before a turn completed")
                         if not observe(index, events):
                             break
-                        if cost >= OMP_MAX_COST and index + 1 < len(turns):
+                        if max_cost and cost >= max_cost and index + 1 < len(turns):
+                            budget_reached = True
                             raise RuntimeError("OMP observed cost limit reached before follow-up")
                     proc.stdin.close()
                     while next_event() is not None:
@@ -449,16 +878,38 @@ def invoke_omp(work, directory, turns, timeout, observe):
             error, timed_out = str(exc), True
         except (OSError, RuntimeError, ValueError) as exc:
             error = str(exc)
-    return groups, {"exit": code, "error": error, "seconds": time.monotonic() - started,
-                    "timed_out": timed_out, "state": state, "pid": pid, "turn_seconds": durations}
+    return groups, {
+        "exit": code, "error": error, "seconds": time.monotonic() - started,
+        "startup_seconds": startup_seconds,
+        "timed_out": timed_out, "budget_reached": budget_reached,
+        "state": state, "pid": pid, "turn_seconds": durations,
+    }
 
 
-def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
-    directory.mkdir()
+def classify_turn_status(checks, process, skipped, model_error):
+    if skipped:
+        return "skipped"
+    if process.get("timed_out"):
+        return "timeout"
+    if process.get("budget_reached") or any(m in str(model_error or "") for m in BUDGET_STOP_ERRORS):
+        return "budget_reached"
+    if checks and all(checks.values()) and not process.get("error"):
+        return "passed"
+    return "failed"
+
+
+def compare_one(harness, work, directory, turns, expected, timeout, warm_input, *,
+                max_cost=DEFAULT_MAX_COST, mode="everyday", pin_provider=None,
+                source=None, total_deadline=None, progress_prefix="", quiet=True,
+                fetch_generation=None, api_key=None):
+    directory.mkdir(parents=True, exist_ok=True)
     results, runs = [], []
     omp = harness == "omp"
     invoke = invoke_omp if omp else invoke_infinity
     batches = (turns[:2], turns[2:]) if len(turns) == 3 else (turns,)
+    generation_cache = {}
+    max_process_usd = 0.0
+
     for batch in batches:
         skipped = None
         before = None
@@ -469,13 +920,20 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
                 skipped = "Build did not pass"
             elif artifact(work) != before:
                 skipped = "Build artifact changed before restart"
+        batch_timeout = timeout
+        if skipped is None and total_deadline is not None:
+            rem = total_deadline - time.monotonic()
+            if rem <= 1.0:
+                skipped = "Total run time limit reached"
+            else:
+                batch_timeout = min(timeout, max(1, int(rem)))
         if before is not None and skipped is None:
             seed_restart(work)
             journal = work / ".infinity/journal.jsonl"
             if not omp and journal.is_file():
                 shutil.move(journal, directory / "warm-journal.jsonl")
         scope = directory / batch[0][0]
-        scope.mkdir()
+        scope.mkdir(exist_ok=True)
         snapshots = {}
 
         def observe(index, events):
@@ -487,11 +945,34 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
                 (work / batch[1][3]).write_bytes(warm_input)
             return ready
 
+        def progress_cb(event_kind, detail, deadline):
+            rem_s = f" | rem {max(0, int(deadline - time.monotonic()))}s" if deadline is not None else ""
+            emit_progress(not quiet, f"[{progress_prefix} | {batch[0][0]}] {event_kind}: {detail}{rem_s}")
+
         groups, process = [], {}
         if skipped is None:
-            groups, process = invoke(work, scope, batch, timeout, observe)
+            emit_progress(not quiet, f"[{progress_prefix} | {batch[0][0]}] start (timeout {batch_timeout}s)")
+            if omp:
+                if getattr(invoke, "__module__", None) == __name__:
+                    groups, process = invoke(
+                        work, scope, batch, batch_timeout, observe,
+                        max_cost=max_cost, mode=mode, pin_provider=pin_provider,
+                        progress_cb=progress_cb, total_deadline=total_deadline,
+                    )
+                else:
+                    groups, process = invoke(work, scope, batch, batch_timeout, observe)
+            else:
+                if getattr(invoke, "__module__", None) == __name__:
+                    groups, process = invoke(
+                        work, scope, batch, batch_timeout, observe,
+                        max_cost=max_cost, pin_provider=pin_provider, source=source,
+                        progress_cb=progress_cb, total_deadline=total_deadline,
+                    )
+                else:
+                    groups, process = invoke(work, scope, batch, batch_timeout, observe)
             runs.append(process)
         prev_ms = 0
+        process_usd = 0.0
         for index, turn in enumerate(batch):
             name, prompt, _, _ = turn
             events = groups[index] if index < len(groups) else []
@@ -500,6 +981,7 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
                 snapshots[index] = observe_turn(work, directory, turn, expected, prereq)
             snapshot = snapshots[index]
             out = directory / name
+            out.mkdir(exist_ok=True)
             (out / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
             (out / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
             if omp:
@@ -515,18 +997,27 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
             else:
                 finished = events[-1] if events and events[-1].get("kind") == "outcome" else {}
                 outcome = finished.get("event") or {}
-                models = [e for e in events if e.get("kind") == "model"]
+                models = [e for e in events if e.get("kind") == "model" and e.get("error") not in BUDGET_STOP_ERRORS]
                 max_verified = bool(models and all(e.get("provider") == "openrouter"
                                     and e.get("model") == MODEL and e.get("reasoning") == {"effort": REASONING}
                                     for e in models))
+                ready_ev = next((e for e in events if e.get("kind") == "ready"), None)
+                start_offset_ms = (ready_ev.get("ms") or 0) if (index == 0 and ready_ev) else prev_ms
                 end_ms = finished.get("at_ms", finished.get("ms"))
-                seconds = (end_ms - prev_ms) / 1000 if end_ms is not None else None
+                seconds = (end_ms - start_offset_ms) / 1000 if end_ms is not None else None
                 prev_ms = end_ms if end_ms is not None else prev_ms
                 pid = finished.get("pid")
                 session_id = outcome.get("session_id")
                 model_error = outcome.get("error")
             checks = snapshot["checks"]
             checks.update(completed=turn_completed(events, omp), max_verified=max_verified)
+            routing_info = verify_upstreams(
+                events, omp, pin_provider=pin_provider if mode == "controlled" else None,
+                api_key=api_key, fetch_generation=fetch_generation,
+                generation_cache=generation_cache, process_state=process.get("state"),
+            )
+            if mode == "controlled" and pin_provider:
+                checks["routing_verified"] = bool(routing_info["routing_verified"])
             evidence = None
             if name in ("warm", "restart"):
                 previous = results[0]
@@ -542,17 +1033,55 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
                 evidence = reuse_evidence(events, turn, snapshot["artifact_before"], omp)
                 if evidence["status"] == "not_observed" and all(checks.values()):
                     evidence["status"] = "inferred_from_exact_output_and_unchanged_artifact"
-            result = {"turn": name, "seconds": seconds, "pid": pid, "session_id": session_id,
-                      "skipped": skipped or (
-                          "Build did not pass" if name == "warm" and not events
-                          and not all(results[0]["checks"].values()) else None),
-                      "error": model_error,
-                      **snapshot, **summarize(events, omp), "reuse_evidence": evidence}
+            turn_skipped = skipped or (
+                "Build did not pass" if name == "warm" and not events
+                and not all(results[0]["checks"].values()) else None
+            )
+            metrics = summarize(events, omp)
+            if metrics.get("observed_usd") is not None:
+                process_usd += metrics["observed_usd"]
+            status = classify_turn_status(checks, process, turn_skipped, model_error)
+            result = {
+                "turn": name, "status": status, "seconds": seconds, "pid": pid, "session_id": session_id,
+                "skipped": turn_skipped, "error": model_error,
+                **snapshot, **metrics, **routing_info, "reuse_evidence": evidence,
+            }
             results.append(result)
             atomic_write_json(out / "summary.json", result)
+            emit_progress(
+                not quiet,
+                f"[{progress_prefix} | {name}] -> {status.upper()} "
+                f"({seconds:.2f}s, mc={metrics['model_calls']}, tc={metrics['tool_calls']}, "
+                f"upstreams={routing_info['unique_upstreams']})"
+                if seconds is not None else
+                f"[{progress_prefix} | {name}] -> {status.upper()} (mc={metrics['model_calls']}, tc={metrics['tool_calls']})",
+            )
+        max_process_usd = max(max_process_usd, process_usd)
+
+    observed_total_usd = sum(t["observed_usd"] for t in results if t.get("observed_usd") is not None)
+    has_any_usd = any(t.get("observed_usd") is not None for t in results)
+    startup_values = [p["startup_seconds"] for p in runs if p.get("startup_seconds") is not None]
+    turn_values = [t["seconds"] for t in results if t.get("seconds") is not None]
+    statuses = [t["status"] for t in results]
+    if any(s == "timeout" for s in statuses):
+        overall_status = "timeout"
+    elif any(s == "budget_reached" for s in statuses):
+        overall_status = "budget_reached"
+    elif statuses and all(s == "passed" for s in statuses):
+        overall_status = "passed"
+    elif statuses and all(s == "skipped" for s in statuses):
+        overall_status = "skipped"
+    else:
+        overall_status = "failed"
     return {
-        "harness": harness, "runs": runs, "turns": results,
+        "harness": harness, "status": overall_status, "runs": runs, "turns": results,
         "seconds": sum(process["seconds"] for process in runs),
+        "startup_seconds": round(sum(startup_values), 4) if startup_values else None,
+        "turn_seconds": round(sum(turn_values), 4) if turn_values else None,
+        "cost_limit_usd": max_cost,
+        "observed_usd": round(observed_total_usd, 8) if has_any_usd else None,
+        "cost_overshoot_usd": round(max(0.0, max_process_usd - max_cost), 8) if (has_any_usd and max_cost) else 0.0,
+        "cost_note": "Observed USD limit stops further requests; an in-flight request can slightly overshoot.",
         "warm_session": "same process and conversation" if len(turns) == 3 else None,
         "restart_session": "new process and conversation in the same workspace" if len(turns) == 3 else None,
         "cost_source": "OMP OpenRouter usage.cost.total (estimates not distinguished in trace)" if omp
@@ -562,14 +1091,29 @@ def compare_one(harness, work, directory, turns, expected, timeout, warm_input):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workload", choices=("log-stats", "reuse"), default="log-stats", nargs="?")
+    parser.add_argument("workload", choices=("log-stats", "reuse", "code-fix"), default="log-stats", nargs="?")
+    parser.add_argument("--mode", choices=("everyday", "controlled"), default="everyday",
+                        help="everyday uses harness defaults; controlled pins API + OpenRouter upstream")
+    parser.add_argument("--pin-provider", help="OpenRouter upstream provider slug (required for --mode controlled)")
+    parser.add_argument("--trials", type=int, default=1, help="number of paired trials (alternating harness order)")
     parser.add_argument("--infinity-only", action="store_true", help="skip OMP for a source ablation")
     parser.add_argument("--source", type=Path, default=ROOT, help="repository snapshot with src/load.lisp")
     parser.add_argument("--output", type=Path, help="new directory for traces and summary")
-    parser.add_argument("--timeout", type=int, default=TIMEOUT, help="per-process deadline, 1–120 seconds")
+    parser.add_argument("--timeout", type=int, default=TIMEOUT, help=f"per-process deadline, 1–{MAX_TIMEOUT} seconds")
+    parser.add_argument("--max-cost", type=float, default=DEFAULT_MAX_COST,
+                        help="symmetric per-process observed USD cap for both harnesses")
+    parser.add_argument("--max-total-seconds", type=int, default=0,
+                        help="overall wall-clock deadline across all trials/phases (0 = auto)")
+    parser.add_argument("--quiet", action="store_true", help="suppress live stderr progress lines")
     args = parser.parse_args()
-    if not 1 <= args.timeout <= TIMEOUT:
-        parser.error("--timeout must be between 1 and 120 seconds")
+    if not 1 <= args.timeout <= MAX_TIMEOUT:
+        parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT} seconds")
+    if args.trials < 1 or args.trials > 10:
+        parser.error("--trials must be between 1 and 10")
+    if args.max_cost <= 0:
+        parser.error("--max-cost must be positive")
+    if args.mode == "controlled" and not args.pin_provider:
+        parser.error("--pin-provider is required when --mode controlled")
     source = args.source.resolve()
     if not regular_in(source, "src/load.lisp"):
         parser.error("--source must contain a regular src/load.lisp")
@@ -579,34 +1123,92 @@ def main():
     else:
         base = ROOT / ".evaluations"
         base.mkdir(exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix=f"harness-compare-{args.workload}-", dir=base))
-    results = []
-    with tempfile.TemporaryDirectory(prefix="harness-work-") as tmp:
-        staging = Path(tmp) / "seed"
-        turns, expected = seed(staging, source, args.workload)
-        warm_input = None
-        if args.workload == "reuse":
-            warm_log = staging / turns[1][3]
-            warm_input = warm_log.read_bytes()
-            warm_log.unlink()
-        for harness in (("infinity",) if args.infinity_only else ("omp", "infinity")):
-            work = Path(tmp) / harness
-            shutil.copytree(staging, work)
-            try:
-                result = compare_one(harness, work, output / harness, turns, expected, args.timeout, warm_input)
-            except OSError as exc:
-                result = {"harness": harness, "error": str(exc)}
-            results.append(result)
-    summary = {"workload": args.workload, "source": str(source), "model": MODEL,
-               "reasoning": REASONING, "timeout_seconds_per_process": args.timeout,
-               "omp_max_usd_per_process": OMP_MAX_COST, "harnesses": results}
-    atomic_write_json(output / "summary.json", summary)
+        output = Path(tempfile.mkdtemp(prefix=f"harness-compare-{args.workload}-{args.mode}-", dir=base))
+
+    total_limit = args.max_total_seconds if args.max_total_seconds > 0 else max(args.timeout * 4 * args.trials, 300)
+    run_started = time.monotonic()
+    total_deadline = run_started + total_limit
+    api_key = None
+    try:
+        api_key = load_openrouter_key()
+    except Exception:
+        api_key = None
+
+    trials_out = []
+    interrupted = False
+
+    def build_summary():
+        # Preserve legacy top-level "harnesses" when trials == 1 while always including full "trials".
+        flat = trials_out[0]["harnesses"] if len(trials_out) == 1 else [
+            h for tr in trials_out for h in tr["harnesses"]
+        ]
+        return {
+            "workload": args.workload, "mode": args.mode, "pin_provider": args.pin_provider,
+            "source": str(source), "model": MODEL, "reasoning": REASONING,
+            "timeout_seconds_per_process": args.timeout,
+            "max_total_seconds": total_limit,
+            "max_usd_per_process": args.max_cost,
+            "omp_max_usd_per_process": args.max_cost,
+            "elapsed_seconds": round(time.monotonic() - run_started, 3),
+            "interrupted": interrupted,
+            "trials": trials_out,
+            "harnesses": flat,
+        }
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="harness-work-") as tmp:
+            staging = Path(tmp) / "seed"
+            staging.mkdir()
+            turns, expected = seed(staging, source, args.workload)
+            warm_input = None
+            if args.workload == "reuse":
+                warm_log = staging / turns[1][3]
+                warm_input = warm_log.read_bytes()
+                warm_log.unlink()
+
+            for trial in range(1, args.trials + 1):
+                if args.infinity_only:
+                    order = ("infinity",)
+                else:
+                    order = ("omp", "infinity") if (trial % 2 == 1) else ("infinity", "omp")
+                trial_dir = output if args.trials == 1 else output / f"trial-{trial}"
+                trial_dir.mkdir(exist_ok=True)
+                trial_results = []
+                trial_record = {"trial": trial, "order": list(order), "harnesses": trial_results}
+                trials_out.append(trial_record)
+                for harness in order:
+                    work = Path(tmp) / f"t{trial}-{harness}"
+                    prepare_harness_work(staging, work, harness, source, args.workload)
+                    prefix = f"{args.workload} | {args.mode} | t{trial}/{args.trials} | {harness}"
+                    try:
+                        result = compare_one(
+                            harness, work, trial_dir / harness, turns, expected, args.timeout, warm_input,
+                            max_cost=args.max_cost, mode=args.mode, pin_provider=args.pin_provider,
+                            source=source, total_deadline=total_deadline, progress_prefix=prefix,
+                            quiet=args.quiet, api_key=api_key,
+                        )
+                    except OSError as exc:
+                        result = {"harness": harness, "status": "failed", "error": str(exc)}
+                    trial_results.append(result)
+                    atomic_write_json(output / "summary.json", build_summary())
+    except KeyboardInterrupt:
+        interrupted = True
+        emit_progress(not args.quiet, "[interrupted] saving partial summary…")
+    finally:
+        summary = build_summary()
+        atomic_write_json(output / "summary.json", summary)
+
     print(json.dumps(summary, indent=2))
     print(f"Artifacts: {output}")
-    return int(not all(
-        "runs" in result and all(run["exit"] == 0 and not run["error"] for run in result["runs"])
-        and all(all(turn["checks"].values()) for turn in result["turns"]) for result in results
-    ))
+    all_harnesses = summary["harnesses"]
+    ok = (not interrupted) and bool(all_harnesses) and all(
+        "runs" in result
+        and result.get("status") == "passed"
+        and all(run.get("exit") == 0 and not run.get("error") for run in result["runs"])
+        and all(all(turn["checks"].values()) for turn in result["turns"])
+        for result in all_harnesses
+    )
+    return int(not ok)
 
 
 if __name__ == "__main__":

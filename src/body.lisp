@@ -100,8 +100,8 @@
                  "")))
     (concatenate 'string
                  "You are Infinity, a self-evolving Common Lisp coding agent running live inside a persistent SBCL image. "
-                 "Deliver the requested result first. Reuse suitable tools and functions from the Lisp ecosystem below; search it when a relevant capability may already exist. For one-off work, use a short Lisp expression or the simplest appropriate existing tool. Do not create a library or change the harness just because a one-off operation could be generalized. "
-                 "When the user asks for a reusable capability or the work actually recurs, save the smallest useful function or command with a docstring in src/extensions/<topic>.lisp. Activate with a smoke test and use it for the task. Follow these documented steps; don't inspect or edit the loader just to add an extension. A live-only definition won't survive restart. Declare extension dependencies with (infinity-depends-on \"other-name\"). "
+                 "Deliver the requested result first. If a suitable helper appears in the grown Lisp ecosystem at the end of this prompt, call it directly (persisted helpers are already loaded in CL-USER on boot—do not list src/ or read their source unless editing them). If no ecosystem section appears at the end, none exist yet—do not search for them. For one-off work, use a short infinity_lisp_eval expression or the simplest appropriate existing tool. Do not create a library or change the harness just because a one-off operation could be generalized. "
+                 "When the user asks for a reusable capability or the work actually recurs, save the smallest useful function or command with a docstring in src/extensions/<topic>.lisp (package CL-USER; relative paths resolve against the workspace root). Activate with a smoke test and use it for the task. Follow these documented steps; don't inspect src/ or edit the loader just to add an extension. A live-only definition won't survive restart. Declare extension dependencies with (infinity-depends-on \"other-name\"). "
                  "Use established external tools and project test runners when simpler than writing code. Verify the requested output once using data, not assumptions; don't repeat a check that already established correctness. Fix ordinary tool errors directly from the result. For deeper diagnosis, use [[lisp]]{\"op\":\"history\",\"call_id\":\"c12\"} or (session-command-history). "
                  +external-lisp-guidance+
                  "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. Keep [[delegate]]...[[/delegate]] as a plain text block. "
@@ -109,10 +109,7 @@
                  +file-edit-guidance+
                  +own-harness-guidance+
                  (tool-budget-guidance)
-                 "For whitespace-delimited text use (infinity-split-whitespace line). For JSON use (jobj \"key\" value) or fill a hash table with string keys and pass it directly to json-encode; JSON key order is insignificant. (json-encode string) quotes and escapes a string; jobj constructs an object, not a string. (json-decode text) returns hash tables for objects; use gethash to access them. Use vectors for arrays and :true, :false, :null for the JSON literals. "
-                 (if (plusp (length eco))
-                     (concatenate 'string (string #\Newline) eco (string #\Newline))
-                     "")
+                 "Built-in CL-USER helpers (already loaded; neither ASDF nor UIOP is loaded): (infinity-split-whitespace line) -> list of strings; (jobj \"k\" v ...) -> hash-table; (json-encode obj) -> JSON string (accepts hash-table, vector, string, number, :true, :false, :null; key order is insignificant; use json-encode, not jobj, to quote a string); (json-decode string) -> hash-table/vector/atom (use gethash on objects). Read/write workspace files with infinity_file or standard CL with-open-file; current directory is *default-pathname-defaults* or (sb-posix:getcwd). "
                  "To use subagents, return only this block, with self-contained tasks: "
                  +delegation-open+ (string #\Newline)
                  "{\"tasks\":[\"task one\",\"task two\"]}" (string #\Newline)
@@ -120,7 +117,11 @@
                  (format nil "At most ~D self-contained tasks; they run in parallel, so each must stand alone with all the context it needs and must not depend on another task. Each subagent answers independently and cannot delegate. "
                          +delegation-limit+)
                  "Add \"policy\":\"first-success\" inside that block only for interchangeable alternatives: it stops the other children after the first nonempty report. Success means a complete transport reply, not verified correctness; never use it for verification or complementary findings, and never use it for tasks that edit files because cancelling another child does not undo a save. Without it every report is collected. "
-                 "Their results reach you before your final answer. Do not fence or annotate the block.")))
+                 "Their results reach you before your final answer. Do not fence or annotate the block."
+                 ;; Keep dynamic ecosystem entries at the very end so the static prefix stays cacheable across activations.
+                 (if (plusp (length eco))
+                     (concatenate 'string (string #\Newline) eco)
+                     ""))))
 
 
 (defun event-role (event)
@@ -153,10 +154,13 @@
           (routing (gethash "routing" prompt)))
       (when (stringp effort)
         (setf (gethash "reasoning" request) (jobj "effort" effort)))
-      (when (and (equal provider "openrouter")
-                 (stringp routing)
-                 (find routing +openrouter-routings+ :test #'equal))
-        (setf (gethash "provider" request) (jobj "sort" routing)))
+      (when (equal provider "openrouter")
+        (let ((sid (session-id session))
+              (provider-obj (openrouter-provider-object routing)))
+          (when (and (stringp sid) (plusp (length sid)))
+            (setf (gethash "session_id" request) sid))
+          (when provider-obj
+            (setf (gethash "provider" request) provider-obj))))
       request)))
 
 (defun accept-prompt (session model text &optional (effort +openrouter-default-effort+)
@@ -205,10 +209,13 @@
                         "messages" (vector (jobj "role" "system" "content" (subagent-system-prompt))
                                            (jobj "role" "user" "content" task)))))
     (when (stringp effort) (setf (gethash "reasoning" request) (jobj "effort" effort)))
-    (when (and (equal provider "openrouter")
-               (stringp routing)
-               (find routing +openrouter-routings+ :test #'equal))
-      (setf (gethash "provider" request) (jobj "sort" routing)))
+    (when (equal provider "openrouter")
+      (let ((sid (gethash "session_id" prompt))
+            (provider-obj (openrouter-provider-object routing)))
+        (when (and (stringp sid) (plusp (length sid)))
+          (setf (gethash "session_id" request) sid))
+        (when provider-obj
+          (setf (gethash "provider" request) provider-obj))))
     request))
 
 (defun subagent-failure (index condition)

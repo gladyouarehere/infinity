@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from time import monotonic
 
-from bench_runner import grade_workspace, run_child
+from bench_runner import (
+    build_agent_config, classify_failure_status, grade_workspace, run_child, summarize_events,
+)
 from filesystem_cases import CASES as filesystem
 from office_cases import CASES as office
 from os_cases import CASES as inventory
@@ -43,6 +45,20 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, "timed out"):
             run_child([sys.executable, "-c", script], timeout=0.2)
         self.assertLess(monotonic() - started, 2)
+
+    def test_budget_and_status_helpers(self):
+        cfg = build_agent_config({"orchestrator": {"provider": "openrouter", "model": "m"}}, max_usd=0.05)
+        self.assertEqual(cfg["max_usd"], 0.05)
+        self.assertEqual(classify_failure_status("Command timed out after 10s"), "timeout")
+        self.assertEqual(classify_failure_status("Observed USD budget reached"), "budget_reached")
+        self.assertEqual(classify_failure_status("Something else"), "error")
+        summary = summarize_events([
+            {"kind": "model", "usage": {"total_tokens": 50, "cost": 0.002}},
+            {"kind": "model", "error": "Observed USD budget reached"},
+        ])
+        self.assertEqual(summary["model_calls"], 1)
+        self.assertEqual(summary["tokens"], 50)
+        self.assertEqual(summary["usd"], 0.002)
 
 
 if __name__ == '__main__':

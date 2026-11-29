@@ -592,6 +592,26 @@ this test in the same activation."
 ;;; --- Live image eval, inspect, activate, rollback ---
 
 
+(defun lisp-eval-error-hint (result)
+  "Return a single-step recovery hint for common package/UIOP eval mistakes, or NIL."
+  (when (and (hash-table-p result) (eq :false (gethash "ok" result)))
+    (let ((etype (or (gethash "error_type" result) ""))
+          (msg (or (gethash "error" result) "")))
+      (cond
+        ((and (stringp etype) (search "PACKAGE" etype :test #'char-equal))
+         (cond
+           ((or (search "UIOP" msg :test #'char-equal)
+                (search "ASDF" msg :test #'char-equal))
+            "ASDF/UIOP is not loaded in Infinity. Use standard CL (with-open-file ...), *default-pathname-defaults* or (sb-posix:getcwd) for cwd, and infinity_file for workspace files.")
+           ((search "INFINITY" msg :test #'char-equal)
+            "Infinity helpers live in CL-USER (not a package named INFINITY): infinity-split-whitespace, jobj, json-encode, json-decode.")
+           (t
+            "Runtime helpers live in CL-USER (and SB-POSIX); neither ASDF nor UIOP is loaded.")))
+        ((and (stringp etype) (search "UNDEFINED-FUNCTION" etype :test #'char-equal)
+              (stringp msg) (or (search "UIOP" msg :test #'char-equal)
+                                (search "ASDF" msg :test #'char-equal)))
+         "ASDF/UIOP is not loaded in Infinity. Use standard CL (with-open-file ...) or infinity_file op=\"read\" instead.")))))
+
 (defun lisp-eval-tool (code &key package (timeout infinity-live:eval-default-timeout))
   (let ((token *worker-cancellation*))
     (when (worker-cancelled-p token)
@@ -607,6 +627,8 @@ this test in the same activation."
       (refresh-command-prompts)
       (unless result (worker-cancelled-fail))
       (setf (gethash "revision" result) *body-revision*)
+      (let ((hint (lisp-eval-error-hint result)))
+        (when hint (setf (gethash "hint" result) hint)))
       (when (eq :true (gethash "ok" result))
         (ignore-errors
           (ecosystem-observe-eval code (infinity-live:resolve-package package))))
