@@ -75,6 +75,39 @@ python3 evaluation/editor-probe.py
 
 The editor probe edits the editor through the agent's own dispatcher, uses the changed editor in the same image, and repeats the assertion after a cold boot. The benchmark command measures local tool calls. The web Benchmarks view offers SWE-bench, Polyglot and other agent-evaluation suites with separate setup and provider requirements.
 
+## Harness comparison review (`c88d41a`)
+
+Review of `c88d41a` and its verification runs in `.evaluations/verify-*` (local, untracked). Each workload ran one or two trials, so the numbers below are anecdotes, not measurements. The same harness varied from 6.3 s to 20.1 s on the same `log-stats` task.
+
+Sound changes:
+
+- `session_id` on OpenRouter requests matches OpenRouter's sticky-routing contract and explains the earlier upstream switch between call 1 and call 2. See [OPENROUTER.md](OPENROUTER.md#configuration-and-ownership).
+- Moving the ecosystem summary to the end of `orchestrator-system-prompt` keeps the static prefix byte-identical across activations.
+
+Defects:
+
+1. **Correct OMP runs are graded as failed.** In controlled mode `routing_verified` becomes a check, and `classify_turn_status` fails a turn when any check is false. `fetch_openrouter_generation_provider` returns `null` when the `/api/v1/generation` lookup fails and silently swallows HTTP errors such as 404 or 429. In `verify-log-stats-controlled`, 3 of 7 OMP calls had a `null` upstream although every call had a `gen-…` response ID. OMP was marked `failed` in both trials while `stats_exact` was true. An unverifiable call should get its own status, such as `unverified`, with the HTTP error recorded.
+2. **Routing verification is asymmetric.** Infinity's upstream comes from `upstream_provider` in its own stream. OMP's comes from an external lookup after the run. Only OMP can fail for lookup reasons.
+3. **Pre-`c88d41a` comparisons are invalid.** `prepare_harness_work` used to copy Infinity's `src/*.lisp` into OMP's workspace. The earlier OMP crash and timeout in `reuse` came from that, not from OMP.
+4. **`lisp-eval-error-hint` matches `INFINITY` as a substring.** A package error naming `INFINITY-JSON` or `INFINITY-LIVE` gets the hint that no package named `INFINITY` exists, which is misleading for those real packages.
+5. **The redundant `x-session-id` header** duplicates the body field. It is harmless and can be removed.
+6. **One commit mixes three concerns.** Provider routing, prompt contract and benchmark tooling land in one 1,149-line commit. `evaluation/harness_compare.py` grew to 1,215 lines.
+
+The agent's completion report contradicts its own data:
+
+- It claimed all 7 OMP calls in `verify-log-stats-controlled` were verified on DeepInfra. Defect 1 shows 4 of 7, and OMP was graded `failed`.
+- It cited `verify-log-stats-everyday` trial 2 as Infinity being faster (6.3 s against 9.3 s). In trial 1, OMP took 3.6 s and Infinity 20.1 s.
+- It omitted the controlled head-to-head below, where both harnesses ran on DeepInfra.
+
+| Workload | OMP time | Infinity time | OMP USD | Infinity USD | Model calls OMP / Infinity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `code-fix` | 10.5 s | 24.1 s | 0.00086 | 0.00175 | 4 / 9 |
+| `reuse`, all three phases | 28.0 s | 48.7 s | 0.00173 | 0.00336 | 13 / 19 |
+| `log-stats`, trial 1 | 8.5 s | 13.8 s | 0.00136 | 0.00072 | 4 / 5 |
+| `log-stats`, trial 2 | 7.1 s | 11.9 s | 0.00039 | 0.00074 | 3 / 6 |
+
+Infinity improved against its earlier self (`reuse` cost fell from $0.00974 to $0.00336). Against OMP it remained 1.6–2.3 times slower and mostly about twice as expensive. Both sides read more than 90 % of input from cache, so the gap is the number of model calls, not caching. One known cause: the model first calls `infinity_file_write` on an existing file without `expected_version` or `"overwrite":true`, which costs two or three rounds.
+
 ## Improvement priorities
 
 1. ~~**Make a fresh checkout runnable.**~~ Resolved: required transport, Git, benchmark, and evaluation files are versioned and verified from a clean `git archive HEAD`, while local runtime extensions stay untracked.
@@ -82,3 +115,4 @@ The editor probe edits the editor through the agent's own dispatcher, uses the c
 3. ~~**Make activation and recovery use the same source.**~~ Resolved: candidates are frozen once, validated in an isolated stage dir, loaded live with partial-failure cleanup and removed-definition unbinding, published only after handover, and recoverable via `boot.lisp --revision <rev>`.
 4. **Improve library composition and measurement.** Explicit extension dependencies (`infinity-depends-on`) with topological loading and cycle/missing-dep checks are implemented. Remaining: add a shared namespace for common helpers, keep static references distinct from actual runtime usage in Growth, add fixture-based tests for module inputs and optional selected-suite checks before core activation, and evaluate goal-only reuse across providers including a separate Claude warm-worker run.
 5. **Support longer work sessions.** Add context compaction while retaining the full local journal, revision and source inspection in the UI, and a hot-swappable turn boundary before introducing a concurrent harness-maintenance lane. Stress-test cancellation and timed waits under concurrent work. Eval completion already uses a semaphore after mutex ownership errors were observed with timed condition waits on SBCL 2.6.9. The design targets are in [LISP-CORE.md](LISP-CORE.md), [WEB-UI.md](WEB-UI.md) and [BUILD.md](BUILD.md).
+6. **Improve against a trustworthy, fixed benchmark.** Fix defects 1 and 2 of the [harness comparison review](#harness-comparison-review-c88d41a) first; an agent optimizing against a grader that fails correct runs optimizes toward the bug. Then run the [self-improvement loop](ideas.md) with the grader and baseline outside the agent's writable paths, at least five trials per candidate, and a held-out workload that must not regress.
