@@ -1485,7 +1485,7 @@ Callable both via [[lisp]]{\"op\":\"history\",...} and directly from Lisp."
  :category "Lisp Runtime"
  :description "Inspect and evaluate in the separate desktop SBCL image over its opt-in private Unix socket."
  :scope :orchestrator
- :prompt-help "Send only [[gui]] followed by a JSON object. This targets the separate desktop image, never the harness. Use {\"op\":\"status\"} first to check availability and PID. Other ops: inspect (symbol, optional package) and eval (code, optional package and timeout in seconds). Requires INFINITY_GUI_SOCKET in the harness and --debug-socket in the desktop; the model cannot choose a socket path. Eval changes only the running desktop image. For Infinity Desktop, use INFINITY-DESKTOP::ON-DESKTOP-THREAD for SDL work or INFINITY-DESKTOP::WAKE-DESKTOP to repaint after a live redefinition."
+ :prompt-help "Send only [[gui]] followed by a JSON object. This targets the separate desktop image, never the harness. Use {\"op\":\"status\"} first to check availability and PID. Other ops: inspect (symbol, optional package) and eval (code, optional package and timeout in seconds). The standard launchers enable the connection automatically; the model cannot choose a socket path. Eval changes only the running desktop image. For Infinity Desktop, use INFINITY-DESKTOP::ON-DESKTOP-THREAD for SDL work or INFINITY-DESKTOP::WAKE-DESKTOP to repaint after a live redefinition."
  :operations '(("Desktop live image" "Check availability and PID" "Inspect a symbol" "Evaluate Lisp with captured output"))
  :readonly-p (lambda (args) (member (gethash "op" args) '("status" "inspect") :test #'equal))
  :label "Desktop live result (untrusted data): "

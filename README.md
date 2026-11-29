@@ -24,7 +24,7 @@ Build [infinity-ui](https://codeberg.org/waterfall/infinity-ui) (ABI 7) with `ma
 Run the harness and desktop separately:
 
 ```sh
-sbcl --script boot.lisp --headless
+./start.sh --headless
 ./GUI.sh
 ```
 
@@ -100,11 +100,11 @@ The orchestrator uses `[[lisp]]` to inspect and evaluate code in the running SBC
 
 The `infinity-live` ASDF system can be loaded by another SBCL application without the harness or graphics toolkit. It shares the JSON codec and live evaluator used by `[[lisp]]`. The target application explicitly starts `infinity-live:start-server` on an absolute Unix socket path in a private directory owned by its user and calls `infinity-live:stop-server` on exit. This opens the existing image to live development; it does not spawn a second copy or persist `eval` changes to source.
 
-To enable it for the desktop, pass `--debug-socket "$XDG_RUNTIME_DIR/infinity-desktop.sock"` when launching the GUI and set `INFINITY_GUI_SOCKET` to the same path in the harness environment. The orchestrator can address that one configured target with `[[gui]]{"op":"status"}`, `inspect`, or `eval`. `[[lisp]]` still targets the harness itself.
+`./start.sh` and `./GUI.sh` enable the private local connection automatically. The orchestrator can then use `[[gui]]` to inspect or evaluate in the desktop. `[[lisp]]` still targets the harness itself.
 
 The desktop keeps SDL work on its main thread. From `[[gui]]`, use `infinity-desktop::on-desktop-thread` to queue a thunk there, or `infinity-desktop::wake-desktop` to repaint after redefining `infinity-desktop::render-desktop-frame`.
 
-The debug socket is off by default and grants full code execution as the target process. It is separate from the HTTP API. Future network access should use an authenticated, explicitly authorized SSH channel; there is no network debug listener or custom cryptography.
+The connection grants full code execution as the desktop process and is separate from the HTTP API. Set `INFINITY_GUI_SOCKET=` when launching either side to opt out. Direct SBCL launches do not enable the connection automatically. Future network access should use an authenticated, explicitly authorized SSH channel; there is no network debug listener.
 
 ### Git tools
 

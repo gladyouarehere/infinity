@@ -7,6 +7,7 @@ case "$#:${1-}" in
     *) echo 'Usage: ./start.sh [--headless]' >&2; exit 2 ;;
 esac
 command -v inotifywait >/dev/null || { echo 'Install inotify-tools for automatic reload.' >&2; exit 1; }
+. ./gui-socket.sh
 if [ "$mode" = --headless ]; then
     child=
     stopping=
