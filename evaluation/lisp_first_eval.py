@@ -250,6 +250,19 @@ def parse_attempt_string(attempt: str) -> tuple[str, dict]:
         return cmd, {}
 
 
+def _to_ms(value) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(round(value))
+    if isinstance(value, str):
+        try:
+            return int(round(float(value)))
+        except ValueError:
+            return 0
+    return 0
+
+
 def normalize_eval_events(
     events: list[dict],
     *,
@@ -280,14 +293,14 @@ def normalize_eval_events(
                 "op": str(args.get("op") or ""),
                 "args": args,
                 "status": status,
-                "elapsed_ms": int(round(ev.get("ms") or 0)),
+                "elapsed_ms": _to_ms(ev.get("ms")),
                 "result": res_dict,
                 "lisp_first_hint": res_dict.get("lisp_first_hint"),
             }
             calls.append(entry)
         elif kind == "outcome":
             outcome_ev = ev.get("event") or {}
-            duration_ms = int(round(ev.get("ms") or 0))
+            duration_ms = _to_ms(ev.get("ms"))
     completed = bool(outcome_ev and outcome_ev.get("event") == "assistant.completed")
     reply = (outcome_ev or {}).get("text") or ""
     error = (outcome_ev or {}).get("error") if not completed else None
@@ -384,7 +397,7 @@ def parse_journal_turns(journal_path: Path) -> list[dict]:
                     "op": ev.get("op") or st.get("op") or str(args.get("op") or ""),
                     "args": args,
                     "status": ev.get("status") or "ok",
-                    "elapsed_ms": int(round(ev.get("elapsed_ms") or 0)),
+                    "elapsed_ms": _to_ms(ev.get("elapsed_ms")),
                     "result": res_dict,
                     "lisp_first_hint": res_dict.get("lisp_first_hint"),
                     "subagent": task_id != "foreground",

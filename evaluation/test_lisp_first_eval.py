@@ -317,6 +317,13 @@ class TraceNormalizationTests(unittest.TestCase):
         )
         self.assertEqual(lfe.changed_extension_files(cur, cur), {})
 
+    def test_to_ms_handles_string_and_missing_values(self):
+        self.assertEqual(lfe._to_ms(12.6), 13)
+        self.assertEqual(lfe._to_ms("42.4"), 42)
+        self.assertEqual(lfe._to_ms("not-a-number"), 0)
+        self.assertEqual(lfe._to_ms(None), 0)
+        self.assertEqual(lfe._to_ms(True), 0)
+
 
 class BenchmarkFixtureAndGraderTests(unittest.TestCase):
     def test_make_valid_png_header(self):
