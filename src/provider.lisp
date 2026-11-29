@@ -49,8 +49,11 @@
 
 (defvar *worker-cancellation* nil)
 (defvar *evaluation-observer* nil)
+(defvar *trace-provider-tool-arguments* nil)
+(defvar *provider-response-metadata* nil)
 (defvar *provider-usage* nil)
 (defvar *observed-provider-start* nil)
+(defvar *observed-provider-first-progress-ms* nil)
 (defvar *request-provider* nil)
 (defvar *openrouter-model-tool-support* (make-hash-table :test 'equal))
 (defvar *openrouter-model-tool-support-lock* (sb-thread:make-mutex :name "openrouter model tool support"))
@@ -429,6 +432,12 @@ The owning transport reaps each child in its own cleanup."
          (type (when (and (stringp raw-type) (plusp (length raw-type))) raw-type))
          (fn (gethash "function" tc))
          (slot nil))
+    (when *trace-provider-tool-arguments*
+      (evaluation-event "tool_call_delta"
+                        "index" (gethash "index" tc :null)
+                        "id" (gethash "id" tc :null)
+                        "name" (if (hash-table-p fn) (gethash "name" fn :null) :null)
+                        "arguments" (if (hash-table-p fn) (gethash "arguments" fn :null) :null)))
     (flet ((new-slot (slot-idx)
              (let ((s (make-openrouter-tool-call-acc
                        :seq (prog1 (orss-tool-call-seq state)
@@ -550,8 +559,14 @@ The owning transport reaps each child in its own cleanup."
         (openrouter-fail "OpenRouter reported an error during streaming~@[ (~A)~]."
                          (let ((msg (and (hash-table-p err) (gethash "message" err))))
                            (and (stringp msg) (plusp (length msg)) (subseq msg 0 (min 500 (length msg))))))))
-    (when (and *evaluation-observer* (hash-table-p (gethash "usage" object)))
-      (setf *provider-usage* (gethash "usage" object)))
+    (when *evaluation-observer*
+      (let ((usage (gethash "usage" object)))
+        (when (hash-table-p usage) (setf *provider-usage* usage)))
+      (when *provider-response-metadata*
+        (loop for key in '("id" "provider")
+              for value = (gethash key object)
+              when (and (stringp value) (plusp (length value)))
+                do (setf (gethash key *provider-response-metadata*) value))))
     (let ((choices (gethash "choices" object)))
       (unless (and (vectorp choices) (not (stringp choices)))
         (openrouter-fail "OpenRouter stream event has no choices array."))
@@ -616,6 +631,8 @@ The owning transport reaps each child in its own cleanup."
                (openrouter-fail "OpenRouter returned a tool call without an ID."))
              (unless (plusp (length name))
                (openrouter-fail "OpenRouter returned a tool call without a function name."))
+             (when *trace-provider-tool-arguments*
+               (evaluation-event "tool_call_arguments" "id" id "name" name "arguments" args))
              (let ((obj (jobj "id" id
                               "type" (or (ortc-type slot) "function")
                               "function" (jobj "name" name "arguments" args))))
@@ -670,7 +687,10 @@ The owning transport reaps each child in its own cleanup."
 
 (defun provider-transport-once (url key request emit protocol connect-timeout max-time)
   "Run one curl request, owned by the worker that called it, and reap the child."
-  (when *evaluation-observer* (setf *observed-provider-start* (get-internal-real-time)))
+  (when *evaluation-observer*
+    (setf *observed-provider-start* (get-internal-real-time)
+          *observed-provider-first-progress-ms* nil)
+    (when *provider-response-metadata* (clrhash *provider-response-metadata*)))
   (let ((token *worker-cancellation*))
     (when (worker-cancelled-p token) (worker-cancelled-fail))
     (let ((process

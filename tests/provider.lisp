@@ -279,6 +279,54 @@
                       (equal "function" (gethash "type" (aref calls 2)))
                       (equal "call_d" (gethash "id" (aref calls 3)))
                       (find :progress events :key #'first))))
+        (let* ((write-start "{\"path\":\"out.txt\",\"content\":\"a\\")
+               (write-end "\"b\\nnext\"}")
+               (eval-start "{\"code\":\"(print ")
+               (eval-end "\\\"hello\\\")\\n\"}")
+               (observed '())
+               (*evaluation-observer* (lambda (event) (push event observed)))
+               (*trace-provider-tool-arguments* t)
+               (*provider-response-metadata* (jobj))
+               (calls nil))
+          (flet ((chunk (index args &optional id name)
+                   (let* ((fn (jobj "arguments" args))
+                          (tc (jobj "index" index "function" fn)))
+                     (when id (setf (gethash "id" tc) id))
+                     (when name (setf (gethash "name" fn) name))
+                     (format nil "data: ~A~%~%"
+                             (json-encode
+                              (jobj "choices" (vector (jobj "delta" (jobj "tool_calls" (vector tc))))))))))
+            (setf calls
+                  (second
+                   (find :tool-calls
+                         (decode-sse
+                          (concatenate 'string
+                                       (format nil "data: {\"id\":\"gen-test\",\"provider\":\"TestHost\",\"choices\":[{\"delta\":{\"reasoning\":\"private\"}}]}~%~%")
+                                       (chunk 0 write-start "c-write" "infinity_file_write")
+                                       (chunk 1 eval-start "c-eval" "infinity_lisp_eval")
+                                       (chunk 0 write-end)
+                                       (chunk 1 eval-end)
+                                       (format nil "data: [DONE]~%~%")))
+                         :key #'first))))
+          (let* ((write-fn (gethash "function" (aref calls 0)))
+                 (eval-fn (gethash "function" (aref calls 1)))
+                 (write-args (gethash "arguments" write-fn))
+                 (eval-args (gethash "arguments" eval-fn))
+                 (trace (nreverse observed)))
+            (check "Interleaved native write/eval replay restores raw arguments and decoded escapes"
+                   (and (equal "infinity_file_write" (gethash "name" write-fn))
+                        (equal "infinity_lisp_eval" (gethash "name" eval-fn))
+                        (equal "out.txt" (gethash "path" (json-decode write-args)))
+                        (equal (format nil "a\"b~%next") (gethash "content" (json-decode write-args)))
+                        (equal (format nil "(print \"hello\")~%") (gethash "code" (json-decode eval-args)))))
+            (check "Benchmark trace records tool fragments and finalized raw strings, but not reasoning"
+                   (and (equal '("tool_call_delta" "tool_call_delta" "tool_call_delta" "tool_call_delta"
+                                 "tool_call_arguments" "tool_call_arguments")
+                               (mapcar (lambda (event) (gethash "kind" event)) trace))
+                        (equal (list write-start eval-start write-end eval-end write-args eval-args)
+                               (mapcar (lambda (event) (gethash "arguments" event)) trace))
+                        (equal "gen-test" (gethash "id" *provider-response-metadata*))
+                        (equal "TestHost" (gethash "provider" *provider-response-metadata*))))))
         ;; 2. Reasoning details merging: Anthropic text+signature, Gemini text+encrypted sharing index 0,
         ;;    OpenAI summary+encrypted, and fallback reasoning_content.
         (let* ((wire
@@ -390,7 +438,7 @@
                                      (1 (concatenate
                                          'string header
                                          (format nil "data: {\"choices\":[{\"delta\":{\"content\":\"Working on it.\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"Plan\"}]}}]}~%~%")
-                                         (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"read\\\",\\\"path\\\":\\\"hello.txt\\\"}\"}},{\"index\":1,\"id\":\"tc_2\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"write\\\",\\\"path\\\":\\\"out.txt\\\",\\\"content\\\":\\\"copied\\\"}\"}}]}}]}~%~%")
+                                         (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"read\\\",\\\"path\\\":\\\"hello.txt\\\"}\"}},{\"index\":1,\"id\":\"tc_2\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file_write\",\"arguments\":\"{\\\"path\\\":\\\"out.txt\\\",\\\"content\\\":\\\"copied\\\"}\"}}]}}]}~%~%")
                                          (format nil "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}~%~%")
                                          (format nil "data: [DONE]~%~%")))
                                      (t (concatenate
@@ -417,7 +465,9 @@
                              (equal "All done." (gethash "text" res))
                              (equal "auto" (gethash "tool_choice" req1))
                              (member "infinity_file" tool-names1 :test #'equal)
+                             (member "infinity_file_write" tool-names1 :test #'equal)
                              (member "infinity_lisp" tool-names1 :test #'equal)
+                             (member "infinity_lisp_eval" tool-names1 :test #'equal)
                              (member "infinity_gui" tool-names1 :test #'equal)
                              (equal "assistant" (gethash "role" asst))
                              (equal "Working on it." (gethash "content" asst))
@@ -438,7 +488,9 @@
                  (names (map 'list (lambda (tdef) (gethash "name" (gethash "function" tdef))) sub-tools)))
             (check "Subagent OpenRouter tool definitions exclude orchestrator-only tools"
                    (and (member "infinity_file" names :test #'equal)
+                        (member "infinity_file_write" names :test #'equal)
                         (not (member "infinity_lisp" names :test #'equal))
+                        (not (member "infinity_lisp_eval" names :test #'equal))
                         (not (member "infinity_gui" names :test #'equal))))))
         ;; 6. Local HTTP server round-trip through provider-transport inside call-with-file-tools.
         (let* ((http-round 0)

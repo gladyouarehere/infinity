@@ -6,6 +6,11 @@
           (truename #P"src/load.lisp")
           (merge-pathnames "../src/load.lisp" *load-truename*)))
 
+;; Source comparisons can load a snapshot from before these observability fields existed.
+(defvar *trace-provider-tool-arguments* nil)
+(defvar *provider-response-metadata* nil)
+(defvar *observed-provider-first-progress-ms* nil)
+
 (defun bench-read-json-file (path)
   (json-decode (benchmark-read-file-string path)))
 
@@ -22,6 +27,9 @@
        (dotenv (merge-pathnames "../.env" root))
        (prompt (benchmark-read-file-string #P".infinity/prompt"))
        (config (bench-read-json-file #P".infinity/agent-config.json"))
+       (follow-up (bench-nonempty-string (gethash "follow_up" config)))
+       (follow-up-gate (bench-nonempty-string (gethash "follow_up_gate" config)))
+       (pid (sb-posix:getpid))
        (session (open-session #P".infinity/"))
        (log-lock (sb-thread:make-mutex :name "bench-events"))
        (budget-lock (sb-thread:make-mutex :name "bench-budget"))
@@ -38,6 +46,7 @@
                     (gethash "worker" event) (sb-thread:thread-name sb-thread:*current-thread*))
               (write-line (json-encode event) trace)
               (finish-output trace))))
+    (setf *trace-provider-tool-arguments* (eq :true (gethash "trace_tool_arguments" config)))
     (unwind-protect
          (multiple-value-bind (default-provider default-model active-providers base-transport load-models)
              (configure-providers dotenv (session-id session))
@@ -82,6 +91,8 @@
                               (funcall base-transport request emit))))
                       (observed-transport (request emit)
                         (let ((*observed-provider-start* (get-internal-real-time))
+                              (*observed-provider-first-progress-ms* nil)
+                              (*provider-response-metadata* (jobj))
                               (*provider-usage* :null)
                               (target (or *request-provider* provider))
                               (reply (make-string-output-stream))
@@ -90,6 +101,11 @@
                                (handler-case
                                    (call-transport request
                                      (lambda (kind value)
+                                       (when (and (null *observed-provider-first-progress-ms*)
+                                                  (member kind '(:text :progress :tool-calls
+                                                                 :reasoning :reasoning-details)))
+                                         (setf *observed-provider-first-progress-ms*
+                                               (elapsed-ms *observed-provider-start*)))
                                        (when (eq kind :text) (write-string value reply))
                                        (funcall emit kind value)))
                                  (error (e)
@@ -100,15 +116,22 @@
                                               "model" (gethash "model" request)
                                               "reasoning" (gethash "reasoning" request :null)
                                               "ms" (elapsed-ms *observed-provider-start*)
+                                              "first_progress_ms" (or *observed-provider-first-progress-ms* :null)
+                                              "provider_generation_id" (gethash "id" *provider-response-metadata* :null)
+                                              "upstream_provider" (gethash "provider" *provider-response-metadata* :null)
                                               "reply" (get-output-stream-string reply)
                                               "usage" *provider-usage*
                                               "error" failure)))))
-               (let* ((event (accept-prompt session model prompt effort
-                                            sub-model sub-effort
-                                            provider sub-provider
-                                            routing sub-routing))
-                      (result (run-model-step session event #'observed-transport (constantly nil))))
-                 (evaluation-event "outcome" "event" result "ms" (elapsed-ms start))))))
+               (loop for turns on (if follow-up (list prompt follow-up) (list prompt))
+                     do (let* ((event (accept-prompt session model (first turns) effort
+                                                     sub-model sub-effort
+                                                     provider sub-provider
+                                                     routing sub-routing))
+                               (result (run-model-step session event #'observed-transport (constantly nil))))
+                          (evaluation-event "outcome" "event" result "ms" (elapsed-ms start) "pid" pid))
+                        (when (and (rest turns) follow-up-gate)
+                          (loop until (probe-file follow-up-gate) do (sleep 0.02)))))))
       (ignore-errors (shutdown-cli-transports))
       (close-session session)
-      (setf *evaluation-observer* nil))))
+      (setf *evaluation-observer* nil
+            *trace-provider-tool-arguments* nil))))

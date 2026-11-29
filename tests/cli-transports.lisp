@@ -71,11 +71,11 @@ for raw in sys.stdin:
                 time.sleep(0.05)
             if prompt == 'Create codex-note.txt containing Hello from Codex.':
                 thread = threads[tid]
-                spec = next((s for s in thread.get('dynamicTools', []) if s.get('name') == 'infinity_file'), {})
-                def call(mid, call_id, path, target_tid=tid, target_turn=turn_id, tool='infinity_file'):
+                spec = next((s for s in thread.get('dynamicTools', []) if s.get('name') == 'infinity_file_write'), {})
+                def call(mid, call_id, path, target_tid=tid, target_turn=turn_id, tool='infinity_file_write'):
                     emit({'jsonrpc': '2.0', 'id': mid, 'method': 'item/tool/call', 'params': {
                         'threadId': target_tid, 'turnId': target_turn, 'callId': call_id, 'tool': tool,
-                        'arguments': {'op': 'write', 'path': path, 'content': 'Hello from Codex.'}
+                        'arguments': {'path': path, 'content': 'Hello from Codex.'}
                     }})
                 call(9101, 'unknown-thread', 'wrong-thread.txt', target_tid='unknown')
                 call(9102, 'write', 'wrong-turn.txt', target_turn='wrong')
@@ -276,7 +276,7 @@ def mcp_open(servers):
         assert 'tools' in init['capabilities'], init
         mcp_send(peer, {'method': 'notifications/initialized'})
         tools = mcp_call(peer, 2, 'tools/list')['tools']
-        assert any(tool['name'] == 'infinity_file' and tool['inputSchema'] for tool in tools), tools
+        assert any(tool['name'] == 'infinity_file_write' and tool['inputSchema'] for tool in tools), tools
     except Exception:
         peer.kill()
         peer.wait()
@@ -331,8 +331,8 @@ for raw in sys.stdin:
             try:
                 assert bool(peer) == (text == 'MCP_CHECK'), text
                 if peer:
-                    result = mcp_call(peer, 3, 'tools/call', {'name': 'infinity_file', 'arguments': {
-                        'op': 'write', 'path': 'agy-native.txt', 'content': 'written through Antigravity'}})
+                    result = mcp_call(peer, 3, 'tools/call', {'name': 'infinity_file_write', 'arguments': {
+                        'path': 'agy-native.txt', 'content': 'written through Antigravity'}})
                     assert not result.get('isError'), result
             except Exception as error:
                 emit({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32000, 'message': str(error)}})
@@ -501,10 +501,10 @@ for raw in sys.stdin:
             peer.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\\n')
             peer.stdin.flush()
             tools = mcp_call(peer, 2, 'tools/list', {})['tools']
-            written = mcp_call(peer, 3, 'tools/call', {'name': 'infinity_file', 'arguments': {
-                'op': 'write', 'path': 'claude-native.txt', 'content': 'written through Claude'}})
+            written = mcp_call(peer, 3, 'tools/call', {'name': 'infinity_file_write', 'arguments': {
+                'path': 'claude-native.txt', 'content': 'written through Claude'}})
             ok = ('tools' in init['capabilities'] and not written.get('isError')
-                  and any(tool['name'] == 'infinity_file' for tool in tools)
+                  and any(tool['name'] == 'infinity_file_write' for tool in tools)
                   and '--safe-mode' not in argv)
             out = 'claude-mcp-ok' if ok else 'claude-mcp-fail'
         finally:

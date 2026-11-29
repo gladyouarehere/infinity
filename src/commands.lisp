@@ -107,7 +107,7 @@
 (defun valid-command-name-p (name)
   (and (stringp name)
        (<= 1 (length name) 40)
-       (not (member name '("delegate" "/delegate") :test #'string=))
+       (not (member name '("delegate" "/delegate" "file_write" "lisp_eval") :test #'string=))
        (alpha-char-p (char name 0))
        (every (lambda (ch)
                 (or (and (char<= #\a ch) (char<= ch #\z))

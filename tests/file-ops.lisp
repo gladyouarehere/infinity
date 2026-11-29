@@ -4,6 +4,10 @@
   (dispatch-file-call (concatenate 'string +file-tool-prefix+ (json-encode obj))))
 
 (defun run-file-ops-tests ()
+  (check "Splitting whitespace preserves fields without introducing empty columns"
+         (and (equal '("INFO" "bölling" "42")
+                     (infinity-split-whitespace (format nil "  INFO~Cbölling ~C42~%" #\Tab #\Return)))
+              (null (infinity-split-whitespace (format nil " ~C~%" #\Tab)))))
   (with-temp-dir (dir)
     (uiop:with-current-directory (dir)
       ;; write: create new file including nested parent directories

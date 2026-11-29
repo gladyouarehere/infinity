@@ -12,6 +12,16 @@
 (defparameter *file-read-max-chars* 65536)
 (defparameter *file-diff-max-chars* 8000)
 
+(defun infinity-split-whitespace (text)
+  "Return the nonempty fields of TEXT separated by ASCII whitespace."
+  (flet ((separator-p (character)
+           (member (char-code character) '(9 10 11 12 13 32))))
+    (loop with end = 0
+          for start = (position-if-not #'separator-p text :start end)
+          while start
+          do (setf end (or (position-if #'separator-p text :start start) (length text)))
+          collect (subseq text start end))))
+
 (defun file-content-version (bytes)
   "Deterministic content version token (64-bit FNV-1a digest + byte length)."
   (let ((hash #xcbf29ce484222325)

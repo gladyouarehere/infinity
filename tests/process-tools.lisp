@@ -35,13 +35,14 @@
                   (stringp (process-native-lisp-hint "jq" '(".a")))
                   (null (process-native-lisp-hint "pytest" '("-q")))
                   (null (process-native-lisp-hint "cargo" '("test")))
-                  (search "sb-bsd-sockets" (orchestrator-system-prompt))))
+                  (search "one-off work" (process-native-lisp-hint "jq" '(".a")))))
       ;; Stdin, stderr, and nonzero exit code (and shell hint attached to result)
       (let ((res (process-test-call (jobj "op" "run" "program" "sh"
                                           "args" #("-c" "cat; echo errline >&2; exit 7")
                                           "stdin" "from-stdin"))))
         (check "process run feeds stdin, separates stdout/stderr/exit code, and attaches lisp_first_hint on shells"
                (and (eql 7 (gethash "exit_code" res))
+                    (eq :false (gethash "ok" res))
                     (equal "from-stdin" (gethash "stdout" res))
                     (search "errline" (gethash "stderr" res))
                     (stringp (gethash "lisp_first_hint" res)))))

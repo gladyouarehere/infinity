@@ -214,15 +214,67 @@
         (ignore-errors (unregister-command "custom_midturn")))
       ;; Top-level :null optional arguments are stripped cleanly.
       (multiple-value-bind (res failed)
-          (invoke-openrouter-tool-call "infinity_file"
+          (invoke-native-tool-call "infinity_file"
                                        "{\"op\":\"list\",\"path\":null,\"pattern\":null,\"recursive\":null}")
-        (check "invoke-openrouter-tool-call strips top-level null optional args"
+        (check "native dispatch strips top-level null optional args"
                (and (not failed) (vectorp (gethash "entries" res)))))
       (multiple-value-bind (res failed)
           (structured-tool-call "infinity_gui"
                                 (jobj "op" "status" "symbol" :null "package" :null "code" :null "timeout" :null))
         (check "structured-tool-call strips top-level null optional args for gui status"
                (and (not failed) (equal "gui" (gethash "scope" res)))))
+      (let ((specs (structured-tool-specs)))
+        (flet ((schema (name)
+                 (gethash "inputSchema"
+                          (find name specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
+          (check "Native eval and write require their payloads without history or operation fields"
+                 (let ((eval (schema "infinity_lisp_eval")) (write (schema "infinity_file_write")))
+                   (and (equalp #("code") (gethash "required" eval))
+                        (not (gethash "turn_id" (gethash "properties" eval)))
+                        (equalp #("path" "content") (gethash "required" write))
+                        (not (gethash "op" (gethash "properties" write))))))))
+      (multiple-value-bind (result failed)
+          (invoke-native-tool-call "infinity_lisp_eval" (jobj "turn_id" "t1"))
+        (check "Missing Lisp source names the required argument"
+               (and failed (search "\"code\"" (gethash "error" result)))))
+      (multiple-value-bind (result failed)
+          (invoke-native-tool-call "infinity_file_write" (jobj "path" "payload.txt" "replace_all" :false))
+        (check "Missing write content names the required argument without creating a file"
+               (and failed (search "\"content\"" (gethash "error" result)) (not (probe-file "payload.txt")))))
+      (multiple-value-bind (result failed)
+          (invoke-native-tool-call "infinity_file_write" (jobj "path" "payload.txt" "content" 1))
+        (check "Wrong-type write content cannot create a file"
+               (and failed (search "string for \"content\"" (gethash "error" result))
+                    (not (probe-file "payload.txt")))))
+      (multiple-value-bind (result failed)
+          (invoke-native-tool-call "infinity_file"
+                                   (jobj "op" "write" "path" "payload.txt" "content" "not saved"))
+        (check "Grouped native writes point to the focused tool without changing files"
+               (and failed (search "infinity_file_write" (gethash "error" result))
+                    (not (probe-file "payload.txt")))))
+      (let ((session (open-session (merge-pathnames "journal/" dir))))
+        (unwind-protect
+             (let ((*active-tool-session* session))
+               (structured-tool-call "infinity_file_write" (jobj "path" "payload.txt" "content" "prior contents"))
+               (multiple-value-bind (result failed)
+                   (structured-tool-call "infinity_file_write" (jobj "path" "payload.txt" "content" "" "overwrite" :true))
+                 (let ((id (gethash "call_id" result)))
+                   (check "The focused write accepts empty content and exposes the saved diff through history"
+                          (and (not failed) (equal "" (uiop:read-file-string "payload.txt"))
+                               id (not (gethash "diff" result))
+                               (search "-prior contents"
+                                       (gethash "diff" (session-command-history :call-id id)))))))
+               (multiple-value-bind (result failed)
+                   (invoke-native-tool-call "infinity_lisp_eval"
+                                            (jobj "code" "(error \"trace-test\")" "package" :null))
+                 (let ((id (gethash "call_id" result)))
+                   (check "Eval keeps the error in the reply and retains the longer trace in history"
+                          (and failed (search "trace-test" (gethash "error" result))
+                               (= 3 (length (gethash "backtrace" result))) id
+                               (> (length (gethash "backtrace"
+                                                   (json-decode (gethash "result" (session-command-history :call-id id)))))
+                                  3))))))
+          (close-session session)))
       ;; Malformed JSON args and unknown/out-of-scope tool names return structured tool errors and recover.
       (let ((*request-provider* "openrouter")
             (*tool-execution-scope* :all)
@@ -271,8 +323,8 @@
                                 (jobj "id" "b2" "type" "function"
                                       "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
                                 (jobj "id" "b3" "type" "function"
-                                      "function" (jobj "name" "infinity_file"
-                                                       "arguments" "{\"op\":\"write\",\"path\":\"blocked.txt\",\"content\":\"no\"}"))))
+                                      "function" (jobj "name" "infinity_file_write"
+                                                       "arguments" "{\"path\":\"blocked.txt\",\"content\":\"no\"}"))))
                (funcall emit :done nil))
              (jobj "model" "test/model" "messages" #())
              #'identity)
@@ -280,10 +332,12 @@
         (check "Tool call limit stops batched native tool calls before over-limit write"
                (and limit-hit (not (probe-file "blocked.txt")))))
       ;; Reaching the limit skips over-limit calls and asks once, without tools, for a summary.
-      (let ((*request-provider* "openrouter")
-            (*tool-call-limit* 1)
-            (seen '())
-            (texts '()))
+      (let* ((*request-provider* "openrouter")
+             (*tool-call-limit* 1)
+             (seen '())
+             (texts '())
+             (statuses '())
+             (*evaluation-observer* (lambda (event) (push (gethash "status" event) statuses))))
         (call-with-file-tools
          (lambda (req emit)
            (let ((msgs (gethash "messages" req)))
@@ -295,8 +349,8 @@
                         (vector (jobj "id" "w1" "type" "function"
                                       "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
                                 (jobj "id" "w2" "type" "function"
-                                      "function" (jobj "name" "infinity_file"
-                                                       "arguments" "{\"op\":\"write\",\"path\":\"blocked2.txt\",\"content\":\"no\"}"))))
+                                      "function" (jobj "name" "infinity_file_write"
+                                                       "arguments" "{\"path\":\"blocked2.txt\",\"content\":\"no\"}"))))
                (funcall emit :text "summary"))
            (funcall emit :done nil))
          (jobj "model" "test/model" "messages" #())
@@ -305,6 +359,7 @@
                (and (equal '("summary") texts)
                     (equal "none" (first (first seen)))
                     (search "limit reached" (second (first seen)))
+                    (equal '("error" "completed") statuses)
                     (not (probe-file "blocked2.txt")))))
       ;; file grep supports | alternation and (...) grouping across workspace files.
       (let* ((res1 (dispatch-file-call "[[file]]{\"op\":\"grep\",\"pattern\":\"alpha|pin\",\"path\":\".\",\"recursive\":false}"))
@@ -342,18 +397,11 @@
       ;; Tool descriptions clarify image boundaries, thread safety, and executables scope.
       (let* ((specs (structured-tool-specs))
              (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
-             (lisp-desc (gethash "description" (find "infinity_lisp" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
-             (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
-             (proc-desc (gethash "description" (find "infinity_process" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
-        (check "Tool descriptions clarify ON-DESKTOP-THREAD, reload/sync helpers, harness vs desktop image, process Lisp-first nudge, and executables binaries-only scope"
+             (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
+        (check "Desktop tool description preserves UI-thread guidance and executables excludes source files"
                (and (search "ON-DESKTOP-THREAD" gui-desc)
                     (search "CALL-ON-DESKTOP-THREAD" gui-desc)
                     (search "RELOAD-DESKTOP-FILE" gui-desc)
                     (search "*CHAT-VIEW*" gui-desc)
                     (search "desktop/view.lisp" gui-desc)
-                    (search "HARNESS" lisp-desc)
-                    (search "infinity_gui" lisp-desc)
-                    (search "infinity_lisp" proc-desc)
-                    (search "src/extensions/" proc-desc)
-                    (search "never refuse" proc-desc)
                     (search "NOT source files" exe-desc)))))))

@@ -5,6 +5,7 @@
 (in-package #:infinity-json)
 
 (defun jobj (&rest pairs)
+  "Make a JSON object from alternating string keys and values, e.g. (JOBJ \"count\" 2)."
   (let ((object (make-hash-table :test 'equal)))
     (loop for tail on pairs by #'cddr
           for (key value) = tail
@@ -33,6 +34,7 @@
   (write-char #\" out))
 
 (defun json-encode (value)
+  "Encode a value as JSON. Hash tables with string keys become objects; vectors become arrays."
   (with-output-to-string (out)
     (labels ((emit (x depth)
                (when (> depth 256) (error "JSON nesting limit exceeded."))
@@ -68,6 +70,7 @@
       (emit value 0))))
 
 (defun json-decode (text)
+  "Decode JSON into hash tables, vectors, strings, numbers, and the keywords :TRUE, :FALSE, :NULL."
   (check-type text string)
   (let ((pos 0) (end (length text)))
     (flet ((bad (reason) (error "JSON at character ~D: ~A" pos reason)))
