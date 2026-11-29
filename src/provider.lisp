@@ -51,6 +51,16 @@
 (defvar *evaluation-observer* nil)
 (defvar *provider-usage* nil)
 (defvar *observed-provider-start* nil)
+(defvar *request-provider* nil)
+(defvar *openrouter-model-tool-support* (make-hash-table :test 'equal))
+(defvar *openrouter-model-tool-support-lock* (sb-thread:make-mutex :name "openrouter model tool support"))
+
+(defun openrouter-model-supports-tools-p (model-id)
+  "Return T unless the OpenRouter catalog explicitly reported no native tools support for MODEL-ID."
+  (if (and (stringp model-id) (plusp (length model-id)))
+      (sb-thread:with-mutex (*openrouter-model-tool-support-lock*)
+        (not (eq :unsupported (gethash model-id *openrouter-model-tool-support*))))
+      t))
 
 (defun evaluation-event (kind &rest fields)
   (when *evaluation-observer*
@@ -161,9 +171,16 @@ The owning transport reaps each child in its own cleanup."
                   (completion-price (and (hash-table-p pricing) (gethash "completion" pricing)))
                   (context-length (gethash "context_length" model))
                   (created (gethash "created" model))
-                  (tps (or (gethash "tokens_per_second" model) (gethash "throughput" model))))
+                  (tps (or (gethash "tokens_per_second" model) (gethash "throughput" model)))
+                  (supported-params (gethash "supported_parameters" model)))
              (unless (and (stringp id) (plusp (length id)))
                (openrouter-fail "OpenRouter returned an invalid model ID."))
+             (when (and (vectorp supported-params) (not (stringp supported-params)))
+               (sb-thread:with-mutex (*openrouter-model-tool-support-lock*)
+                 (setf (gethash id *openrouter-model-tool-support*)
+                       (if (find "tools" supported-params :test #'equal)
+                           :supported
+                           :unsupported))))
              (let ((entry
                      (jobj "provider" "openrouter" "id" id "name" (if (stringp name) name id)
                            "efforts" (remove-if-not
@@ -366,7 +383,154 @@ The owning transport reaps each child in its own cleanup."
              until (zerop (length header)))
     unless (<= 100 status 199) return status))
 
-(defun openrouter-event-text (data)
+(defstruct (openrouter-tool-call-acc (:conc-name ortc-))
+  seq
+  index
+  id
+  (type "function")
+  (name (make-string-output-stream))
+  (arguments (make-string-output-stream))
+  (extras (make-hash-table :test 'equal)))
+
+(defstruct (openrouter-stream-state (:conc-name orss-))
+  (saw-text nil)
+  (finish-reason nil)
+  (tool-call-seq 0)
+  (tool-calls nil)
+  (tool-calls-by-index (make-hash-table :test 'eql))
+  (last-tool-call nil)
+  (reasoning-details nil)
+  (reasoning-field-name nil)
+  (reasoning-text (make-string-output-stream)))
+
+(defun openrouter-copy-json-object (table)
+  (let ((copy (jobj)))
+    (maphash (lambda (k v) (setf (gethash k copy) v)) table)
+    copy))
+
+(defun openrouter-merge-tool-call-delta (state tc)
+  (unless (hash-table-p tc)
+    (openrouter-fail "Invalid tool call delta in the OpenRouter stream."))
+  (let* ((raw-idx (gethash "index" tc))
+         (idx (when (integerp raw-idx) raw-idx))
+         (raw-id (gethash "id" tc))
+         (id (when (and (stringp raw-id) (plusp (length raw-id))) raw-id))
+         (raw-type (gethash "type" tc))
+         (type (when (and (stringp raw-type) (plusp (length raw-type))) raw-type))
+         (fn (gethash "function" tc))
+         (slot nil))
+    (flet ((new-slot (slot-idx)
+             (let ((s (make-openrouter-tool-call-acc
+                       :seq (prog1 (orss-tool-call-seq state)
+                              (incf (orss-tool-call-seq state)))
+                       :index slot-idx)))
+               (push s (orss-tool-calls state))
+               s)))
+      (cond
+        (idx
+         (let ((existing (gethash idx (orss-tool-calls-by-index state))))
+           (cond
+             ((and existing id (ortc-id existing) (not (string= id (ortc-id existing))))
+              (setf slot (new-slot idx)
+                    (gethash idx (orss-tool-calls-by-index state)) slot))
+             (existing
+              (setf slot existing))
+             (t
+              (setf slot (new-slot idx)
+                    (gethash idx (orss-tool-calls-by-index state)) slot)))))
+        (t
+         (let ((last (orss-last-tool-call state)))
+           (if (and id (or (null last)
+                           (and (ortc-id last) (not (string= id (ortc-id last))))))
+               (setf slot (new-slot nil))
+               (setf slot (or last (new-slot nil))))))))
+    (setf (orss-last-tool-call state) slot)
+    (when (and id (null (ortc-id slot)))
+      (setf (ortc-id slot) id))
+    (when type
+      (setf (ortc-type slot) type))
+    (when (hash-table-p fn)
+      (let ((name (gethash "name" fn))
+            (args (gethash "arguments" fn)))
+        (when (and (stringp name) (plusp (length name)))
+          (write-string name (ortc-name slot)))
+        (when (stringp args)
+          (write-string args (ortc-arguments slot)))))
+    (maphash (lambda (k v)
+               (unless (or (member k '("index" "id" "type" "function") :test #'equal)
+                           (eq v :null))
+                 (setf (gethash k (ortc-extras slot)) v)))
+             tc)))
+
+(defun openrouter-merge-reasoning-detail (state item)
+  (when (hash-table-p item)
+    (let* ((rtype (gethash "type" item))
+           (raw-idx (gethash "index" item))
+           (ridx (when (integerp raw-idx) raw-idx))
+           (raw-id (gethash "id" item))
+           (rid (when (and (stringp raw-id) (plusp (length raw-id))) raw-id)))
+      (cond
+        ((member rtype '("reasoning.text" "reasoning.summary") :test #'equal)
+         (let ((target
+                 (find-if
+                  (lambda (block)
+                    (let* ((btype (gethash "type" block))
+                           (b-raw-idx (gethash "index" block))
+                           (bidx (when (integerp b-raw-idx) b-raw-idx))
+                           (b-raw-id (gethash "id" block))
+                           (bid (when (and (stringp b-raw-id) (plusp (length b-raw-id))) b-raw-id)))
+                      (and (equal btype rtype)
+                           (eql bidx ridx)
+                           (cond
+                             ((and bid rid) (string= bid rid))
+                             ((or (and (null bid) (null rid))
+                                  (not (null ridx)))
+                              t)
+                             (t nil)))))
+                  (orss-reasoning-details state))))
+           (if target
+               (maphash
+                (lambda (k v)
+                  (cond
+                    ((member k '("text" "summary") :test #'equal)
+                     (when (and (stringp v) (plusp (length v)))
+                       (let ((old (gethash k target)))
+                         (setf (gethash k target)
+                               (concatenate 'string (if (stringp old) old "") v)))))
+                    ((string= k "signature")
+                     (when (and (stringp v) (plusp (length v)))
+                       (let ((old (gethash k target)))
+                         (cond
+                           ((or (null old) (eq old :null) (equal old ""))
+                            (setf (gethash k target) v))
+                           ((and (stringp old) (not (string= old v)))
+                            (setf (gethash k target) (concatenate 'string old v)))))))
+                    ((and (not (eq v :null))
+                          (not (and (stringp v) (zerop (length v)))))
+                     (setf (gethash k target) v))))
+                item)
+               (push (openrouter-copy-json-object item) (orss-reasoning-details state)))))
+        (t
+         (let* ((latest (first (orss-reasoning-details state)))
+                (can-merge
+                  (and latest
+                       (equal (gethash "type" latest) rtype)
+                       (eql (let ((v (gethash "index" latest))) (when (integerp v) v)) ridx)
+                       (equal (let ((v (gethash "id" latest)))
+                                (when (and (stringp v) (plusp (length v))) v))
+                              rid)
+                       (let ((old-data (gethash "data" latest))
+                             (new-data (gethash "data" item)))
+                         (and (or (null old-data) (eq old-data :null) (equal old-data ""))
+                              (stringp new-data) (plusp (length new-data)))))))
+           (if can-merge
+               (maphash (lambda (k v)
+                          (unless (eq v :null)
+                            (setf (gethash k latest) v)))
+                        item)
+               (push (openrouter-copy-json-object item) (orss-reasoning-details state)))))))))
+
+(defun openrouter-process-event (state data emit)
   (let ((object (handler-case (json-decode data)
                   (error () (openrouter-fail "Invalid JSON in the OpenRouter stream.")))))
     (unless (hash-table-p object)
@@ -385,14 +549,73 @@ The owning transport reaps each child in its own cleanup."
             (openrouter-fail "Invalid choice in the OpenRouter stream."))
           (let* ((reason (gethash "finish_reason" choice))
                  (delta (gethash "delta" choice))
-                 (text (and (hash-table-p delta) (gethash "content" delta))))
+                 (text (and (hash-table-p delta) (gethash "content" delta)))
+                 (tool-calls (and (hash-table-p delta) (gethash "tool_calls" delta)))
+                 (r-details (and (hash-table-p delta) (gethash "reasoning_details" delta)))
+                 (r-content (and (hash-table-p delta) (gethash "reasoning_content" delta)))
+                 (r-plain (and (hash-table-p delta) (gethash "reasoning" delta)))
+                 (emitted-text nil)
+                 (saw-non-text nil))
             (when (member reason '("error" "length" "content_filter") :test #'equal)
               (openrouter-fail "OpenRouter stopped producing a reply (~A)." reason))
-            (when (and (stringp text) (plusp (length text))) text)))))))
+            (when (and (stringp reason) (plusp (length reason)))
+              (setf (orss-finish-reason state) reason))
+            (when (and (vectorp r-details) (not (stringp r-details)) (plusp (length r-details)))
+              (setf saw-non-text t)
+              (loop for item across r-details do
+                (openrouter-merge-reasoning-detail state item)))
+            (cond
+              ((and (stringp r-content) (plusp (length r-content)))
+               (setf saw-non-text t)
+               (unless (orss-reasoning-field-name state)
+                 (setf (orss-reasoning-field-name state) "reasoning_content"))
+               (write-string r-content (orss-reasoning-text state)))
+              ((and (stringp r-plain) (plusp (length r-plain)))
+               (setf saw-non-text t)
+               (unless (orss-reasoning-field-name state)
+                 (setf (orss-reasoning-field-name state) "reasoning"))
+               (write-string r-plain (orss-reasoning-text state))))
+            (when (and (vectorp tool-calls) (not (stringp tool-calls)) (plusp (length tool-calls)))
+              (setf saw-non-text t)
+              (loop for tc across tool-calls do
+                (openrouter-merge-tool-call-delta state tc)))
+            (when (and (stringp text) (plusp (length text)))
+              (setf (orss-saw-text state) t
+                    emitted-text t)
+              (funcall emit :text text))
+            (when (and saw-non-text (not emitted-text))
+              (funcall emit :progress nil))))))))
 
-;; shortcut: one text choice; add tool-call decoding when tool schemas are sent.
+(defun openrouter-finalize-tool-calls (state)
+  (let* ((slots (copy-list (orss-tool-calls state)))
+         (sorted (sort slots
+                       (lambda (a b)
+                         (let ((ia (or (ortc-index a) most-positive-fixnum))
+                               (ib (or (ortc-index b) most-positive-fixnum)))
+                           (if (= ia ib)
+                               (< (ortc-seq a) (ortc-seq b))
+                               (< ia ib)))))))
+    (map 'vector
+         (lambda (slot)
+           (let ((id (ortc-id slot))
+                 (name (get-output-stream-string (ortc-name slot)))
+                 (args (get-output-stream-string (ortc-arguments slot))))
+             (unless (and (stringp id) (plusp (length id)))
+               (openrouter-fail "OpenRouter returned a tool call without an ID."))
+             (unless (plusp (length name))
+               (openrouter-fail "OpenRouter returned a tool call without a function name."))
+             (let ((obj (jobj "id" id
+                              "type" (or (ortc-type slot) "function")
+                              "function" (jobj "name" name "arguments" args))))
+               (maphash (lambda (k v) (setf (gethash k obj) v)) (ortc-extras slot))
+               obj)))
+         sorted)))
+
 (defun read-openrouter-response (input emit)
-  (let ((status (openrouter-status input)) (data nil) (done nil) (saw-text nil))
+  (let ((status (openrouter-status input))
+        (data nil)
+        (done nil)
+        (state (make-openrouter-stream-state)))
     (unless (<= 200 status 299)
       (openrouter-fail "OpenRouter HTTP ~D~A." status
                        (case status
@@ -410,16 +633,26 @@ The owning transport reaps each child in its own cleanup."
              (setf data nil)
              (if (string= event "[DONE]")
                  (setf done t)
-                 (let ((text (openrouter-event-text event)))
-                   (when text
-                     (setf saw-text t)
-                     (funcall emit :text text)))))))
+                 (openrouter-process-event state event emit)))))
         ((and (>= (length line) 5) (string= "data:" line :end2 5))
          (push (subseq line (if (and (> (length line) 5) (char= (char line 5) #\Space)) 6 5))
                data))))
     (unless (and done (null data)) (openrouter-fail "OpenRouter stream ended without [DONE]."))
-    (unless saw-text
-      (error 'openrouter-empty-reply :format-control "OpenRouter returned no reply text."))))
+    (let* ((tool-calls (when (orss-tool-calls state)
+                         (openrouter-finalize-tool-calls state)))
+           (has-calls (and tool-calls (plusp (length tool-calls)))))
+      (when (or (and (equal (orss-finish-reason state) "tool_calls") (not has-calls))
+                (and (not (orss-saw-text state)) (not has-calls)))
+        (error 'openrouter-empty-reply :format-control "OpenRouter returned no reply text."))
+      (let ((r-details (orss-reasoning-details state))
+            (r-text (get-output-stream-string (orss-reasoning-text state))))
+        (cond
+          (r-details
+           (funcall emit :reasoning-details (coerce (nreverse r-details) 'vector)))
+          ((and (plusp (length r-text)) (orss-reasoning-field-name state))
+           (funcall emit :reasoning (cons (orss-reasoning-field-name state) r-text)))))
+      (when has-calls
+        (funcall emit :tool-calls tool-calls)))))
 
 (defun provider-transport-once (url key request emit protocol connect-timeout max-time)
   "Run one curl request, owned by the worker that called it, and reap the child."

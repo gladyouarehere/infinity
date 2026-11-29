@@ -95,6 +95,7 @@
   description
   scope
   prompt-help
+  input-schema
   operations
   readonly-p
   handler
@@ -153,7 +154,7 @@
       (ignore-errors (funcall fn)))))
 
 (defun register-command (&key name prefix title (category "Custom") (description "")
-                              (scope :all) (prompt-help "") operations
+                              (scope :all) (prompt-help "") input-schema operations
                               readonly-p handler label source-file (builtin-p nil))
   "Register or update a live command in the global registry."
   (unless (valid-command-name-p name)
@@ -171,6 +172,7 @@
                 :description description
                 :scope scope
                 :prompt-help (or prompt-help "")
+                :input-schema input-schema
                 :operations operations
                 :readonly-p readonly-p
                 :handler handler
@@ -239,7 +241,7 @@
             (write-char #\Space out)))))))
 
 (defmacro defcommand (name (&key title (category "Custom") (description "")
-                                 (scope :all) help operations readonly-p
+                                 (scope :all) help input-schema operations readonly-p
                                  label (builtin nil) source)
                       lambda-list &body body)
   "Define and live-register a tool command [[NAME]]{...}.
@@ -261,8 +263,9 @@ BODY returns a JSON hash-table (via JOBJ) and runs inside error protection."
       :description ,description
       :scope ,scope
       :prompt-help ,(or help
-                        (format nil "To use ~A, start your reply with ~A followed by one JSON object and stop. ~A"
+                        (format nil "Use native tool infinity_~A (text fallback ~A{...} when native tools are unavailable). ~A"
                                 name prefix-str description))
+      :input-schema ,input-schema
       :operations ,operations
       :readonly-p ,readonly-p
       :label ,label

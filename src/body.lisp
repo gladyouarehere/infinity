@@ -75,6 +75,7 @@
 (defun subagent-system-prompt ()
   (concatenate 'string
                "You are an Infinity subagent. Answer only the given task concisely. You cannot delegate. "
+               "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. "
                (commands-prompt-help :scope :all)
                +external-lisp-guidance+
                +file-edit-guidance+))
@@ -103,6 +104,7 @@
                  "4. Make reusable capabilities survive restart: Save the definition with a concise docstring in src/extensions/<topic>.lisp and activate it via [[lisp]]{\"op\":\"activate\",\"paths\":[\"src/extensions/<topic>.lisp\"],\"summary\":\"...\"}. A defun evaluated only in the running image is not saved. Call the activated function to answer the current request. "
                  "5. Live retrospection & self-debugging: You can inspect your own past and current-turn tool calls, exact inputs, outputs, errors, timings, diffs, and revision history at any time via [[lisp]]{\"op\":\"history\"} (e.g. {\"op\":\"history\",\"limit\":10} or {\"op\":\"history\",\"status\":\"error\"} or {\"op\":\"history\",\"call_id\":\"c12\"}) or programmatically in Lisp via (session-command-history). Whenever a step fails, looks wasteful, produces unexpected output, or the user asks what you just did, review your recent tool history, verify whether your actions made sense, diagnose any bug in your own tools or code, and fix it live. "
                  +external-lisp-guidance+
+                 "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. Keep [[delegate]]...[[/delegate]] as a plain text block. "
                  (commands-prompt-help :scope :orchestrator)
                  +file-edit-guidance+
                  (if (plusp (length eco))

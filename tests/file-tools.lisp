@@ -144,4 +144,125 @@
                     (= calls 13)
                     (equal "pin in a haystack" (uiop:read-file-line "note")))))
       (dolist (path '("/etc/passwd" "../note" ".env" "alias"))
-        (check "workspace path escape rejected" (nth-value 1 (ignore-errors (workspace-tool-path path))))))))
+        (check "workspace path escape rejected" (nth-value 1 (ignore-errors (workspace-tool-path path)))))
+      ;; Complete structured-tool-specs schemas for git, lisp, and custom defcommand tools.
+      (let* ((specs (structured-tool-specs))
+             (git-spec (find "infinity_git" specs :key (lambda (s) (gethash "name" s)) :test #'equal))
+             (lisp-spec (find "infinity_lisp" specs :key (lambda (s) (gethash "name" s)) :test #'equal))
+             (git-props (gethash "properties" (gethash "inputSchema" git-spec)))
+             (lisp-props (gethash "properties" (gethash "inputSchema" lisp-spec))))
+        (check "infinity_git schema includes all git-build-argv parameters"
+               (every (lambda (k) (nth-value 1 (gethash k git-props)))
+                      '("op" "stat" "oneline" "all" "action" "remote" "branch" "set_upstream"
+                        "create" "start_point" "path" "source" "start_line" "end_line")))
+        (check "infinity_lisp schema includes all dispatch-lisp-call parameters"
+               (every (lambda (k) (nth-value 1 (gethash k lisp-props)))
+                      '("op" "summary" "test_code" "timeout" "apropos" "limit" "call_id" "turn_id"
+                        "command" "status" "query" "kind" "include_source" "include_details"
+                        "include_revisions" "revision"))))
+      ;; Custom defcommand schemas (permissive fallback vs explicit :input-schema) and mid-turn refresh.
+      (unwind-protect
+           (progn
+             (defcommand "custom_echo" (:description "Echo text." :scope :all) (args)
+               (jobj "echo" (gethash "text" args "")))
+             (defcommand "custom_typed"
+                 (:description "Typed tool." :scope :all
+                  :input-schema (jobj "type" "object"
+                                      "properties" (jobj "n" (jobj "type" "integer"))
+                                      "required" #("n")
+                                      "additionalProperties" :false))
+                 (args)
+               (jobj "double" (* 2 (gethash "n" args 0))))
+             (let* ((specs (structured-tool-specs))
+                    (echo-spec (find "infinity_custom_echo" specs :key (lambda (s) (gethash "name" s)) :test #'equal))
+                    (typed-spec (find "infinity_custom_typed" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
+               (check "Custom defcommand without schema gets permissive object schema"
+                      (and echo-spec
+                           (eq :true (gethash "additionalProperties" (gethash "inputSchema" echo-spec)))))
+               (check "Custom defcommand with :input-schema uses exact schema"
+                      (and typed-spec
+                           (nth-value 1 (gethash "n" (gethash "properties" (gethash "inputSchema" typed-spec)))))))
+             (let ((*request-provider* "openrouter")
+                   (round 0)
+                   (saw-new-tool nil))
+               (call-with-file-tools
+                (lambda (req emit)
+                  (case (incf round)
+                    (1 (funcall emit :tool-calls
+                                (vector (jobj "id" "c1" "type" "function"
+                                              "function" (jobj "name" "infinity_custom_echo"
+                                                               "arguments" "{\"text\":\"hi\"}"))))
+                       (defcommand "custom_midturn" (:description "Added mid-turn." :scope :all) (args)
+                         (declare (ignore args))
+                         (jobj "ok" :true)))
+                    (2 (setf saw-new-tool
+                             (not (null (find "infinity_custom_midturn" (gethash "tools" req)
+                                              :key (lambda (tdef) (gethash "name" (gethash "function" tdef)))
+                                              :test #'equal))))
+                       (funcall emit :text "done")))
+                  (funcall emit :done nil))
+                (jobj "model" "test/model" "messages" #())
+                #'identity)
+               (check "Newly registered defcommand appears in OpenRouter tools on the next round"
+                      saw-new-tool)))
+        (ignore-errors (unregister-command "custom_echo"))
+        (ignore-errors (unregister-command "custom_typed"))
+        (ignore-errors (unregister-command "custom_midturn")))
+      ;; Top-level :null optional arguments are stripped cleanly.
+      (multiple-value-bind (res failed)
+          (invoke-openrouter-tool-call "infinity_file"
+                                       "{\"op\":\"list\",\"path\":null,\"pattern\":null,\"recursive\":null}")
+        (check "invoke-openrouter-tool-call strips top-level null optional args"
+               (and (not failed) (vectorp (gethash "entries" res)))))
+      (multiple-value-bind (res failed)
+          (structured-tool-call "infinity_gui"
+                                (jobj "op" "status" "symbol" :null "package" :null "code" :null "timeout" :null))
+        (check "structured-tool-call strips top-level null optional args for gui status"
+               (and (not failed) (equal "gui" (gethash "scope" res)))))
+      ;; Malformed JSON args and unknown/out-of-scope tool names return structured tool errors and recover.
+      (let ((*request-provider* "openrouter")
+            (*tool-execution-scope* :all)
+            (round 0)
+            (tool-contents '()))
+        (call-with-file-tools
+         (lambda (req emit)
+           (case (incf round)
+             (1 (funcall emit :tool-calls
+                         (vector (jobj "id" "bad_json" "type" "function"
+                                       "function" (jobj "name" "infinity_file" "arguments" "{broken"))
+                                 (jobj "id" "bad_name" "type" "function"
+                                       "function" (jobj "name" "infinity_lisp" "arguments" "{\"op\":\"status\"}")))))
+             (2 (let ((msgs (gethash "messages" req)))
+                  (setf tool-contents
+                        (list (gethash "content" (aref msgs (- (length msgs) 2)))
+                              (gethash "content" (aref msgs (- (length msgs) 1))))))
+                (funcall emit :text "recovered")))
+           (funcall emit :done nil))
+         (jobj "model" "test/model" "messages" #())
+         #'identity)
+        (check "Malformed JSON and out-of-scope native tool calls return structured errors and recover"
+               (and (= round 2)
+                    (search "\"error\":" (first tool-contents))
+                    (search "\"error\":" (second tool-contents)))))
+      ;; *tool-call-limit* enforced across batched native tool calls.
+      (let ((*request-provider* "openrouter")
+            (*tool-call-limit* 2)
+            (limit-hit nil))
+        (handler-case
+            (call-with-file-tools
+             (lambda (req emit)
+               (declare (ignore req))
+               (funcall emit :tool-calls
+                        (vector (jobj "id" "b1" "type" "function"
+                                      "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
+                                (jobj "id" "b2" "type" "function"
+                                      "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
+                                (jobj "id" "b3" "type" "function"
+                                      "function" (jobj "name" "infinity_file"
+                                                       "arguments" "{\"op\":\"write\",\"path\":\"blocked.txt\",\"content\":\"no\"}"))))
+               (funcall emit :done nil))
+             (jobj "model" "test/model" "messages" #())
+             #'identity)
+          (error (e) (setf limit-hit (search "call limit" (princ-to-string e)))))
+        (check "Tool call limit stops batched native tool calls before over-limit write"
+               (and limit-hit (not (probe-file "blocked.txt"))))))))

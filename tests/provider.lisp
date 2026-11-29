@@ -236,4 +236,248 @@
         (sb-thread:with-mutex (lock) (sb-thread:condition-broadcast release))
         (stop-http-server server)
         (when (sb-thread:thread-alive-p worker)
-          (sb-thread:terminate-thread worker))))))
+          (sb-thread:terminate-thread worker))))
+    ;; Native OpenRouter streaming tool_calls, reasoning_details, failure handling, and round-trip tests.
+    (let ((header (format nil "HTTP/2 200~%Content-Type: text/event-stream~%~%")))
+      (flet ((decode-sse (wire)
+               (let ((events '()))
+                 (with-input-from-string (input (concatenate 'string header wire))
+                   (read-openrouter-response input (lambda (k v) (push (list k v) events))))
+                 (nreverse events))))
+        ;; 1. Fragmented delta.tool_calls: split name/args, parallel calls, reused index with new id,
+        ;;    omitted index/type, trailing usage-only chunk.
+        (let* ((wire
+                 (concatenate
+                  'string
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"infinity_\",\"arguments\":\"\"}}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"{\\\"op\\\":\\\"list\\\"\"}}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}},{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"infinity_git\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_c\",\"function\":{\"name\":\"infinity_lisp\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_d\",\"function\":{\"name\":\"infinity_gui\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}~%~%")
+                  (format nil "data: {\"choices\":[],\"usage\":{\"total_tokens\":42}}~%~%")
+                  (format nil "data: [DONE]~%~%")))
+               (events (decode-sse wire))
+               (tc-event (find :tool-calls events :key #'first))
+               (calls (second tc-event)))
+          (check "OpenRouter SSE aggregates split, parallel, reused-index, and index-less tool_calls"
+                 (and tc-event (= 4 (length calls))
+                      (equal "call_a" (gethash "id" (aref calls 0)))
+                      (equal "infinity_file" (gethash "name" (gethash "function" (aref calls 0))))
+                      (equal "{\"op\":\"list\"}" (gethash "arguments" (gethash "function" (aref calls 0))))
+                      (equal "call_c" (gethash "id" (aref calls 1)))
+                      (equal "infinity_lisp" (gethash "name" (gethash "function" (aref calls 1))))
+                      (equal "call_b" (gethash "id" (aref calls 2)))
+                      (equal "function" (gethash "type" (aref calls 2)))
+                      (equal "call_d" (gethash "id" (aref calls 3)))
+                      (find :progress events :key #'first))))
+        ;; 2. Reasoning details merging: Anthropic text+signature, Gemini text+encrypted sharing index 0,
+        ;;    OpenAI summary+encrypted, and fallback reasoning_content.
+        (let* ((wire
+                 (concatenate
+                  'string
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"format\":\"anthropic-claude-v1\",\"index\":0,\"text\":\"Step 1. \"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"format\":\"anthropic-claude-v1\",\"index\":0,\"text\":\"Step 2.\"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"format\":\"anthropic-claude-v1\",\"index\":0,\"signature\":\"SIG123\"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"format\":\"google-gemini-v1\",\"index\":0,\"id\":\"call_1\",\"data\":\"ENC_A\"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"format\":\"google-gemini-v1\",\"index\":1,\"id\":\"call_2\",\"data\":\"ENC_B\"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"format\":\"openai-responses-v1\",\"index\":2,\"summary\":\"Sum \"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"format\":\"openai-responses-v1\",\"index\":2,\"summary\":\"done.\"}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"list\\\"}\"}}]}}]}~%~%")
+                  (format nil "data: [DONE]~%~%")))
+               (events (decode-sse wire))
+               (rd (second (find :reasoning-details events :key #'first))))
+          (check "OpenRouter merges reasoning.text+signature and summary while keeping encrypted blocks distinct"
+                 (and (vectorp rd) (= 4 (length rd))
+                      (equal "reasoning.text" (gethash "type" (aref rd 0)))
+                      (equal "Step 1. Step 2." (gethash "text" (aref rd 0)))
+                      (equal "SIG123" (gethash "signature" (aref rd 0)))
+                      (equal "reasoning.encrypted" (gethash "type" (aref rd 1)))
+                      (equal "ENC_A" (gethash "data" (aref rd 1)))
+                      (equal "reasoning.encrypted" (gethash "type" (aref rd 2)))
+                      (equal "ENC_B" (gethash "data" (aref rd 2)))
+                      (equal "reasoning.summary" (gethash "type" (aref rd 3)))
+                      (equal "Sum done." (gethash "summary" (aref rd 3))))))
+        (let* ((wire
+                 (concatenate
+                  'string
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Think \"}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep.\"}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"list\\\"}\"}}]}}]}~%~%")
+                  (format nil "data: [DONE]~%~%")))
+               (events (decode-sse wire))
+               (rf (second (find :reasoning events :key #'first))))
+          (check "OpenRouter preserves fallback reasoning_content when reasoning_details is absent"
+                 (and (consp rf) (equal "reasoning_content" (car rf)) (equal "Think deep." (cdr rf)))))
+        ;; 3. Failure modes: length finish, truncated stream, missing id/name, empty tool_calls finish.
+        (let ((emitted-calls nil) (failed nil))
+          (handler-case
+              (with-input-from-string
+                  (input (concatenate 'string header
+                                      (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"write\\\"\"}}]}}]}~%~%")
+                                      (format nil "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}~%~%")
+                                      (format nil "data: [DONE]~%~%")))
+                (read-openrouter-response input (lambda (k v) (declare (ignore v)) (when (eq k :tool-calls) (setf emitted-calls t)))))
+            (openrouter-error () (setf failed t)))
+          (check "finish_reason length mid-tool-call fails and executes zero calls"
+                 (and failed (not emitted-calls))))
+        (let ((emitted-calls nil) (failed nil))
+          (handler-case
+              (with-input-from-string
+                  (input (concatenate 'string header
+                                      (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"list\\\"}\"}}]}}]}~%~%")))
+                (read-openrouter-response input (lambda (k v) (declare (ignore v)) (when (eq k :tool-calls) (setf emitted-calls t)))))
+            (openrouter-error () (setf failed t)))
+          (check "Truncated SSE stream without [DONE] emits zero tool calls"
+                 (and failed (not emitted-calls))))
+        (dolist (bad-wire
+                 (list (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{}\"}}]}}]}~%~%data: [DONE]~%~%")
+                       (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"arguments\":\"{}\"}}]}}]}~%~%data: [DONE]~%~%")))
+          (let ((failed nil))
+            (handler-case (decode-sse bad-wire)
+              (openrouter-error () (setf failed t)))
+            (check "Tool call missing id or function name fails cleanly" failed)))
+        (let ((empty-err nil))
+          (handler-case
+              (decode-sse (format nil "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}~%~%data: [DONE]~%~%"))
+            (openrouter-empty-reply () (setf empty-err t)))
+          (check "finish_reason tool_calls with zero calls signals openrouter-empty-reply for retry" empty-err))))
+    ;; 4. openrouter-model-options caches supported_parameters for tools vs text-only models.
+    (progn
+      (openrouter-model-options
+       "{\"data\":[{\"id\":\"test/with-tools\",\"supported_parameters\":[\"temperature\",\"tools\",\"tool_choice\"]},{\"id\":\"test/no-tools\",\"supported_parameters\":[\"temperature\"]}]}")
+      (check "Catalog caches native tool support per OpenRouter model"
+             (and (openrouter-model-supports-tools-p "test/with-tools")
+                  (not (openrouter-model-supports-tools-p "test/no-tools"))
+                  (openrouter-model-supports-tools-p "test/unknown-model")))
+      (let ((*request-provider* "openrouter")
+            (seen-tools :unset))
+        (call-with-file-tools
+         (lambda (req emit)
+           (setf seen-tools (nth-value 1 (gethash "tools" req)))
+           (funcall emit :text "plain")
+           (funcall emit :done nil))
+         (jobj "model" "test/no-tools" "messages" #())
+         #'identity)
+        (check "OpenRouter omits tools for models whose catalog lacks tools support"
+               (not seen-tools))))
+    ;; 5. End-to-end run-model-step + read-openrouter-response batched native tool loop & scoping.
+    (with-temp-dir (workspace)
+      (uiop:with-current-directory (workspace)
+        (with-open-file (out "hello.txt" :direction :output :if-does-not-exist :create)
+          (write-line "world" out))
+        (let ((session (open-session workspace))
+              (header (format nil "HTTP/2 200~%Content-Type: text/event-stream~%~%"))
+              (requests '())
+              (round 0))
+          (unwind-protect
+               (let* ((prompt (accept-prompt session "test/with-tools" "Read hello.txt and write out.txt"))
+                      (res
+                        (run-model-step
+                         session prompt
+                         (lambda (req emit)
+                           (push (json-decode (json-encode req)) requests)
+                           (let ((wire
+                                   (case (incf round)
+                                     (1 (concatenate
+                                         'string header
+                                         (format nil "data: {\"choices\":[{\"delta\":{\"content\":\"Working on it.\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"Plan\"}]}}]}~%~%")
+                                         (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"read\\\",\\\"path\\\":\\\"hello.txt\\\"}\"}},{\"index\":1,\"id\":\"tc_2\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"write\\\",\\\"path\\\":\\\"out.txt\\\",\\\"content\\\":\\\"copied\\\"}\"}}]}}]}~%~%")
+                                         (format nil "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}~%~%")
+                                         (format nil "data: [DONE]~%~%")))
+                                     (t (concatenate
+                                         'string header
+                                         (format nil "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"},\"finish_reason\":\"stop\"}]}~%~%")
+                                         (format nil "data: [DONE]~%~%"))))))
+                             (with-input-from-string (input wire)
+                               (read-openrouter-response input emit))
+                             (funcall emit :done nil)))
+                         (constantly nil)))
+                      (ordered (nreverse requests))
+                      (req1 (first ordered))
+                      (req2 (second ordered))
+                      (tools1 (gethash "tools" req1))
+                      (tool-names1 (map 'list (lambda (tdef) (gethash "name" (gethash "function" tdef))) tools1))
+                      (msgs2 (gethash "messages" req2))
+                      (asst (aref msgs2 (- (length msgs2) 3)))
+                      (t1 (aref msgs2 (- (length msgs2) 2)))
+                      (t2 (aref msgs2 (- (length msgs2) 1)))
+                      (events (session-events session)))
+                 (check "OpenRouter native tool turn sends scoped tools, executes batch, preserves reasoning_details, resets narration, and completes"
+                        (and (= round 2)
+                             (equal "assistant.completed" (gethash "event" res))
+                             (equal "All done." (gethash "text" res))
+                             (equal "auto" (gethash "tool_choice" req1))
+                             (member "infinity_file" tool-names1 :test #'equal)
+                             (member "infinity_lisp" tool-names1 :test #'equal)
+                             (member "infinity_gui" tool-names1 :test #'equal)
+                             (equal "assistant" (gethash "role" asst))
+                             (equal "Working on it." (gethash "content" asst))
+                             (= 2 (length (gethash "tool_calls" asst)))
+                             (= 1 (length (gethash "reasoning_details" asst)))
+                             (equal "tool" (gethash "role" t1))
+                             (equal "tc_1" (gethash "tool_call_id" t1))
+                             (search "world" (gethash "content" t1))
+                             (equal "tool" (gethash "role" t2))
+                             (equal "tc_2" (gethash "tool_call_id" t2))
+                             (equal "copied" (uiop:read-file-string "out.txt"))
+                             (find "assistant.reset" events :key (lambda (e) (gethash "event" e)) :test #'equal)
+                             (= 2 (count-if (lambda (e) (equal "command.finished" (gethash "event" e))) events)))))
+            (close-session session)))
+        ;; Verify subagent scope excludes orchestrator-only tools (infinity_lisp, infinity_gui).
+        (let ((*tool-execution-scope* :all))
+          (let* ((sub-tools (openrouter-tool-definitions))
+                 (names (map 'list (lambda (tdef) (gethash "name" (gethash "function" tdef))) sub-tools)))
+            (check "Subagent OpenRouter tool definitions exclude orchestrator-only tools"
+                   (and (member "infinity_file" names :test #'equal)
+                        (not (member "infinity_lisp" names :test #'equal))
+                        (not (member "infinity_gui" names :test #'equal))))))
+        ;; 6. Local HTTP server round-trip through provider-transport inside call-with-file-tools.
+        (let* ((http-round 0)
+               (captured-bodies '())
+               (server
+                 (start-http-server
+                  0
+                  (lambda (method path headers body)
+                    (declare (ignore method path headers))
+                    (push (json-decode (sb-ext:octets-to-string body :external-format :utf-8))
+                          captured-bodies)
+                    (http-response
+                     200 "text/event-stream"
+                     (lambda (stream)
+                       (let ((payload
+                               (if (= 1 (incf http-round))
+                                   (concatenate
+                                    'string
+                                    (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"http_tc_1\",\"type\":\"function\",\"function\":{\"name\":\"infinity_file\",\"arguments\":\"{\\\"op\\\":\\\"read\\\",\\\"path\\\":\\\"hello.txt\\\"}\"}}]}}]}~%~%")
+                                    (format nil "data: [DONE]~%~%"))
+                                   (concatenate
+                                    'string
+                                    (format nil "data: {\"choices\":[{\"delta\":{\"content\":\"Read world.\"},\"finish_reason\":\"stop\"}]}~%~%")
+                                    (format nil "data: [DONE]~%~%")))))
+                         (write-sequence (sb-ext:string-to-octets payload :external-format :utf-8) stream)
+                         (finish-output stream)))))))
+               (url (format nil "http://127.0.0.1:~D/" (http-server-port server))))
+          (unwind-protect
+               (let* ((*request-provider* "openrouter")
+                      (reply
+                        (with-output-to-string (out)
+                          (call-with-file-tools
+                           (lambda (req emit)
+                             (provider-transport url "test-key" req emit
+                                                 :protocol "=http" :connect-timeout 5 :max-time 30))
+                           (jobj "model" "test/with-tools" "stream" :true
+                                 "messages" (vector (jobj "role" "user" "content" "Read hello.txt")))
+                           (lambda (text) (write-string text out)))))
+                      (bodies (nreverse captured-bodies))
+                      (b1 (first bodies))
+                      (b2 (second bodies))
+                      (b2-msgs (gethash "messages" b2)))
+                 (check "provider-transport sends tools/tool_choice over HTTP and completes native tool round-trip"
+                        (and (= http-round 2)
+                             (equal "Read world." reply)
+                             (vectorp (gethash "tools" b1))
+                             (equal "auto" (gethash "tool_choice" b1))
+                             (equal "tool" (gethash "role" (aref b2-msgs (1- (length b2-msgs)))))
+                             (equal "http_tc_1" (gethash "tool_call_id" (aref b2-msgs (1- (length b2-msgs))))))))
+            (stop-http-server server)))))))
