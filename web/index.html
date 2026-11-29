@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Infinity</title>
+<link rel="icon" href="data:,">
 <style>
   :root {
     color-scheme: light dark;
@@ -2831,6 +2832,22 @@
     if (event.diff) bodyNodes.push(renderToolSection('Diff', event.diff, true));
     if (event.result) bodyNodes.push(renderToolSection('Result', prettyToolJson(event.result)));
     row.body.replaceChildren(...bodyNodes);
+    // Snapshots leave large results and diffs out; fetch them when the card is first opened.
+    row.needsDetails = Boolean(event.details_omitted);
+    if (row.needsDetails && !row.lazyBound) {
+      row.lazyBound = true;
+      row.details.addEventListener('toggle', () => {
+        if (!row.details.open || !row.needsDetails) return;
+        row.needsDetails = false;
+        const params = new URLSearchParams();
+        if (event.turn_id) params.set('turn_id', event.turn_id);
+        if (event.task_id) params.set('task_id', event.task_id);
+        fetch(`/api/calls/${encodeURIComponent(event.call_id)}?${params}`, { cache: 'no-store' })
+          .then(response => (response.ok ? response.json() : null))
+          .then(full => { if (full) renderToolCallEvent(full); else row.needsDetails = true; })
+          .catch(() => { row.needsDetails = true; });
+      });
+    }
 
     if (event.event === 'command.finished' && event.command === 'lisp') {
       loadCapabilities();

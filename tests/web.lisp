@@ -262,6 +262,27 @@
                       (and (= 1 (length rev-rows))
                            (equal "r2" (gethash "revision" (aref rev-rows 0)))
                            (eql (sb-posix:getpid) (gethash "pid" snap)))))
+             ;; 2c. Large results stay out of snapshots and load from /api/calls on demand.
+             (let ((big (make-string 3000 :initial-element #\x)))
+               (record-event session "command.started"
+                             "call_id" "c98" "command" "file" "op" "read" "summary" "big"
+                             "arguments" "{\"op\":\"read\"}" "status" "running"
+                             "task_id" "foreground" "turn_id" "u1")
+               (record-event session "command.finished"
+                             "call_id" "c98" "command" "file" "op" "read" "summary" "big"
+                             "status" "ok" "elapsed_ms" 1 "result" big
+                             "task_id" "foreground" "turn_id" "u1")
+               (let ((row (find "c98" (gethash "events" (web-test-snapshot port))
+                                :key (lambda (e) (gethash "call_id" e)) :test #'equal))
+                     (detail (http-test-request port "/api/calls/c98?turn_id=u1&task_id=foreground")))
+                 (check "Snapshots omit large tool results and /api/calls serves the full call"
+                        (and row
+                             (not (nth-value 1 (gethash "result" row)))
+                             (eq :true (gethash "details_omitted" row))
+                             (search "HTTP/1.1 200" detail)
+                             (search big detail)
+                             (search "arguments" detail)
+                             (search "HTTP/1.1 404" (http-test-request port "/api/calls/nope"))))))
              ;; 2a. Repeated call_id across different turns (e.g., legacy cross-restart journal) stays distinct
              (record-event session "command.started"
                            "call_id" "c1" "command" "file" "op" "list"

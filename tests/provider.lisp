@@ -117,6 +117,10 @@
                       (let ((event (run third (format nil "HTTP/2 400~%~%{\"error\":{\"code\":400,\"message\":\"context too long\"}}"))))
                         (and (equal "failed" (gethash "status" event))
                              (search "HTTP 400 (context too long)" (gethash "error" event)))))
+               (check "Mid-stream provider errors name the provider's message"
+                      (let ((event (run third (format nil "~Adata: {\"error\":{\"message\":\"upstream overloaded\"}}~%~%" header))))
+                        (and (equal "failed" (gethash "status" event))
+                             (search "(upstream overloaded)" (gethash "error" event)))))
                (check "Explicit null error field in SSE chunk does not fail the stream"
                       (let ((chunks '()))
                         (with-input-from-string

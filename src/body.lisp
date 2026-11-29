@@ -72,13 +72,18 @@
 (defparameter +external-lisp-guidance+
   "External SBCL applications you build must be live-editable from Infinity by default. This applies only to programs running in a separate SBCL process, not to code extending this harness; use [[lisp]] for the harness's own image. In the external application, reuse the infinity-live library to start and stop a private, same-user Unix socket. Wire the application's normal launcher and the harness client to the same application-specific socket automatically, with no flags or setup for the user. Do not expose Eval over HTTP or the network. Before delivery, verify that a request from Infinity evaluates in the running target PID without restarting it. If delegated, have the orchestrator verify the connection. ")
 
+(defparameter +own-harness-guidance+
+  "This harness runs one foreground turn at a time and yours holds it: a prompt you POST to this harness's own /api/prompts starts only after your response ends, so never wait for it. To test prompt handling end to end, boot a separate instance (INFINITY_PORT=0 sbcl --script boot.lisp --headless prints its URL) and send prompts there. Processes you start are stopped when your response ends; if you must stop one earlier, kill it by PID, never with a pkill/killall pattern, which also matches this harness. ")
+
 (defun subagent-system-prompt ()
   (concatenate 'string
                "You are an Infinity subagent. Answer only the given task concisely. You cannot delegate. "
                "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. "
                (commands-prompt-help :scope :all)
                +external-lisp-guidance+
-               +file-edit-guidance+))
+               +file-edit-guidance+
+               +own-harness-guidance+
+               (tool-budget-guidance)))
 
 (defvar +subagent-system-prompt+ "")
 
@@ -106,6 +111,8 @@
                  "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. Keep [[delegate]]...[[/delegate]] as a plain text block. "
                  (commands-prompt-help :scope :orchestrator)
                  +file-edit-guidance+
+                 +own-harness-guidance+
+                 (tool-budget-guidance)
                  (if (plusp (length eco))
                      (concatenate 'string (string #\Newline) eco (string #\Newline))
                      "")

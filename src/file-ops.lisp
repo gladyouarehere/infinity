@@ -6,9 +6,10 @@
 ;;; Core workspace file primitives: read, write, replace_text, replace_lines, delete.
 ;;; Shares serialization mutexes, limits, and UTF-8 rules with file-edit.lisp.
 
-(defparameter *file-read-default-lines* 200)
-(defparameter *file-read-max-lines* 400)
-(defparameter *file-read-max-chars* 32768)
+;; Large windows let a model read a whole file in one call; each extra call resends the conversation.
+(defparameter *file-read-default-lines* 400)
+(defparameter *file-read-max-lines* 1000)
+(defparameter *file-read-max-chars* 65536)
 (defparameter *file-diff-max-chars* 8000)
 
 (defun file-content-version (bytes)
@@ -508,3 +509,58 @@ Pass END-LINE = (1- START-LINE) to insert before START-LINE; pass empty content/
       (jobj "path" (if (stringp path) path (namestring path))
             "deleted" :false
             "error" (princ-to-string c)))))
+
+(defun lisp-balance-problem (text)
+  "Describe the first unbalanced parenthesis or unterminated string in Lisp source TEXT, or NIL.
+Skips strings, |symbols|, ; and #| |# comments, and #\\ character literals."
+  (let ((stack '()) (swallowed nil) (line 1) (col 1) (i 0) (n (length text)))
+    (labels ((peek (k) (and (< (+ i k) n) (char text (+ i k))))
+             (step1 ()
+               (if (char= (char text i) #\Newline) (setf line (1+ line) col 1) (incf col))
+               (incf i))
+             (skip-delimited (close what)
+               (let ((start-line line) (start-col col))
+                 (step1)
+                 (loop while (and (< i n) (char/= (char text i) close))
+                       do (when (char= (char text i) #\\) (step1))
+                          (when (< i n) (step1)))
+                 (if (< i n)
+                     (step1)
+                     (return-from lisp-balance-problem
+                       (format nil "Unterminated ~A starting at line ~D, column ~D." what start-line start-col))))))
+      (loop while (< i n) do
+        (let ((ch (char text i)))
+          (cond
+            ((char= ch #\;)
+             (loop while (and (< i n) (char/= (char text i) #\Newline)) do (step1)))
+            ((and (char= ch #\#) (eql (peek 1) #\|))
+             (step1) (step1)
+             (let ((depth 1))
+               (loop while (and (< i n) (plusp depth))
+                     do (cond ((and (char= (char text i) #\|) (eql (peek 1) #\#)) (decf depth) (step1) (step1))
+                              ((and (char= (char text i) #\#) (eql (peek 1) #\|)) (incf depth) (step1) (step1))
+                              (t (step1))))))
+            ((and (char= ch #\#) (eql (peek 1) #\\))
+             (step1) (step1)
+             (when (< i n) (step1))
+             (loop while (and (< i n) (alphanumericp (char text i))) do (step1)))
+            ((char= ch #\") (skip-delimited #\" "string"))
+            ((char= ch #\|) (skip-delimited #\| "|symbol|"))
+            ((char= ch #\\) (step1) (when (< i n) (step1)))
+            ((char= ch #\()
+             ;; Top-level forms start in column 1, so one opening there while another is open was swallowed.
+             (when (and stack (= col 1) (null swallowed)) (setf swallowed line))
+             (push (cons line col) stack)
+             (step1))
+            ((char= ch #\))
+             (unless stack
+               (return-from lisp-balance-problem
+                 (format nil "Unmatched ) at line ~D, column ~D." line col)))
+             (pop stack)
+             (unless stack (setf swallowed nil))
+             (step1))
+            (t (step1))))))
+    (when stack
+      (destructuring-bind (open-line . open-col) (car (last stack))
+        (format nil "Unclosed ( opened at line ~D, column ~D~@[; the form at line ~D, column 1 is still inside it, so it probably lacks a ) just before that line~]."
+                open-line open-col swallowed)))))

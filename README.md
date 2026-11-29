@@ -67,13 +67,13 @@ Agents call workspace file operations by returning one `[[file]]` prefix followe
 [[file]]{"op":"edit","path":"src/example.lisp","pattern":"foo","replacement":"bar"}
 ```
 
-`list` matches basenames; `read` returns a bounded UTF-8 line range with a stable content `version` token; `grep` matches individual lines; `write` creates new files (including parent directories) or replaces existing ones when given `expected_version` or `"overwrite":true`; `replace_text` performs exact single- or multi-line literal replacement (returning a unified diff and new `version`); `replace_lines` replaces, inserts (`end_line = start_line - 1`), or deletes (`content: ""`) a 1-based inclusive range; `delete` removes a regular workspace file; `edit` previews and applies line-wise regex substitutions.
+`list` matches basenames; `read` returns up to 1,000 lines or 64 KB of UTF-8 per call (400 lines when `end_line` is omitted) with a stable content `version` token; `grep` returns one entry per matching line, with the column and text of its first match; `write` creates new files (including parent directories) or replaces existing ones when given `expected_version` or `"overwrite":true`; `replace_text` performs exact single- or multi-line literal replacement (returning a unified diff and new `version`); `replace_lines` replaces, inserts (`end_line = start_line - 1`), or deletes (`content: ""`) a 1-based inclusive range; `delete` removes a regular workspace file; `edit` previews and applies line-wise regex substitutions.
 
-Saves are serialized per file and written via atomic temp-file rename while preserving file permissions and line endings. Paths must stay relative to the running workspace with no hidden entries or symlinks.
+Saves are serialized per file and written via atomic temp-file rename while preserving file permissions and line endings. A successful edit of a `.lisp` or `.asd` file whose parentheses or strings don't balance still saves, and its result carries `lisp_balance` with the line of the unclosed form or stray `)`. Paths must stay relative to the running workspace with no hidden entries or symlinks.
 
 ### Process execution
 
-`[[process]]` runs local programs directly with an argument vector, a filtered child environment, bounded stdout and stderr, a timeout and cancellation support. The system prompt favors native Lisp for reusable logic and direct execution for project toolchains such as compilers and test runners. Recognized shells, inline scripts and replaceable utilities receive an advisory `lisp_first_hint`.
+`[[process]]` runs local programs directly with an argument vector, a filtered child environment, bounded stdout and stderr, a timeout of up to 600 seconds and cancellation support. Every child carries a marker for its response loop; when the loop ends, Infinity stops processes still carrying it, including ones detached with `setsid` or `nohup`. The system prompt favors native Lisp for reusable logic and direct execution for project toolchains such as compilers and test runners. Recognized shells, inline scripts and replaceable utilities receive an advisory `lisp_first_hint`.
 
 ```text
 [[process]]{"op":"run","program":"pytest","args":["-q"],"cwd":".","timeout":30}

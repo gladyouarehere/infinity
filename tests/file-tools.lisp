@@ -126,6 +126,10 @@
         (check "XML-wrapped write executes once" (equal "from wrapper" (uiop:read-file-line "wrapped"))))
       (check "default tool call limit supports multi-step coding and self-modification workflows"
              (>= *tool-call-limit* 96))
+      (let ((*tool-call-limit* 96))
+        (check "Results report tool_calls_left only once the budget runs low"
+               (and (null (gethash "tool_calls_left" (tool-budget-note (jobj "ok" :true) 10)))
+                    (eql 6 (gethash "tool_calls_left" (tool-budget-note (jobj "ok" :true) 90))))))
       (let ((*tool-call-limit* 12)
             (calls 0))
         (check "the thirteenth tool call is skipped, and a call in the summary round ends the turn"
@@ -309,6 +313,23 @@
              (and (eq :true (gethash "applied" (dispatch-file-call "[[file]]{\"path\":\"inferred\",\"content\":\"one\\n\"}")))
                   (eq :true (gethash "applied" (dispatch-file-call "[[file]]{\"path\":\"inferred\",\"old_text\":\"one\",\"new_text\":\"two\"}")))
                   (equal (format nil "two~%") (uiop:read-file-string "inferred"))))
+      (check "Lisp balance check ignores parens in strings, comments and character literals"
+             (null (lisp-balance-problem (format nil "(defun a () \"(\" #\\( ; )~%  #| ) |# 'x)~%"))))
+      (check "Lisp balance check names an unclosed form and the swallowed top-level form"
+             (let ((problem (lisp-balance-problem (format nil "(defun a ()~%  (list 1)~%(defun b () 2)~%"))))
+               (and (search "opened at line 1, column 1" problem)
+                    (search "form at line 3, column 1" problem))))
+      (check "Lisp balance check reports an extra close paren and an unterminated string"
+             (and (search "Unmatched ) at line 2, column 4" (lisp-balance-problem (format nil "(a)~%(b))~%")))
+                  (search "Unterminated string starting at line 1, column 4"
+                          (lisp-balance-problem (format nil "(a \"oops)~%")))))
+      (check "Writing an unbalanced .lisp file saves it and flags the problem"
+             (let ((bad (dispatch-file-call "[[file]]{\"op\":\"write\",\"path\":\"bad.lisp\",\"content\":\"(defun a ()\\n\"}"))
+                   (good (dispatch-file-call "[[file]]{\"op\":\"write\",\"path\":\"good.lisp\",\"content\":\"(defun a () 1)\\n\"}")))
+               (and (eq :true (gethash "applied" bad))
+                    (search "Unclosed" (gethash "lisp_balance" bad))
+                    (eq :true (gethash "applied" good))
+                    (not (nth-value 1 (gethash "lisp_balance" good))))))
       ;; Tool descriptions clarify image boundaries, thread safety, and executables scope.
       (let* ((specs (structured-tool-specs))
              (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))

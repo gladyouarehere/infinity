@@ -22,13 +22,13 @@ The following paths are relative to the loopback origin. Use JSON for requests, 
 
 | Method and path | Request or response |
 | --- | --- |
-| `GET /api/session` | Current session ID, revision, model, ordered timeline, task states and `cursor` from one consistent snapshot. Include accumulated partial text and running calls. Optional `session_id` selects an archived session when following a history link. |
+| `GET /api/session` | Current session ID, revision, model, ordered timeline, task states and `cursor` from one consistent snapshot. Include accumulated partial text and running calls. Results and diffs longer than 2,048 characters are left out of tool rows, which then carry `details_omitted: true`. Optional `session_id` selects an archived session when following a history link. |
 | `POST /api/prompts` | Body contains `session_id`, client-generated `submission_id`, `mode` (`chat` or `change`) and `text`. Return 202 with `turn_id`, `task_id`, status. A duplicate submission returns the original IDs. |
 | `POST /api/tasks/<id>/stop` | Request cancellation. Stop at the earliest safe point, terminate an owned provider/process child when applicable and report its outcome. Preserve completed effects. |
 | `GET /api/events?after=<cursor>` | SSE replay after cursor, then live events. On native reconnect use `Last-Event-ID` in preference to the initial query. |
 | `GET /api/capabilities` | Current revision and groups of public definitions, including names, descriptions, schemas and source references. |
 | `GET /api/history` | Page of calls and a pagination cursor. Accept filters `session_id`, `capability`, `command`, `status`, `q` and `before`. |
-| `GET /api/calls/<id>` | Sanitized command detail, diff, source reference, session and turn IDs. |
+| `GET /api/calls/<id>` | One tool call's full row: arguments, result, diff, status, timing, session and turn IDs. Optional `turn_id` and `task_id` disambiguate call IDs reused across turns. The browser loads it when an omitted card is opened. |
 | `GET /api/source?revision=<rev>&path=<path>` | Read one tracked source file from the specified revision with line numbers or line offsets. |
 | `GET /api/revisions/<rev>` | Revision, parent, summary and changed paths with their diffs. |
 

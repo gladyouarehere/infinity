@@ -126,6 +126,33 @@
 (defun web-public-event (event)
   (web-public-copy event (jobj)))
 
+(defparameter +web-inline-detail-chars+ 2048)
+
+(defun web-trim-command-row (row)
+  "Leave large results and diffs out of snapshot ROW; the UI fetches them from /api/calls."
+  (dolist (field '("result" "diff"))
+    (let ((value (gethash field row)))
+      (when (and (stringp value) (> (length value) +web-inline-detail-chars+))
+        (remhash field row)
+        (setf (gethash "details_omitted" row) :true))))
+  row)
+
+(defun web-call-detail (session call-id turn-id task-id)
+  "Full public row for one tool call, with its started arguments, or NIL."
+  (let ((started nil) (finished nil))
+    (sb-thread:with-mutex ((session-mutex session))
+      (loop for event across (session-events session)
+            when (and (equal call-id (gethash "call_id" event))
+                      (or (null turn-id) (equal turn-id (gethash "turn_id" event)))
+                      (or (null task-id) (equal task-id (gethash "task_id" event))))
+              do (cond ((equal "command.started" (gethash "event" event)) (setf started event))
+                       ((equal "command.finished" (gethash "event" event)) (setf finished event)))))
+    (when (or started finished)
+      (let ((row (web-public-copy (or finished started) (jobj))))
+        (when (and started finished (not (nth-value 1 (gethash "arguments" finished))))
+          (setf (gethash "arguments" row) (gethash "arguments" started)))
+        row))))
+
 (defun web-reply-event-p (event)
   (or (string= (gethash "event" event) "assistant.delta")
       (string= (gethash "event" event) "assistant.reset")
@@ -165,13 +192,13 @@
                                      (not (nth-value 1 (gethash "arguments" finished))))
                             (setf (gethash "arguments" row) (gethash "arguments" event)))
                           (setf (gethash key command-rows) row)
-                          (push row visible)))))
+                          (push (web-trim-command-row row) visible)))))
                    ((string= name "command.finished")
                     (let ((key (command-event-key event)))
                       (when (and key (not (gethash key command-rows)))
                         (let ((row (web-public-event event)))
                           (setf (gethash key command-rows) row)
-                          (push row visible)))))
+                          (push (web-trim-command-row row) visible)))))
                    ((web-reply-event-p event)
                     (let ((row (gethash id rows))
                           (terminal (gethash id terminals)))
@@ -665,6 +692,14 @@ hot-patch running routes immediately without restarting SBCL."
       ((and (string= method "GET") (string= path "/api/session"))
        (http-response 200 "application/json; charset=utf-8"
                       (web-session-state session model provider providers task-controller)))
+      ((and (string= method "GET") (> (length path) 11) (string= "/api/calls/" path :end2 11))
+       (let ((row (web-call-detail session (subseq path 11 (position #\? path))
+                                   (web-query-param path "turn_id")
+                                   (web-query-param path "task_id"))))
+         (if row
+             (http-response 200 "application/json; charset=utf-8" (json-encode row))
+             (http-response 404 "application/json; charset=utf-8"
+                            (json-encode (jobj "error" "Unknown tool call."))))))
       ((and (string= method "GET") (string= path "/api/capabilities"))
        (http-response 200 "application/json; charset=utf-8"
                       (json-encode (capabilities-json))))

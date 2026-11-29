@@ -547,7 +547,9 @@ The owning transport reaps each child in its own cleanup."
       (openrouter-fail "Invalid event in the OpenRouter stream."))
     (let ((err (gethash "error" object)))
       (when (and err (not (eq err :null)))
-        (openrouter-fail "OpenRouter reported an error during streaming.")))
+        (openrouter-fail "OpenRouter reported an error during streaming~@[ (~A)~]."
+                         (let ((msg (and (hash-table-p err) (gethash "message" err))))
+                           (and (stringp msg) (plusp (length msg)) (subseq msg 0 (min 500 (length msg))))))))
     (when (and *evaluation-observer* (hash-table-p (gethash "usage" object)))
       (setf *provider-usage* (gethash "usage" object)))
     (let ((choices (gethash "choices" object)))

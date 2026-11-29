@@ -11,9 +11,10 @@
 (defstruct (http-response (:constructor http-response (status content-type body)))
   status content-type body)
 
-(defconstant +http-line-limit+ 8192)
-(defconstant +http-header-count+ 100)
-(defconstant +http-body-limit+ 1048576)
+;; Parameters, not constants: a running image cannot change a defconstant, so tuning one would block live activation.
+(defparameter +http-line-limit+ 8192)
+(defparameter +http-header-count+ 100)
+(defparameter +http-body-limit+ 1048576)
 
 (defun http-split (text separator)
   (let ((start 0) (parts '()))

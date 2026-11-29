@@ -17,6 +17,15 @@
                     (equal "" (gethash "stderr" res)))))
       (check "process run treats an omitted op as run"
              (equal "hi" (gethash "stdout" (process-test-call (jobj "program" "printf" "args" #("hi"))))))
+      (let* ((*process-scope* (make-process-scope))
+             (res (process-test-call (jobj "op" "run" "program" "sh"
+                                           "args" #("-c" "setsid sleep 300 >/dev/null 2>&1 & echo $!"))))
+             (pid (parse-integer (gethash "stdout" res) :junk-allowed t)))
+        (check "a detached child of a response loop is found and stopped when the loop ends"
+               (and pid
+                    (member pid (process-scope-pids (car *process-scope*)))
+                    (member pid (stop-process-scope *process-scope*))
+                    (null (process-scope-pids (car *process-scope*))))))
       ;; Native-Lisp-first hints nudge against shells/inline scripts/userland utilities
       (check "process-native-lisp-hint nudges on shells, inline scripts, and re-implementable CLI utilities, not project runtimes"
              (and (search "infinity_lisp" (process-native-lisp-hint "bash" '("-c" "ls")))

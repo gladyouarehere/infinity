@@ -13,16 +13,16 @@
                                        (format nil "alpha one~%beta alpha two~%third line~%alpha alpha~%")))
           (numbers (file-search-test-file dir "numbers.txt" "v12 and v345~%")))
       (let ((result (file-search-tool file "alpha" nil)))
-        (check "grep returns all matches in file order"
-               (equal '(1 2 4 4)
+        (check "grep returns one match per matching line in file order"
+               (equal '(1 2 4)
                       (loop for m across (gethash "matches" result)
                             collect (gethash "line" m))))
-        (check "grep reports one-based columns"
-               (equal '(1 6 1 7)
+        (check "grep reports the one-based column of the first match on each line"
+               (equal '(1 6 1)
                       (loop for m across (gethash "matches" result)
                             collect (gethash "column" m))))
         (check "grep reports the matched text"
-               (equal '("alpha" "alpha" "alpha" "alpha")
+               (equal '("alpha" "alpha" "alpha")
                       (loop for m across (gethash "matches" result)
                             collect (gethash "match" m))))
         (check "grep reports the containing line"
@@ -34,7 +34,7 @@
                     (stringp (json-encode result)))))
       (let ((result (file-search-tool numbers "[0-9]+" nil)))
         (check "grep uses the shared regex compiler"
-               (equal '("12" "345")
+               (equal '("12")
                       (loop for m across (gethash "matches" result)
                             collect (gethash "match" m)))))
       (let ((result (file-search-tool file "^beta" nil)))
