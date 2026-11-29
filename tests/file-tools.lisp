@@ -111,6 +111,19 @@
                (equal "clean" (get-output-stream-string emitted))))
       (check "non-object JSON file call returns a clean error"
              (search "JSON object" (gethash "error" (dispatch-file-call "[[file]]123"))))
+      (let ((round 0) (request (jobj "messages" #())))
+        (call-with-file-tools
+         (lambda (req emit)
+           (if (= 1 (incf round))
+               (funcall emit :text
+                        (format nil "<tool_call>~%[[file]]{\"op\":\"write\",\"path\":\"wrapped\",\"content\":\"from wrapper\"}~%</tool_call>"))
+               (progn
+                 (check "XML-wrapped tool call returns a real result"
+                        (search "\"applied\":true" (gethash "content" (aref (gethash "messages" req) 1))))
+                 (funcall emit :text "done")))
+           (funcall emit :done nil))
+         request #'identity)
+        (check "XML-wrapped write executes once" (equal "from wrapper" (uiop:read-file-line "wrapped"))))
       (check "default tool call limit supports multi-step coding and self-modification workflows"
              (>= *tool-call-limit* 40))
       (let ((*tool-call-limit* 12)

@@ -250,22 +250,35 @@
     (values (funcall (command-spec-handler spec) call nil)
             (command-spec-label spec))))
 
+(defun tool-call-wrapper-inner (text)
+  "Strip one <tool_call>...</tool_call> wrapper; some text models add it."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) text))
+         (open "<tool_call>")
+         (close "</tool_call>")
+         (n (length trimmed)))
+    (when (and (> n (+ (length open) (length close)))
+               (string-equal open trimmed :end2 (length open))
+               (string-equal close trimmed :start2 (- n (length close))))
+      (string-trim '(#\Space #\Tab #\Newline #\Return)
+                   (subseq trimmed (length open) (- n (length close)))))))
+
 (defun misplaced-file-call (reply)
   ;; Only retry a standalone JSON call following prose. A fenced example has trailing text.
-  (let* ((trimmed (string-left-trim '(#\Space #\Tab #\Newline #\Return) reply))
-         (direct-prefix (tool-prefix-match trimmed)))
-    (when direct-prefix
-      (let ((args (ignore-errors (json-decode (subseq trimmed (length direct-prefix))))))
-        (when (and (hash-table-p args) (stringp (gethash "op" args)))
-          (return-from misplaced-file-call (values trimmed direct-prefix args))))))
-  (dolist (prefix (tool-prefixes))
-    (loop with marker = (concatenate 'string (string #\Newline) prefix)
-          for pos = (search marker reply) then (search marker reply :start2 (1+ pos))
-          while pos
-          do (let* ((call (subseq reply (1+ pos)))
-                    (args (ignore-errors (json-decode (subseq call (length prefix))))))
-               (when (and (hash-table-p args) (stringp (gethash "op" args)))
-                 (return-from misplaced-file-call (values call prefix args)))))))
+  (let ((reply (or (tool-call-wrapper-inner reply) reply)))
+    (let* ((trimmed (string-left-trim '(#\Space #\Tab #\Newline #\Return) reply))
+           (direct-prefix (tool-prefix-match trimmed)))
+      (when direct-prefix
+        (let ((args (ignore-errors (json-decode (subseq trimmed (length direct-prefix))))))
+          (when (and (hash-table-p args) (stringp (gethash "op" args)))
+            (return-from misplaced-file-call (values trimmed direct-prefix args))))))
+    (dolist (prefix (tool-prefixes))
+      (loop with marker = (concatenate 'string (string #\Newline) prefix)
+            for pos = (search marker reply) then (search marker reply :start2 (1+ pos))
+            while pos
+            do (let* ((call (subseq reply (1+ pos)))
+                      (args (ignore-errors (json-decode (subseq call (length prefix))))))
+                 (when (and (hash-table-p args) (stringp (gethash "op" args)))
+                   (return-from misplaced-file-call (values call prefix args))))))))
 
 (defun tool-truncate-text (text limit)
   (cond ((not (stringp text)) "")
@@ -558,6 +571,7 @@
                 (when (and ordinary on-reset) (funcall on-reset))
                 ;; Accept whitespace around a call or a narrated read-only lookup. Keep writes standalone.
                 (if (or (string= call (string-left-trim whitespace text))
+                        (equal call (tool-call-wrapper-inner text))
                         (tool-readonly-call-p prefix args))
                     (progn (setf active-prefix prefix) (write-string call control))
                     (write-string text control)))))
