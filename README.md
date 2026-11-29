@@ -25,8 +25,10 @@ Run the harness and desktop separately:
 
 ```sh
 sbcl --script boot.lisp --headless
-INFINITY_UI_DIR=/path/to/infinity-ui sbcl --script desktop.lisp
+./GUI.sh
 ```
+
+The launcher uses `~/Projects/infinity-ui` if present. Set `INFINITY_UI_DIR` for a different checkout, or register the toolkit with ASDF.
 
 The desktop shows the conversation, streams Markdown and tool activity, and can send, stop, and select a model. Enter sends; Shift+Enter inserts a newline. Closing the desktop does not stop the harness. Tools, Growth, and Benchmark management remain available in the browser. Use `./start.sh --headless` for the watched launcher, `./stop.sh` to stop it, or send SIGTERM to the printed PID for a direct headless boot.
 
