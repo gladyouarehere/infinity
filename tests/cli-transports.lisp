@@ -538,14 +538,16 @@ for raw in sys.stdin:
                            (equal "Sonnet 5.5" (gethash "name" (aref models 1)))
                            (equal "Opus 5" (gethash "name" (aref models 2)))
                            (find "none" (gethash "efforts" (aref models 2)) :test #'equal))))
-             (flet ((call-claude (model effort msgs)
+             (flet ((call-claude (model effort msgs &optional on-text)
                       (let ((chunks '()) (done nil))
                         (claude-transport
                          (jobj "model" model
                                "reasoning" (if effort (jobj "effort" effort) :null)
                                "messages" (coerce msgs 'vector))
                          (lambda (k v)
-                           (case k (:text (push v chunks)) (:done (setf done t)))))
+                           (case k
+                             (:text (push v chunks) (when on-text (funcall on-text)))
+                             (:done (setf done t)))))
                         (values (apply #'concatenate 'string (nreverse chunks)) done)))
                     (msg (role text) (jobj "role" role "content" text)))
                ;; Round 1 + Round 2 continuation reuses ONE warm Claude process — even with a foreground cancellation token!
@@ -571,30 +573,43 @@ for raw in sys.stdin:
                ;; Subagent cancellation kills its isolated Claude child quickly without disturbing foreground.
                (let* ((tok (make-worker-cancellation))
                       (err nil)
+                      (ready (sb-thread:make-semaphore))
                       (cmd *claude-cli-command*)
                       (th (sb-thread:make-thread
                            (lambda ()
                              (let ((*worker-cancellation* tok)
                                    (*cli-subagent-p* t)
                                    (*claude-cli-command* cmd))
-                               (handler-case (call-claude "opus" "low" (list (msg "system" "S") (msg "user" "SLOW_CANCEL")))
+                               (handler-case
+                                   (call-claude "opus" "low" (list (msg "system" "S") (msg "user" "SLOW_CANCEL"))
+                                                (lambda () (sb-thread:signal-semaphore ready)))
                                  (worker-cancelled-error (c) (setf err c))))))))
-                 (sleep 0.08)
-                 (cancel-worker tok)
+                 (unwind-protect
+                      (check "Claude subagent enters the blocked turn before cancellation"
+                             (sb-thread:wait-on-semaphore ready :timeout 5))
+                   (cancel-worker tok))
                  (sb-thread:join-thread th :timeout 5)
                  (check "Claude subagent cancellation kills its child immediately" (not (null err))))
-               ;; Foreground cancellation also kills the active warm Claude worker immediately.
-               (let* ((fg-tok (make-worker-cancellation))
+               ;; Use a continuation so this checks a warm worker, not a racing spawn.
+               (let* ((initial (list (msg "system" "S") (msg "user" "warmup")))
+                      (reply (call-claude "opus" "low" initial))
+                      (turn (append initial (list (msg "assistant" reply) (msg "user" "SLOW_CANCEL"))))
+                      (fg-tok (make-worker-cancellation))
                       (fg-err nil)
+                      (ready (sb-thread:make-semaphore))
                       (cmd *claude-cli-command*)
                       (th (sb-thread:make-thread
                            (lambda ()
                              (let ((*worker-cancellation* fg-tok)
                                    (*claude-cli-command* cmd))
-                               (handler-case (call-claude "opus" "low" (list (msg "system" "S") (msg "user" "SLOW_CANCEL")))
+                               (handler-case
+                                   (call-claude "opus" "low" turn
+                                                (lambda () (sb-thread:signal-semaphore ready)))
                                  (worker-cancelled-error (c) (setf fg-err c))))))))
-                 (sleep 0.08)
-                 (cancel-worker fg-tok)
+                 (unwind-protect
+                      (check "Claude foreground enters the blocked turn before cancellation"
+                             (sb-thread:wait-on-semaphore ready :timeout 5))
+                   (cancel-worker fg-tok))
                  (sb-thread:join-thread th :timeout 5)
                  (check "Claude foreground Stop cancellation kills the active warm worker immediately"
                         (not (null fg-err))))

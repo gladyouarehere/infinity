@@ -227,27 +227,36 @@
       (let ((*request-provider* "openrouter")
             (*tool-execution-scope* :all)
             (round 0)
+            (events '())
             (tool-contents '()))
-        (call-with-file-tools
-         (lambda (req emit)
-           (case (incf round)
-             (1 (funcall emit :tool-calls
-                         (vector (jobj "id" "bad_json" "type" "function"
-                                       "function" (jobj "name" "infinity_file" "arguments" "{broken"))
-                                 (jobj "id" "bad_name" "type" "function"
-                                       "function" (jobj "name" "infinity_lisp" "arguments" "{\"op\":\"status\"}")))))
-             (2 (let ((msgs (gethash "messages" req)))
-                  (setf tool-contents
-                        (list (gethash "content" (aref msgs (- (length msgs) 2)))
-                              (gethash "content" (aref msgs (- (length msgs) 1))))))
-                (funcall emit :text "recovered")))
-           (funcall emit :done nil))
-         (jobj "model" "test/model" "messages" #())
-         #'identity)
+        (let ((*evaluation-observer* (lambda (event) (push event events))))
+          (call-with-file-tools
+           (lambda (req emit)
+             (case (incf round)
+               (1 (funcall emit :tool-calls
+                           (vector (jobj "id" "bad_json" "type" "function"
+                                         "function" (jobj "name" "infinity_file" "arguments" "{broken"))
+                                   (jobj "id" "bad_name" "type" "function"
+                                         "function" (jobj "name" "infinity_lisp" "arguments" "{\"op\":\"status\"}")))))
+               (2 (let ((msgs (gethash "messages" req)))
+                    (setf tool-contents
+                          (list (gethash "content" (aref msgs (- (length msgs) 2)))
+                                (gethash "content" (aref msgs (- (length msgs) 1))))))
+                  (funcall emit :text "recovered")))
+             (funcall emit :done nil))
+           (jobj "model" "test/model" "messages" #())
+           #'identity))
         (check "Malformed JSON and out-of-scope native tool calls return structured errors and recover"
                (and (= round 2)
                     (search "\"error\":" (first tool-contents))
-                    (search "\"error\":" (second tool-contents)))))
+                    (search "\"error\":" (second tool-contents))))
+        (check "Rejected native calls are counted as tool errors in benchmark traces"
+               (equal '("error" "error")
+                      (mapcar (lambda (event) (gethash "status" event)) events))))
+      (let ((result (dispatch-file-call "[[file]]{\"op\":\"write\",\"path\":\"bad-args.txt\",\"pattern\":\"x\"}")))
+        (check "An invalid write names the accepted arguments without creating the file"
+               (and (search "op, path, content" (gethash "error" result))
+                    (not (probe-file "bad-args.txt")))))
       ;; *tool-call-limit* enforced across batched native tool calls.
       (let ((*request-provider* "openrouter")
             (*tool-call-limit* 2)

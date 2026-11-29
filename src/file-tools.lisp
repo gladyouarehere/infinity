@@ -69,7 +69,7 @@
 (defun file-check-keys (args allowed)
   (loop for k being the hash-keys of args
         unless (member k allowed :test #'equal)
-          do (error "Unexpected argument: ~A" k)))
+          do (error "Unexpected argument: ~A. Allowed for this operation: ~{~A~^, ~}." k allowed)))
 
 (defun file-infer-op (args)
   "Op implied by a call that omits \"op\", or NIL when ambiguous.
@@ -431,6 +431,8 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
                                               "replace_lines" "edit" "delete")))))
     (dolist (field '("path" "content" "pattern" "replacement" "old_text" "new_text" "expected_version"))
       (setf (gethash field properties) (jobj "type" "string")))
+    (setf (gethash "description" (gethash "content" properties))
+          "Required for write: the entire file as a string. Also accepted by replace_lines.")
     (dolist (field '("recursive" "numbered" "overwrite" "replace_all" "apply"))
       (setf (gethash field properties) (jobj "type" "boolean")))
     (dolist (field '("start_line" "end_line"))
@@ -463,6 +465,10 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
     (dolist (field '("code" "symbol" "package" "apropos" "command" "call_id" "turn_id"
                      "status" "query" "kind" "test_code" "summary" "revision"))
       (setf (gethash field properties) (jobj "type" "string")))
+    (setf (gethash "description" (gethash "code" properties))
+          "Required for eval: the Lisp source to evaluate as a string."
+          (gethash "description" (gethash "turn_id" properties))
+          "Optional history filter; not used by eval.")
     (dolist (field '("include_details" "include_revisions" "include_source"))
       (setf (gethash field properties) (jobj "type" "boolean")))
     (dolist (field '("limit" "timeout"))
@@ -566,7 +572,7 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
                  (record-tool-finished call-id command op summary (if failed "error" "ok") ms result)
                  (setf finished t))
                (evaluation-event "tool" "attempt" call "ms" ms "result" result
-                                 "status" (if (gethash "error" result) "error" "completed"))
+                                 "status" (if failed "error" "completed"))
                (values result label failed))))
       (when (and call-id (not finished))
         (record-tool-finished call-id command op summary "interrupted" (elapsed-ms start)
@@ -608,8 +614,9 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
     (unless (and spec (or (eq *tool-execution-scope* :orchestrator)
                           (eq (command-spec-scope spec) :all)))
       (return-from invoke-openrouter-tool-call
-        (values (jobj "error" (format nil "Unknown or out-of-scope tool ~S. Use one of the declared infinity_* tools." name))
-                t)))
+        (let ((result (jobj "error" (format nil "Unknown or out-of-scope tool ~S. Use one of the declared infinity_* tools." name))))
+          (evaluation-event "tool" "attempt" (or name "tool_call") "ms" 0 "status" "error" "result" result)
+          (values result t))))
     (let ((parsed nil)
           (parse-error nil))
       (cond
@@ -637,6 +644,8 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
                                  (if (stringp raw-args) raw-args (princ-to-string raw-args)))
             (record-tool-finished call-id (command-spec-name spec) "format_error"
                                   "Invalid tool arguments" "error" 0 result))
+          (evaluation-event "tool" "attempt" (command-spec-prefix spec) "ms" 0
+                            "status" "error" "result" result)
           (return-from invoke-openrouter-tool-call (values result t))))
       (let* ((prefix (command-spec-prefix spec))
              (clean (strip-null-tool-args parsed)))

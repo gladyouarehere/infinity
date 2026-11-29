@@ -863,6 +863,7 @@ dependency (topological) order with alphabetical tie-breaking."
   "Repair removed extension bindings and definitions shadowed by a later source file."
   (let ((affected (make-hash-table :test #'equal))
         (owners (make-hash-table :test #'equal))
+        (codec-package (find-package :infinity-json))
         (loaded (cons "src/load.lisp" +core-source-files+)))
     (dolist (path paths)
       (dolist (entry (append (when (lisp-extension-relpath-p path)
@@ -882,7 +883,10 @@ dependency (topological) order with alphabetical tie-breaking."
        (lambda (binding present)
          (declare (ignore present))
          (destructuring-bind (kind name) binding
-           (let ((owner (gethash binding owners)))
+           (let ((owner (gethash binding owners))
+                 (*package* (if (and (symbolp name) (eq (symbol-package name) codec-package))
+                                codec-package
+                                *package*)))
              (cond
                (owner
                 (unless (member (car owner) paths :test #'equal)
@@ -899,16 +903,17 @@ dependency (topological) order with alphabetical tie-breaking."
        affected))))
 
 (defun lisp-map-function-bindings (visit)
-  (dolist (package (list-all-packages))
-    (unless (sb-ext:package-locked-p package)
-      (do-symbols (symbol package)
-        (when (eq (symbol-package symbol) package)
-          (let ((macro (macro-function symbol))
-                (setter (list 'setf symbol)))
-            (cond (macro (funcall visit symbol macro t))
-                  ((fboundp symbol) (funcall visit symbol (fdefinition symbol) nil)))
-            (when (fboundp setter)
-              (funcall visit setter (fdefinition setter) nil))))))))
+  (loop with codec-package = (find-package :infinity-json)
+        for package in (list-all-packages)
+        when (or (eq package codec-package) (not (sb-ext:package-locked-p package)))
+          do (do-symbols (symbol package)
+               (when (eq (symbol-package symbol) package)
+                 (let ((macro (macro-function symbol))
+                       (setter (list 'setf symbol)))
+                   (cond (macro (funcall visit symbol macro t))
+                         ((fboundp symbol) (funcall visit symbol (fdefinition symbol) nil)))
+                   (when (fboundp setter)
+                     (funcall visit setter (fdefinition setter) nil)))))))
 
 (defun lisp-capture-function-bindings ()
   (let ((saved (make-hash-table :test #'equal)))
@@ -970,7 +975,8 @@ Top-level side effects and mutations of existing objects require their own recov
                      nil)
                  (serious-condition (c) c))))
         (unless complete
-          (lisp-restore-function-bindings functions)
+          (sb-ext:without-package-locks
+            (lisp-restore-function-bindings functions))
           ;; Packages created during loading become readable only after the load.
           (let ((declared (ignore-errors (lisp-capture-variables paths before after))))
             (when declared

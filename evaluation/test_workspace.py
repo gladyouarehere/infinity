@@ -1,8 +1,10 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from time import monotonic
 
-from bench_runner import grade_workspace
+from bench_runner import grade_workspace, run_child
 from filesystem_cases import CASES as filesystem
 from office_cases import CASES as office
 from os_cases import CASES as inventory
@@ -34,6 +36,13 @@ class WorkspaceTests(unittest.TestCase):
             checks, _ = grade_workspace(work, {'old': 'same'}, {'new': 'same'}, True)
             self.assertFalse(checks['old'])
             self.assertFalse(checks['new'])
+
+    def test_child_deadline_does_not_wait_for_inherited_output(self):
+        script = "import os, time; os.fork(); time.sleep(3)"
+        started = monotonic()
+        with self.assertRaisesRegex(TimeoutError, "timed out"):
+            run_child([sys.executable, "-c", script], timeout=0.2)
+        self.assertLess(monotonic() - started, 2)
 
 
 if __name__ == '__main__':

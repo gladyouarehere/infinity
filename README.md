@@ -182,6 +182,8 @@ Run `sbcl --script benchmarks/executable-tools.lisp` to measure the first page, 
 
 Run `sbcl --script tests/live-file-agent.lisp` to exercise HY4 Flash at requested max reasoning and the normal Infinity agent loop. This opt-in test uses API credits. It creates two synthetic service configs in a temporary workspace and asks the agent to find billing, update its retry count, and report the changed path. The test compares both complete files with their expected contents and checks the final reply. It exits with a failure if the provider fails or the task is incomplete. A successful run prints elapsed time including model calls.
 
+`./test` runs suites in separate processes with a 45-second deadline per offline suite and 120 seconds for the live agent. A timeout fails that suite and leaves its output in the report.
+
 ## Compare agent quality
 
 The development workspace includes `./workbench/swe-bench-verified.sh` for comparing two committed Infinity revisions on 20 SWE-bench Verified issues and setup instructions in `evaluation/PUBLIC.md`.
@@ -191,6 +193,8 @@ In the web UI's **Benchmarks** tab, select **Filesystem Operations** or **Office
 **AgentBench OS · Inventory Adaptation** adds five questions from the [AgentBench OS Interaction dev set](https://github.com/THUDM/AgentBench/tree/main/data/os_interaction) with new local fixtures and file-based answers. It measures OS inventory without requiring the upstream Docker environment.
 
 On each clean revision run `python3 evaluation/run.py .evaluations/BRANCH` with a distinct output directory. Agent tasks and their subagents request `tencent/hy4-flash` with `reasoning.effort=max`. The default is three trials of five synthetic tasks. Each trace records the commit, prompt, initial and expected files, actual diff, reply, independent checks and timestamped agent activity. The runner resumes completed trials. Raw traces stay local under the ignored output directory.
+
+The web and Lisp-first benchmark runner gives each agent turn a 600-second deadline. On timeout it stops the child process group and records the failure instead of waiting for more output.
 
 Run `python3 evaluation/compare.py .evaluations/main .evaluations/decision-model .evaluations/reviews` for two blinded DeepSeek V4.1 Flash 1017 reviews of every pair at max reasoning, in opposite orders. All three commands use the configured OpenRouter account. Judge calls receive synthetic task evidence without branch labels, cost or timing. Disagreements appear as split decisions. The report keeps deterministic results separate from opinions and includes failed trace IDs. Missing cost data appears as n/a.
 

@@ -113,6 +113,7 @@
                  +file-edit-guidance+
                  +own-harness-guidance+
                  (tool-budget-guidance)
+                 "For JSON in Common Lisp, reuse the built-in (jobj \"key\" value), (json-encode value), and (json-decode text). Use :true, :false, :null, and vectors for JSON booleans, null, and arrays. "
                  (if (plusp (length eco))
                      (concatenate 'string (string #\Newline) eco (string #\Newline))
                      "")

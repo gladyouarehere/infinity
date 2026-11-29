@@ -28,8 +28,13 @@ SWE_SNAPSHOT = "c104f840cc67f8b6eec6f759ebc8b2693d585d4a"
 POLYGLOT_SNAPSHOT = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 LOG_TAIL_LIMIT = 65536
 
-_active_child = None
+AGENT_TIMEOUT_S = 600
+
 _stop_requested = False
+
+
+class BenchmarkStopped(BaseException):
+    """Skip subprocess.communicate's SIGINT grace period on a harness stop."""
 
 
 def now_unix():
@@ -96,7 +101,6 @@ class RunState:
 
 
 def run_child(args, *, cwd=None, env=None, timeout=None, capture=True):
-    global _active_child
     if _stop_requested:
         raise KeyboardInterrupt("Stopped")
     proc = subprocess.Popen(
@@ -106,18 +110,24 @@ def run_child(args, *, cwd=None, env=None, timeout=None, capture=True):
         stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
         stderr=subprocess.STDOUT if capture else subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
-    _active_child = proc
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         return proc.returncode, (stdout or ""), (stderr or "")
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        raise TimeoutError(f"Command timed out after {timeout}s: {args[0]}")
-    finally:
-        if _active_child is proc:
-            _active_child = None
+    except BaseException as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # An outliving process may still hold a pipe; don't drain it after a deadline.
+        proc.wait(timeout=2)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise TimeoutError(f"Command timed out after {timeout}s: {args[0]}") from exc
+        raise
 
 
 def check_cmd(*args, cwd=None, env=None):
@@ -190,6 +200,7 @@ def run_agent_turn(work: Path, prompt: str, agents: dict, token_budget: int = 0)
         ["sbcl", "--script", str(HERE / "bench-agent.lisp")],
         cwd=work,
         env=os.environ.copy(),
+        timeout=AGENT_TIMEOUT_S,
     )
     elapsed_ms = int(round((time.monotonic() - started) * 1000))
     if code != 0:
@@ -785,13 +796,7 @@ def main():
     def handle_stop(signum, _frame):
         global _stop_requested
         _stop_requested = True
-        child = _active_child
-        if child is not None and child.poll() is None:
-            try:
-                child.terminate()
-            except OSError:
-                pass
-        raise KeyboardInterrupt(f"Received signal {signum}")
+        raise BenchmarkStopped(f"Received signal {signum}")
 
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
@@ -813,7 +818,7 @@ def main():
         else:
             raise ValueError(f"Unknown benchmark suite: {suite}")
         return 0
-    except KeyboardInterrupt:
+    except (BenchmarkStopped, KeyboardInterrupt):
         state.log("Benchmark stopped by user.")
         items = state.data.get("items") or []
         passed_count = sum(1 for it in items if it.get("passed"))

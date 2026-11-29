@@ -170,3 +170,6 @@
                   (number-value)))))
       (let ((result (value 0)))
         (spaces) (unless (= pos end) (bad "trailing data")) result)))))
+
+;; Extensions can call the codec from CL-USER, but must not redefine it there.
+(sb-ext:lock-package :infinity-json)

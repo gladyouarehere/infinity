@@ -696,6 +696,17 @@
                     (let ((*active-tool-session* session)
                           (*active-tool-context* (list "task_id" "foreground" "turn_id" "u-dep")))
                       (capture-initial-source-snapshot)
+                      (let ((path "src/extensions/codec-collision.lisp"))
+                        (lisp-write-raw-octets
+                         path (sb-ext:string-to-octets
+                               "(in-package #:cl-user)
+(defun json-encode (value) (declare (ignore value)) \"{}\")"))
+                        (let ((result (lisp-test-call (jobj "op" "activate" "paths" (vector path)))))
+                          (check "Activation rejects redefining the protocol JSON codec from CL-USER"
+                                 (and (eq :false (gethash "activated" result))
+                                      (search "lock" (gethash "error" result) :test #'char-equal)
+                                      (equal "[true,false,null]" (json-encode #(:true :false :null))))))
+                        (delete-file path))
                       ;; zzz-macro.lisp defines a compile-time macro; aaa-user.lisp sorts before it alphabetically
                       ;; and relies on (infinity-depends-on "zzz-macro") for compile/load order.
                       (lisp-write-raw-octets

@@ -2,6 +2,7 @@
 """Run each Infinity test suite in its own process, including the live agent."""
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from time import monotonic
 
@@ -13,12 +14,18 @@ for path in sorted((root / "tests").glob("*.lisp")):
     args = [path] if path.stem == "live-file-agent" else [root / "tests/run.lisp", path.stem]
     print(f"Running {path.stem}…", flush=True)
     start = monotonic()
-    result = subprocess.run(["sbcl", "--script", *args], cwd=root,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    limit = 120 if path.stem == "live-file-agent" else 45
+    with tempfile.TemporaryFile(mode="w+t") as output:
+        result = subprocess.run(["timeout", "--kill-after=2", str(limit), "sbcl", "--script", *args],
+                                cwd=root, stdout=output, stderr=subprocess.STDOUT)
+        output.seek(0)
+        stdout = output.read()
     elapsed = monotonic() - start
     if result.returncode:
-        print(result.stdout, flush=True)
-    checks = sum(line.startswith("PASS ") for line in result.stdout.splitlines())
+        print(stdout, flush=True)
+        if result.returncode in (124, 137):
+            print(f"{path.stem} exceeded its {limit}s deadline.", flush=True)
+    checks = sum(line.startswith("PASS ") for line in stdout.splitlines())
     rows.append((elapsed, path.stem, result.returncode, checks))
 
 print("\n| Suite              | Result | Passes | Elapsed s |")
