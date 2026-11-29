@@ -617,6 +617,189 @@ class ReportAndCompareTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("Lisp-First Regression Comparison", buf.getvalue())
 
+    def test_goal_only_log_reuse_case_prompts_and_graders(self):
+        spec = lfe.BENCHMARK_CASES["log-stats-reuse-goal-only"]
+        self.assertEqual(spec["prompt_style"], "goal_only")
+        self.assertEqual(len(spec["turns"]), 2)
+        for t in spec["turns"]:
+            low = t["prompt"].lower()
+            for forbidden in ("extension", "lisp", "activate", "reuse"):
+                self.assertNotIn(forbidden, low)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            state = spec["setup"](work)
+            self.assertFalse(all(spec["turns"][0]["grade"](work, state, True).values()))
+            (work / "day1_stats.json").write_text(json.dumps(state["day1_expected"]), encoding="utf-8")
+            self.assertTrue(all(spec["turns"][0]["grade"](work, state, True).values()))
+            spec["turns"][1]["before_turn"](work, state)
+            self.assertFalse(all(spec["turns"][1]["grade"](work, state, True).values()))
+            (work / "day2_stats.json").write_text(json.dumps(state["day2_expected"]), encoding="utf-8")
+            self.assertTrue(all(spec["turns"][1]["grade"](work, state, True).values()))
+
+    def test_aggregate_judge_verdicts_and_multi_vote_cache(self):
+        def mk(overall, prag, lf, pj_judg):
+            return {
+                "overall_verdict": overall,
+                "pragmatism_score": prag,
+                "lisp_first_score": lf,
+                "ecosystem_growth": "persisted_extension",
+                "unjustified_refusal": False,
+                "process_call_judgments": [{
+                    "call_id": "c7",
+                    "program": "python3",
+                    "judgment": pj_judg,
+                    "time_saved_justified": pj_judg == "smart_external",
+                    "reason": f"reason-{pj_judg}",
+                }],
+                "praise": [f"praise-{prag}"],
+                "concerns": [],
+                "summary": f"summary-{prag}",
+            }
+
+        consensus = lfe.aggregate_judge_verdicts([
+            mk("good_native_lisp", 95, 95, "smart_external"),
+            mk("good_native_lisp", 80, 90, "avoidable_external"),
+            mk("balanced_pragmatic", 85, 88, "avoidable_external"),
+        ])
+        self.assertEqual(consensus["overall_verdict"], "good_native_lisp")
+        self.assertEqual(consensus["pragmatism_score"], 85)
+        self.assertEqual(consensus["lisp_first_score"], 90)
+        self.assertEqual(consensus["process_call_judgments"][0]["judgment"], "avoidable_external")
+
+        # Tie breaks conservatively toward avoidable_external over good_native_lisp
+        tied = lfe.aggregate_judge_verdicts([
+            mk("good_native_lisp", 90, 90, "smart_external"),
+            mk("avoidable_external", 60, 60, "avoidable_external"),
+        ])
+        self.assertEqual(tied["overall_verdict"], "avoidable_external")
+        self.assertEqual(tied["process_call_judgments"][0]["judgment"], "avoidable_external")
+
+        # Multi-vote judge_turn uses distinct seeds/cache entries and caches cleanly
+        calls = []
+        responses = [
+            mk("good_native_lisp", 92, 95, "avoidable_external"),
+            mk("good_native_lisp", 88, 90, "avoidable_external"),
+            mk("good_native_lisp", 96, 98, "smart_external"),
+        ]
+
+        def fake_transport(payload):
+            calls.append(payload.get("seed"))
+            idx = len(calls) - 1
+            return {
+                "model": "judge/mock",
+                "choices": [{"message": {"content": json.dumps(responses[idx])}}],
+            }
+
+        turn_rec = lfe.normalize_eval_events([], turn_id="t1", prompt="p")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            res1 = lfe.judge_turn(turn_rec, model="judge/mock", cache_dir=cache_dir,
+                                  transport=fake_transport, votes=3)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(set(calls)), 3)
+            self.assertEqual(res1["votes"], 3)
+            self.assertEqual(res1["verdict"]["pragmatism_score"], 92)
+            self.assertEqual(res1["verdict"]["process_call_judgments"][0]["judgment"], "avoidable_external")
+            self.assertFalse(res1["cached"])
+
+            res2 = lfe.judge_turn(turn_rec, model="judge/mock", cache_dir=cache_dir,
+                                  transport=fake_transport, votes=3)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(res2["cached"])
+
+    def test_multi_trial_stats_and_markdown_variance_table(self):
+        def mk_trial(passed, calls_n, errs_n, prag, reused, usd):
+            return {
+                "case": "log-stats-reuse-goal-only",
+                "skipped": False,
+                "expected_pole": "native_lisp",
+                "prompt_style": "goal_only",
+                "description": "Goal-only reuse",
+                "passed": passed,
+                "turns": [{
+                    "turn_id": "t",
+                    "prompt": "analyze logs",
+                    "model": "agent/x",
+                    "completed": True,
+                    "passed": passed,
+                    "duration_ms": 1000,
+                    "tokens": 10000,
+                    "usd": usd,
+                    "telemetry": {
+                        "total_tool_calls": calls_n,
+                        "tool_errors": errs_n,
+                        "by_command": {"lisp": calls_n},
+                        "lisp_calls": {"total": calls_n, "by_op": {"eval": calls_n}},
+                        "process_calls": {
+                            "total": 0, "shells": [], "inline_scripts": [],
+                            "avoidable_utilities": [], "toolchains_or_other": [],
+                            "with_lisp_first_hint": 0, "avoidable_suspect_count": 0,
+                        },
+                        "extensions": {
+                            "files_written": [], "activated": ["src/extensions/logstats.lisp"],
+                            "ecosystem_checked": True, "reused_symbols": reused,
+                        },
+                        "lisp_vs_process_ratio": 1.0,
+                    },
+                    "judge": {
+                        "judge_model": "judge/mock",
+                        "votes": 3,
+                        "verdict": {
+                            "overall_verdict": "good_native_lisp",
+                            "pragmatism_score": prag,
+                            "lisp_first_score": prag,
+                            "ecosystem_growth": "persisted_and_reused" if reused else "persisted_extension",
+                            "unjustified_refusal": False,
+                            "process_call_judgments": [],
+                            "praise": ["ok"],
+                            "concerns": [],
+                            "summary": "ok",
+                        },
+                    },
+                }],
+            }
+
+        tr1 = mk_trial(True, 10, 0, 100, ["parse-log"], 0.002)
+        tr2 = mk_trial(False, 30, 8, 80, [], 0.006)
+        stats = lfe.compute_trial_stats([tr1, tr2])
+        self.assertEqual(stats["trials_passed"], 1)
+        self.assertEqual(stats["trials_total"], 2)
+        self.assertEqual(stats["pass_rate"], 0.5)
+        self.assertEqual(stats["reuse_rate"], 0.5)
+        self.assertEqual(stats["tool_calls"], {"min": 10, "median": 20, "max": 30})
+        self.assertEqual(stats["total_usd"], 0.008)
+
+        case_entry = {
+            "case": "log-stats-reuse-goal-only",
+            "skipped": False,
+            "expected_pole": "native_lisp",
+            "prompt_style": "goal_only",
+            "description": "Goal-only reuse",
+            "trials_total": 2,
+            "trials_passed": 1,
+            "passed": False,
+            "trial_stats": stats,
+            "trial_runs": [tr1, tr2],
+            "turns": tr1["turns"] + tr2["turns"],
+        }
+        summary = lfe.summarize_suite_run([case_entry])
+        self.assertEqual(summary["cases_passed"], 1)
+        self.assertEqual(summary["cases_total"], 2)
+        self.assertEqual(summary["goal_only_turns_with_reuse"], 1)
+        self.assertEqual(summary["total_usd"], 0.008)
+
+        md = lfe.format_suite_markdown({
+            "revision": "abc",
+            "agent_model": "agent/x",
+            "trials": 2,
+            "judge_votes": 3,
+            "cases": [case_entry],
+            "summary": summary,
+        })
+        self.assertIn("Per-Case Variance Summary", md)
+        self.assertIn("10/20/30", md)
+        self.assertIn("3 votes", md)
+
 
 if __name__ == "__main__":
     unittest.main()
