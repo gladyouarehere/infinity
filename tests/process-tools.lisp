@@ -15,6 +15,8 @@
                     (eq :false (gethash "timed_out" res))
                     (equal "hello world" (gethash "stdout" res))
                     (equal "" (gethash "stderr" res)))))
+      (check "process run treats an omitted op as run"
+             (equal "hi" (gethash "stdout" (process-test-call (jobj "program" "printf" "args" #("hi"))))))
       ;; Native-Lisp-first hints nudge against shells/inline scripts/userland utilities
       (check "process-native-lisp-hint nudges on shells, inline scripts, and re-implementable CLI utilities, not project runtimes"
              (and (search "infinity_lisp" (process-native-lisp-hint "bash" '("-c" "ls")))

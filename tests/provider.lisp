@@ -113,6 +113,10 @@
                         (and (equal "failed" (gethash "status" event))
                              (search "HTTP 401" (gethash "error" event))
                              (not (search "secret-sentinel" (gethash "error" event))))))
+               (check "Other HTTP failures name the provider's JSON error message"
+                      (let ((event (run third (format nil "HTTP/2 400~%~%{\"error\":{\"code\":400,\"message\":\"context too long\"}}"))))
+                        (and (equal "failed" (gethash "status" event))
+                             (search "HTTP 400 (context too long)" (gethash "error" event)))))
                (check "Explicit null error field in SSE chunk does not fail the stream"
                       (let ((chunks '()))
                         (with-input-from-string

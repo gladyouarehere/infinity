@@ -128,7 +128,7 @@
              (>= *tool-call-limit* 96))
       (let ((*tool-call-limit* 12)
             (calls 0))
-        (check "the thirteenth tool call fails before applying its edit"
+        (check "the thirteenth tool call is skipped, and a call in the summary round ends the turn"
                (and (handler-case
                         (call-with-file-tools
                          (lambda (req emit)
@@ -138,10 +138,10 @@
                                         "[[file]]{\"op\":\"edit\",\"path\":\"note\",\"pattern\":\"pin\",\"replacement\":\"lost\",\"apply\":true}"
                                         "[[file]]{\"op\":\"list\",\"path\":\"note\"}"))
                            (funcall emit :done nil)
-                           (when (> calls 13) (error "Unexpected extra request")))
+                           (when (> calls 14) (error "Unexpected extra request")))
                          (jobj "messages" #()) #'identity)
                       (error (e) (search "call limit" (princ-to-string e))))
-                    (= calls 13)
+                    (= calls 14)
                     (equal "pin in a haystack" (uiop:read-file-line "note")))))
       (dolist (path '("/etc/passwd" "../note" ".env" "alias"))
         (check "workspace path escape rejected" (nth-value 1 (ignore-errors (workspace-tool-path path)))))
@@ -266,6 +266,33 @@
           (error (e) (setf limit-hit (search "call limit" (princ-to-string e)))))
         (check "Tool call limit stops batched native tool calls before over-limit write"
                (and limit-hit (not (probe-file "blocked.txt")))))
+      ;; Reaching the limit skips over-limit calls and asks once, without tools, for a summary.
+      (let ((*request-provider* "openrouter")
+            (*tool-call-limit* 1)
+            (seen '())
+            (texts '()))
+        (call-with-file-tools
+         (lambda (req emit)
+           (let ((msgs (gethash "messages" req)))
+             (push (list (gethash "tool_choice" req)
+                         (and (plusp (length msgs)) (gethash "content" (aref msgs (1- (length msgs))))))
+                   seen))
+           (if (= 1 (length seen))
+               (funcall emit :tool-calls
+                        (vector (jobj "id" "w1" "type" "function"
+                                      "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
+                                (jobj "id" "w2" "type" "function"
+                                      "function" (jobj "name" "infinity_file"
+                                                       "arguments" "{\"op\":\"write\",\"path\":\"blocked2.txt\",\"content\":\"no\"}"))))
+               (funcall emit :text "summary"))
+           (funcall emit :done nil))
+         (jobj "model" "test/model" "messages" #())
+         (lambda (text) (push text texts)))
+        (check "Hitting the tool call limit grants one tool-free round for a final summary"
+               (and (equal '("summary") texts)
+                    (equal "none" (first (first seen)))
+                    (search "limit reached" (second (first seen)))
+                    (not (probe-file "blocked2.txt")))))
       ;; file grep supports | alternation and (...) grouping across workspace files.
       (let* ((res1 (dispatch-file-call "[[file]]{\"op\":\"grep\",\"pattern\":\"alpha|pin\",\"path\":\".\",\"recursive\":false}"))
              (m1 (gethash "matches" res1))
@@ -278,6 +305,10 @@
       (let ((err (gethash "error" (dispatch-file-call "[[file]]{\"path\":\"note\"}"))))
         (check "Missing file op returns actionable list of valid ops"
                (and (stringp err) (search "read" err) (search "grep" err) (search "list" err))))
+      (check "Missing op is inferred for unambiguous write and replace_text calls"
+             (and (eq :true (gethash "applied" (dispatch-file-call "[[file]]{\"path\":\"inferred\",\"content\":\"one\\n\"}")))
+                  (eq :true (gethash "applied" (dispatch-file-call "[[file]]{\"path\":\"inferred\",\"old_text\":\"one\",\"new_text\":\"two\"}")))
+                  (equal (format nil "two~%") (uiop:read-file-string "inferred"))))
       ;; Tool descriptions clarify image boundaries, thread safety, and executables scope.
       (let* ((specs (structured-tool-specs))
              (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))

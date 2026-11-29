@@ -117,6 +117,16 @@ The owning transport reaps each child in its own cleanup."
     (worker-cancelled-fail))
   (error 'openrouter-error :format-control message :format-arguments args))
 
+(defun openrouter-error-message (input)
+  "Return the bounded error.message of a JSON error body on INPUT, or NIL."
+  (let* ((buf (make-string 16384))
+         (end (ignore-errors (read-sequence buf input)))
+         (obj (and end (ignore-errors (json-decode (subseq buf 0 end)))))
+         (err (and (hash-table-p obj) (gethash "error" obj)))
+         (msg (and (hash-table-p err) (gethash "message" err))))
+    (and (stringp msg) (plusp (length msg))
+         (subseq msg 0 (min 500 (length msg))))))
+
 (defparameter +provider-secret-env-prefixes+
   '("OPENROUTER_API_KEY="))
 
@@ -617,13 +627,15 @@ The owning transport reaps each child in its own cleanup."
         (done nil)
         (state (make-openrouter-stream-state)))
     (unless (<= 200 status 299)
-      (openrouter-fail "OpenRouter HTTP ~D~A." status
+      (openrouter-fail "OpenRouter HTTP ~D~A~@[ (~A)~]." status
                        (case status
                          ((401 403) ": check OPENROUTER_API_KEY and its permissions")
                          (402 ": check your account credits")
                          (404 ": check OPENROUTER_MODEL")
                          (429 ": rate limited; try again later")
-                         (otherwise ""))))
+                         (otherwise ""))
+                       ;; Auth failures keep the body private; others name the provider's reason.
+                       (unless (member status '(401 403)) (openrouter-error-message input))))
     (loop for line = (openrouter-line input) while line do
       (cond
         ((zerop (length line))

@@ -54,7 +54,7 @@ Prompts, completed conversation history **and requested tool results** are sent 
 
 ### Native Lisp file tools
 
-Agents call workspace file operations by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model. `*tool-call-limit*` defaults to 48 calls per response loop.
+Agents call workspace file operations by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model. `*tool-call-limit*` defaults to 96 calls per response loop. Calls past the limit are not run; the model instead gets one tool-free request to report what it finished and what remains.
 
 ```text
 [[file]]{"op":"list","path":"src","pattern":"\\.lisp$","recursive":true}

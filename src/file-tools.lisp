@@ -70,11 +70,18 @@
         unless (member k allowed :test #'equal)
           do (error "Unexpected argument: ~A" k)))
 
+(defun file-infer-op (args)
+  "Op implied by a call that omits \"op\", or NIL when ambiguous.
+Models sometimes drop \"op\" from long edit calls; these fields name exactly one op."
+  (flet ((has (key) (nth-value 1 (gethash key args))))
+    (cond ((has "old_text") "replace_text")
+          ((and (has "content") (not (has "start_line")) (not (has "end_line"))) "write"))))
+
 (defun dispatch-file-call (text)
   (handler-case
       (let ((args (json-decode (subseq text (length +file-tool-prefix+)))))
         (unless (hash-table-p args) (error "Expected a JSON object"))
-        (let ((op (gethash "op" args)))
+        (let ((op (or (gethash "op" args) (file-infer-op args))))
           (cond
             ((or (equal op "list") (equal op "grep") (equal op "edit"))
              (let* ((edit (equal op "edit"))
@@ -487,7 +494,7 @@
                 "executables"
                 "Discover executable binary files (+x) available across the system (NOT source files like .lisp; use infinity_file for project files). Op: list (optional root absolute path default /, substring, pattern regex, limit 1-1000, after cursor path)."
                 "lisp"
-                "Connect to the live SBCL HARNESS image only (CL-USER; does NOT contain UIOP, CFFI, INFINITY-UI, or INFINITY-DESKTOP — use infinity_gui for desktop symbols/code). Preferred first choice for small utilities, file/binary inspection, data parsing, OS/network queries, and growing reusable functions in src/extensions/. Ops: status, history (optional limit, call_id, turn_id, command, status, include_details, include_revisions), ecosystem (optional query, kind, limit, include_source), inspect (symbol + optional package, or apropos, or command, optional limit), eval (code, optional package, timeout), check (optional paths under src/, test_code, timeout), activate (optional paths under src/ or src/extensions/, summary, test_code, timeout), rollback (optional revision)."
+                "Connect to the live SBCL HARNESS image only (CL-USER; does NOT contain UIOP, CFFI, INFINITY-UI, or INFINITY-DESKTOP — use infinity_gui for desktop symbols/code). Preferred first choice for small utilities, file/binary inspection, data parsing, OS/network queries, and growing reusable functions in src/extensions/. Ops: status, history (optional limit, call_id, turn_id, command, status, include_details, include_revisions), ecosystem (optional query, kind, limit, include_source), inspect (symbol + optional package, or apropos, or command, optional limit), eval (code, optional package, timeout), check (optional paths under src/, test_code, timeout), activate (optional paths under src/ or src/extensions/, summary, test_code, timeout), rollback (optional revision). test_code: last form must return non-NIL (end with T after printing); it runs with cwd in a temporary copy of the Lisp sources only, so create fixtures there rather than reading workspace files."
                 "gui"
                 "Inspect and evaluate in the separate desktop SBCL image over its private Unix socket (owns INFINITY-DESKTOP, INFINITY-UI, and CFFI; desktop source lives in desktop.lisp, desktop/view.lisp, desktop/client.lisp). Ops: status (check availability, PID, and cwd), inspect (symbol, optional package), eval (code, optional package, timeout). INFINITY-DESKTOP::*CHAT-VIEW* holds the active view globally; use INFINITY-DESKTOP::RELOAD-DESKTOP-FILE (default \"desktop/view.lisp\") to compile, live-load, clean up temp FASLs, and repaint in one call. Run ALL INFINITY-UI and SDL calls (including iui:set-theme-color and rendering mutations) on the UI main thread via INFINITY-DESKTOP::CALL-ON-DESKTOP-THREAD (synchronous, returns value) or INFINITY-DESKTOP::ON-DESKTOP-THREAD, then call INFINITY-DESKTOP::WAKE-DESKTOP to repaint.")))
     (map 'vector
@@ -619,6 +626,9 @@
           (declare (ignore label))
           (values result failed))))))
 
+(defparameter +tool-call-limit-notice+
+  "Tool call limit reached: this call was not run. Do not call tools again; reply now with what you completed, what remains, and how to continue.")
+
 ;; Native and text tools share the per-turn budget and file-edit preview.
 (defun consume-tool-call (calls text)
   (when (>= calls *tool-call-limit*)
@@ -632,7 +642,9 @@
   ;; A preview only authorizes an identical apply within this loop.
   (let ((*file-edit-preview* nil)
         (whitespace '(#\Space #\Tab #\Newline #\Return))
-        (calls 0))
+        (calls 0)
+        ;; NIL, then :PENDING once an over-limit call got the notice, then :FINAL for the tool-free summary round.
+        (wrap-up nil))
     (let ((*structured-tool-invoke*
             (lambda (name args)
               (setf calls (consume-tool-call calls name))
@@ -642,7 +654,8 @@
         (when (and (equal *request-provider* "openrouter")
                    (openrouter-model-supports-tools-p (gethash "model" request)))
           (setf (gethash "tools" request) (openrouter-tool-definitions)
-                (gethash "tool_choice" request) "auto"))
+                (gethash "tool_choice" request) (if wrap-up "none" "auto")))
+        (when wrap-up (setf wrap-up :final))
         (let ((pending "") (active-prefix nil) (ordinary nil) (done nil)
               (native-tool-calls nil)
               (reasoning-details nil)
@@ -703,10 +716,13 @@
                         (fn (gethash "function" tc))
                         (name (and (hash-table-p fn) (gethash "name" fn)))
                         (raw-args (and (hash-table-p fn) (gethash "arguments" fn))))
-                   (setf calls (consume-tool-call calls (or name "tool_call")))
-                   (when progress (funcall progress))
                    (multiple-value-bind (result failed)
-                       (invoke-openrouter-tool-call name raw-args)
+                       (if (and (>= calls *tool-call-limit*) (not (eq wrap-up :final)))
+                           (progn (setf wrap-up :pending)
+                                  (values (jobj "error" +tool-call-limit-notice+) t))
+                           (progn (setf calls (consume-tool-call calls (or name "tool_call")))
+                                  (when progress (funcall progress))
+                                  (invoke-openrouter-tool-call name raw-args)))
                      (declare (ignore failed))
                      (push (jobj "role" "tool"
                                  "tool_call_id" id
@@ -735,11 +751,14 @@
                        (progn (setf active-prefix prefix) (write-string call control))
                        (write-string text control)))))
              (let ((call (get-output-stream-string control)))
-               (setf calls (consume-tool-call calls call))
                (multiple-value-bind (result label)
-                   (run-journaled-tool-call
-                    active-prefix call
-                    (and active-prefix (ignore-errors (json-decode (subseq call (length active-prefix))))))
+                   (if (and (>= calls *tool-call-limit*) (not (eq wrap-up :final)))
+                       (progn (setf wrap-up :pending)
+                              (values (jobj "error" +tool-call-limit-notice+) ""))
+                       (progn (setf calls (consume-tool-call calls call))
+                              (run-journaled-tool-call
+                               active-prefix call
+                               (and active-prefix (ignore-errors (json-decode (subseq call (length active-prefix))))))))
                  (setf (gethash "messages" request)
                        (concatenate 'vector (gethash "messages" request)
                                     (vector (jobj "role" "assistant" "content" call)

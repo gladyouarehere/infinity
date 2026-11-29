@@ -1,13 +1,13 @@
 ;;; Benchmark agent driver supporting all configured providers plus separate
 ;;; Orchestrator and Subagent settings (provider, model, reasoning, routing).
 (in-package :cl-user)
-(require :asdf)
+;; No ASDF: the agent's live image must match boot.lisp, where UIOP is absent.
 (load (if (probe-file #P"src/load.lisp")
           (truename #P"src/load.lisp")
           (merge-pathnames "../src/load.lisp" *load-truename*)))
 
 (defun bench-read-json-file (path)
-  (json-decode (uiop:read-file-string path :external-format :utf-8)))
+  (json-decode (benchmark-read-file-string path)))
 
 (defun bench-nonempty-string (value)
   (and (stringp value) (plusp (length value)) value))
@@ -18,9 +18,9 @@
           ((or (null val) (eq val :null) (equal val "")) default)
           (t val))))
 
-(let* ((root (uiop:pathname-directory-pathname *load-truename*))
+(let* ((root (make-pathname :name nil :type nil :version nil :defaults *load-truename*))
        (dotenv (merge-pathnames "../.env" root))
-       (prompt (uiop:read-file-string #P".infinity/prompt" :external-format :utf-8))
+       (prompt (benchmark-read-file-string #P".infinity/prompt"))
        (config (bench-read-json-file #P".infinity/agent-config.json"))
        (session (open-session #P".infinity/"))
        (log-lock (sb-thread:make-mutex :name "bench-events"))

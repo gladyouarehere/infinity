@@ -176,7 +176,8 @@ Return (values text truncated-p)."
         (loop for key being the hash-keys of args
               unless (member key '("op" "program" "args" "cwd" "timeout" "stdin") :test #'equal)
                 do (error "Unexpected argument: ~A" key))
-        (unless (equal (gethash "op" args) "run")
+        ;; "run" is the only op; models sometimes omit it.
+        (unless (equal (gethash "op" args "run") "run")
           (error "Unknown process operation; expected op=\"run\"."))
         (let* ((program (process-validate-string (gethash "program" args) "program"))
                (raw-args (gethash "args" args #()))
