@@ -5,7 +5,7 @@
 (defvar *codex-daemon-lock* (sb-thread:make-mutex :name "codex daemon"))
 
 (defparameter +codex-base-instructions+
-  "You are a text completion backend for Infinity. Answer directly in text or follow the developer instructions. Never call built-in shell, file, patch, or web tools.")
+  "You are a backend for Infinity. Answer directly in text or follow the developer instructions. Never call built-in shell, file, patch, or web tools. The read-only sandbox restricts vendor tools, not Infinity's scoped tools. When a native infinity_* tool is available, use it instead of writing a textual tool call. Keep the standalone [[delegate]] protocol and the text protocol for commands with no native tool.")
 
 (defun codex-available-p ()
   (cli-command-available-p *codex-cli-command*))
@@ -17,15 +17,60 @@
 
 (defun codex-on-init (daemon)
   (rpc-call daemon "initialize"
-            (jobj "clientInfo" (jobj "name" "infinity" "version" "0.1.0"))
+            (jobj "clientInfo" (jobj "name" "infinity" "version" "0.1.0")
+                  "capabilities" (jobj "experimentalApi" :true))
             :timeout 20)
   (rpc-notify daemon "initialized" (jobj)))
 
-(defun codex-on-server-request (daemon id method params)
-  (declare (ignore method params))
+(defun codex-reply-tool-call (daemon id result error-p)
   (rpc-reply daemon id
-             :error (jobj "code" -32000
-                          "message" "Tools and approvals are disabled in Infinity text mode.")))
+             :result (jobj "success" (if error-p :false :true)
+                           "contentItems" (vector (jobj "type" "inputText"
+                                                        "text" (json-encode result))))))
+
+(defun codex-reject-tool-call (daemon id message)
+  (codex-reply-tool-call daemon id (jobj "error" message) t))
+
+(defun codex-on-server-request (daemon id method params)
+  (cond
+    ((equal method "item/tool/call")
+     (let ((thread-id (and (hash-table-p params) (gethash "threadId" params))))
+       (unless (and (stringp thread-id)
+                    (rpc-dispatch-listener daemon thread-id (list :tool-call id params)))
+         (codex-reject-tool-call daemon id "No active Infinity tool turn."))))
+    (t
+     (rpc-reply daemon id
+                :error (jobj "code" -32000
+                             "message" "Vendor tools and approvals are disabled in Infinity.")))))
+
+(defun codex-handle-tool-call (daemon id params turn-id rpc-ids call-ids specs token)
+  (unless (gethash id rpc-ids)
+    (setf (gethash id rpc-ids) t)
+    (let ((call-id (gethash "callId" params))
+          (namespace (gethash "namespace" params))
+          (name (gethash "tool" params))
+          (args (gethash "arguments" params)))
+      (cond
+        ((or (not turn-id) (not (equal turn-id (gethash "turnId" params)))
+             (worker-cancelled-p token))
+         (codex-reject-tool-call daemon id "No matching active Infinity tool turn."))
+        ((not (and (stringp call-id) (plusp (length call-id))))
+         (codex-reject-tool-call daemon id "Missing Infinity tool call ID."))
+        ((gethash call-id call-ids)
+         (codex-reject-tool-call daemon id "Duplicate Infinity tool call."))
+        (t
+         (setf (gethash call-id call-ids) t)
+         (if (and (member namespace '(nil :null))
+                  specs (find name specs :test #'equal :key (lambda (spec) (gethash "name" spec)))
+                  (hash-table-p args))
+             (handler-bind ((worker-cancelled-error
+                              (lambda (condition)
+                                (declare (ignore condition))
+                                (ignore-errors
+                                  (codex-reject-tool-call daemon id "Infinity tool turn cancelled.")))))
+               (multiple-value-bind (result error-p) (funcall *structured-tool-invoke* name args)
+                 (codex-reply-tool-call daemon id result error-p)))
+             (codex-reject-tool-call daemon id "Unknown Infinity tool or invalid arguments.")))))))
 
 (defun codex-on-notification (daemon method params)
   (when (hash-table-p params)
@@ -104,6 +149,7 @@
              (model (gethash "model" request))
              (reasoning (gethash "reasoning" request))
              (effort (and (hash-table-p reasoning) (gethash "effort" reasoning)))
+             (specs (when *structured-tool-invoke* (structured-tool-specs)))
              (thread-params (jobj "cwd" (ensure-cli-cwd)
                                   "ephemeral" :true
                                   "sandbox" "read-only"
@@ -111,7 +157,10 @@
                                   "model" model
                                   "baseInstructions" +codex-base-instructions+
                                   "developerInstructions" system-prompt))
-             (thread-result (rpc-call daemon "thread/start" thread-params :timeout 30))
+             (thread-result (progn
+                              (when specs
+                                (setf (gethash "dynamicTools" thread-params) specs))
+                              (rpc-call daemon "thread/start" thread-params :timeout 30)))
              (thread-obj (and (hash-table-p thread-result) (gethash "thread" thread-result)))
              (thread-id (and (hash-table-p thread-obj) (gethash "id" thread-obj))))
         (unless (and (stringp thread-id) (plusp (length thread-id)))
@@ -119,6 +168,9 @@
         (let ((lock (sb-thread:make-mutex :name "codex turn"))
               (ready (sb-thread:make-waitqueue :name "codex turn"))
               (events nil)
+              (active t)
+              (rpc-ids (make-hash-table :test 'equal))
+              (call-ids (make-hash-table :test 'equal))
               (turn-id nil)
               (saw-text nil)
               (last-error nil))
@@ -126,8 +178,10 @@
            daemon thread-id
            (lambda (event)
              (sb-thread:with-mutex (lock)
-               (setf events (nconc events (list event)))
-               (sb-thread:condition-notify ready))))
+               (when active
+                 (setf events (nconc events (list event)))
+                 (sb-thread:condition-notify ready)
+                 t))))
           (unwind-protect
                (progn
                  (let ((turn-params (jobj "threadId" thread-id
@@ -138,16 +192,10 @@
                    (let* ((turn-res (rpc-call daemon "turn/start" turn-params :timeout 30))
                           (turn-obj (and (hash-table-p turn-res) (gethash "turn" turn-res))))
                      (setf turn-id (and (hash-table-p turn-obj) (gethash "id" turn-obj)))))
+                 (unless (and (stringp turn-id) (plusp (length turn-id)))
+                   (openrouter-fail "Codex did not return a turn ID."))
                  (loop
                    (when (worker-cancelled-p token)
-                     (when turn-id
-                       (ignore-errors
-                         (rpc-send daemon
-                                   (jobj "jsonrpc" "2.0"
-                                         "id" (sb-thread:with-mutex ((cli-rpc-daemon-lock daemon))
-                                                (incf (cli-rpc-daemon-next-id daemon)))
-                                         "method" "turn/interrupt"
-                                         "params" (jobj "threadId" thread-id "turnId" turn-id)))))
                      (worker-cancelled-fail))
                    (let ((event
                            (sb-thread:with-mutex (lock)
@@ -160,6 +208,9 @@
                          (cond
                            ((eq method :eof)
                             (openrouter-fail "~A" (or params "Codex CLI daemon exited unexpectedly.")))
+                           ((eq method :tool-call)
+                            (codex-handle-tool-call daemon (first params) (second params)
+                                                    turn-id rpc-ids call-ids specs token))
                            ((equal method "item/agentMessage/delta")
                             (let ((delta (and (hash-table-p params) (gethash "delta" params))))
                               (when (and (stringp delta) (plusp (length delta)))
@@ -170,7 +221,10 @@
                             (when (and (hash-table-p params)
                                        (not (eq (gethash "willRetry" params) :true)))
                               (setf last-error (codex-error-summary (gethash "error" params)))))
-                           ((equal method "turn/completed")
+                           ((and (equal method "turn/completed")
+                                 (let ((turn (gethash "turn" params)))
+                                   (and (hash-table-p turn)
+                                        (equal turn-id (gethash "id" turn turn-id)))))
                             (let* ((turn (and (hash-table-p params) (gethash "turn" params)))
                                    (status (and (hash-table-p turn) (gethash "status" turn))))
                               (cond
@@ -189,7 +243,24 @@
                                                   (codex-error-summary
                                                    (or (and (hash-table-p turn) (gethash "error" turn))
                                                        last-error)))))))))))))
-            (rpc-unregister-listener daemon thread-id)
+            (let ((pending (sb-thread:with-mutex (lock)
+                             (setf active nil)
+                             (shiftf events nil))))
+              (rpc-unregister-listener daemon thread-id)
+              (when (and turn-id (worker-cancelled-p token))
+                (ignore-errors
+                  (rpc-send daemon
+                            (jobj "jsonrpc" "2.0"
+                                  "id" (sb-thread:with-mutex ((cli-rpc-daemon-lock daemon))
+                                         (incf (cli-rpc-daemon-next-id daemon)))
+                                  "method" "turn/interrupt"
+                                  "params" (jobj "threadId" thread-id "turnId" turn-id)))))
+              (dolist (event pending)
+                (when (and (eq (first event) :tool-call)
+                           (not (gethash (second event) rpc-ids)))
+                  (setf (gethash (second event) rpc-ids) t)
+                  (ignore-errors
+                    (codex-reject-tool-call daemon (second event) "Infinity tool turn ended.")))))
             (ignore-errors
               (rpc-send daemon
                         (jobj "jsonrpc" "2.0"

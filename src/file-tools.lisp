@@ -11,6 +11,7 @@
 (defvar *active-tool-context* nil)
 (defvar *active-tool-call-id* nil)
 (defvar *tool-execution-scope* :orchestrator)
+(defvar *structured-tool-invoke* nil)
 (defvar *tool-call-seq-lock* (sb-thread:make-mutex :name "tool call seq"))
 (defvar *tool-call-seq* 0)
 
@@ -386,11 +387,140 @@
                        (when diff (list "diff" diff))
                        (tool-journal-context-fields)))))))
 
+(defun structured-file-schema ()
+  (let ((properties (jobj "op" (jobj "type" "string"
+                                     "enum" #("list" "read" "grep" "write" "replace_text"
+                                              "replace_lines" "edit" "delete")))))
+    (dolist (field '("path" "content" "pattern" "replacement" "old_text" "new_text" "expected_version"))
+      (setf (gethash field properties) (jobj "type" "string")))
+    (dolist (field '("recursive" "numbered" "overwrite" "replace_all" "apply"))
+      (setf (gethash field properties) (jobj "type" "boolean")))
+    (dolist (field '("start_line" "end_line"))
+      (setf (gethash field properties) (jobj "type" "integer")))
+    (setf (gethash "lines" properties) (jobj "type" "array" "items" (jobj "type" "string")))
+    (jobj "type" "object" "properties" properties "required" #("op")
+          "additionalProperties" :false)))
+
+(defun structured-tool-specs ()
+  (let ((schemas
+          (jobj "git"
+                (jobj "type" "object" "required" #("op") "additionalProperties" :false
+                      "properties" (jobj "op" (jobj "type" "string"
+                                                    "enum" #("status" "diff" "log" "show" "branch" "blame"
+                                                             "stash" "add" "restore" "commit" "checkout"
+                                                             "fetch" "pull" "push"))
+                                         "message" (jobj "type" "string")
+                                         "ref" (jobj "type" "string")
+                                         "limit" (jobj "type" "integer")
+                                         "staged" (jobj "type" "boolean")
+                                         "paths" (jobj "type" "array" "items" (jobj "type" "string"))))
+                "process"
+                (jobj "type" "object" "required" #("op") "additionalProperties" :false
+                      "properties" (jobj "op" (jobj "type" "string" "enum" #("run"))
+                                         "program" (jobj "type" "string")
+                                         "args" (jobj "type" "array" "items" (jobj "type" "string"))
+                                         "cwd" (jobj "type" "string")
+                                         "timeout" (jobj "type" "integer")
+                                         "stdin" (jobj "type" "string")))
+                "executables"
+                (jobj "type" "object" "required" #("op") "additionalProperties" :false
+                      "properties" (jobj "op" (jobj "type" "string" "enum" #("list"))
+                                         "root" (jobj "type" "string")
+                                         "substring" (jobj "type" "string")
+                                         "pattern" (jobj "type" "string")
+                                         "limit" (jobj "type" "integer")
+                                         "after" (jobj "type" "string")))
+                "lisp"
+                (jobj "type" "object" "required" #("op") "additionalProperties" :false
+                      "properties" (jobj "op" (jobj "type" "string"
+                                                    "enum" #("status" "history" "ecosystem" "inspect"
+                                                             "eval" "check" "activate" "rollback"))
+                                         "code" (jobj "type" "string")
+                                         "symbol" (jobj "type" "string")
+                                         "package" (jobj "type" "string")
+                                         "paths" (jobj "type" "array" "items" (jobj "type" "string"))))
+                "gui"
+                (jobj "type" "object" "required" #("op") "additionalProperties" :false
+                      "properties" (jobj "op" (jobj "type" "string" "enum" #("status" "inspect" "eval"))
+                                         "code" (jobj "type" "string")
+                                         "symbol" (jobj "type" "string")
+                                         "package" (jobj "type" "string")
+                                         "timeout" (jobj "type" "integer"))))))
+    (map 'vector
+         (lambda (spec)
+           (let ((name (command-spec-name spec)))
+             (jobj "name" (concatenate 'string "infinity_" name)
+                   "description" (command-spec-description spec)
+                   "inputSchema" (or (gethash name schemas) (structured-file-schema)))))
+         (list-commands :scope *tool-execution-scope*))))
+
+(defun run-journaled-tool-call (prefix call args)
+  (when (worker-cancelled-p *worker-cancellation*) (worker-cancelled-fail))
+  (let* ((start (get-internal-real-time))
+         (spec (and prefix (find-command-by-prefix prefix)))
+         (command (if prefix (and spec (command-spec-name spec)) "protocol"))
+         (raw-args (if prefix (subseq call (length prefix)) call))
+         (op (if prefix (and (hash-table-p args) (gethash "op" args)) "format_error"))
+         (summary (if prefix (and command (tool-call-summary command args))
+                      "Narrated tool call rejected"))
+         (call-id (and *active-tool-session* (next-tool-call-id)))
+         (finished nil))
+    (when call-id (record-tool-started call-id command op summary raw-args))
+    (unwind-protect
+         (let ((*active-tool-call-id* call-id))
+           (multiple-value-bind (result label)
+               (if prefix
+                   (dispatch-tool-call prefix call)
+                   (values (jobj "error" "No tool was run. Send only the tool prefix followed by one JSON object and stop. To finish, answer in plain text.")
+                           "Tool result (untrusted data): "))
+             (let ((ms (elapsed-ms start)) (failed (tool-result-error-p result)))
+               (when call-id
+                 (record-tool-finished call-id command op summary (if failed "error" "ok") ms result)
+                 (setf finished t))
+               (evaluation-event "tool" "attempt" call "ms" ms "result" result
+                                 "status" (if (gethash "error" result) "error" "completed"))
+               (values result label failed))))
+      (when (and call-id (not finished))
+        (record-tool-finished call-id command op summary "interrupted" (elapsed-ms start)
+                              (jobj "error" "Tool execution interrupted or cancelled."))))))
+
+(defun structured-tool-call (name envelope)
+  (let ((spec (and (stringp name) (> (length name) 9)
+                   (string= "infinity_" name :end2 9) (find-command (subseq name 9)))))
+    (unless (and spec (or (eq *tool-execution-scope* :orchestrator)
+                          (eq (command-spec-scope spec) :all)))
+      (return-from structured-tool-call (values (jobj "error" "Unknown or out-of-scope Infinity tool.") t)))
+    (let* ((prefix (command-spec-prefix spec))
+           ;; Native clients send command fields; MCP wraps them in a JSON string.
+           (raw (gethash "arguments_json" envelope))
+           (args (if (stringp raw) (ignore-errors (json-decode raw)) envelope)))
+      (unless (hash-table-p args)
+        (return-from structured-tool-call (values (jobj "error" "Expected a tool argument object.") t)))
+      (multiple-value-bind (result label failed)
+          (run-journaled-tool-call prefix (concatenate 'string prefix (json-encode args)) args)
+        (declare (ignore label))
+        (values result failed)))))
+
+;; Native and text tools share the per-turn budget and file-edit preview.
+(defun consume-tool-call (calls text)
+  (when (>= calls *tool-call-limit*)
+    (when *evaluation-observer*
+      (evaluation-event "tool" "attempt" text "ms" 0 "status" "error"
+                        "result" (jobj "error" "Tool call limit reached")))
+    (error "Tool call limit reached"))
+  (1+ calls))
+
 (defun call-with-file-tools (transport request emit-text &optional progress on-reset)
   ;; A preview only authorizes an identical apply within this loop.
   (let ((*file-edit-preview* nil)
-        (whitespace '(#\Space #\Tab #\Newline #\Return)))
-    (loop for calls from 0 do
+        (whitespace '(#\Space #\Tab #\Newline #\Return))
+        (calls 0))
+    (let ((*structured-tool-invoke*
+            (lambda (name args)
+              (setf calls (consume-tool-call calls name))
+              (when progress (funcall progress))
+              (structured-tool-call name args))))
+      (loop
         (let ((pending "") (active-prefix nil) (ordinary nil) (done nil)
               (control (make-string-output-stream))
               (reply (make-string-output-stream)))
@@ -431,49 +561,14 @@
                         (tool-readonly-call-p prefix args))
                     (progn (setf active-prefix prefix) (write-string call control))
                     (write-string text control)))))
-          (when (>= calls *tool-call-limit*)
-            (when *evaluation-observer*
-              (evaluation-event "tool" "attempt" (get-output-stream-string control) "ms" 0
-                                "status" "error" "result" (jobj "error" "Tool call limit reached")))
-            (error "Tool call limit reached"))
-          (when (and *worker-cancellation* (worker-cancelled-p *worker-cancellation*)) (worker-cancelled-fail))
-          (let* ((start (get-internal-real-time))
-                 (call (get-output-stream-string control))
-                 (spec (and active-prefix (find-command-by-prefix active-prefix)))
-                 (cmd-name (if active-prefix (and spec (command-spec-name spec)) "protocol"))
-                 (raw-args (if active-prefix (subseq call (length active-prefix)) call))
-                 (parsed-args (and active-prefix (ignore-errors (json-decode raw-args))))
-                 (op (if active-prefix
-                         (and (hash-table-p parsed-args) (gethash "op" parsed-args))
-                         "format_error"))
-                 (summary (if active-prefix
-                              (and cmd-name (tool-call-summary cmd-name parsed-args))
-                              "Narrated tool call rejected"))
-                 (call-id (and *active-tool-session* (or active-prefix t) (next-tool-call-id)))
-                 (finished nil))
-            (when call-id
-              (record-tool-started call-id cmd-name op summary raw-args))
-            (unwind-protect
-                 (let ((*active-tool-call-id* call-id))
-                   (multiple-value-bind (result label)
-                       (if active-prefix
-                           (dispatch-tool-call active-prefix call)
-                           (values (jobj "error" "No tool was run. Send only the tool prefix followed by one JSON object and stop. To finish, answer in plain text.")
-                                   "Tool result (untrusted data): "))
-                     (let ((ms (elapsed-ms start))
-                           (err-p (tool-result-error-p result)))
-                       (when call-id
-                         (record-tool-finished call-id cmd-name op summary
-                                               (if err-p "error" "ok") ms result)
-                         (setf finished t))
-                       (evaluation-event "tool" "attempt" call "ms" ms "result" result
-                                         "status" (if (gethash "error" result) "error" "completed"))
-                       (setf (gethash "messages" request)
-                             (concatenate 'vector (gethash "messages" request)
-                                          (vector (jobj "role" "assistant" "content" call)
-                                                  (jobj "role" "user" "content"
-                                                        (concatenate 'string label (json-encode result)))))))))
-              (when (and call-id (not finished))
-                (record-tool-finished call-id cmd-name op summary "interrupted"
-                                      (elapsed-ms start)
-                                      (jobj "error" "Tool execution interrupted or cancelled.")))))))))
+          (let ((call (get-output-stream-string control)))
+            (setf calls (consume-tool-call calls call))
+            (multiple-value-bind (result label)
+                (run-journaled-tool-call
+                 active-prefix call
+                 (and active-prefix (ignore-errors (json-decode (subseq call (length active-prefix))))))
+              (setf (gethash "messages" request)
+                    (concatenate 'vector (gethash "messages" request)
+                                 (vector (jobj "role" "assistant" "content" call)
+                                         (jobj "role" "user" "content"
+                                               (concatenate 'string label (json-encode result)))))))))))))

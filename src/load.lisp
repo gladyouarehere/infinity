@@ -7,12 +7,13 @@
 
 (defparameter +core-source-files+
   '("src/json.lisp" "src/live-dev.lisp" "src/journal.lisp" "src/http.lisp" "src/provider.lisp" "src/cli-rpc.lisp"
-    "src/cli-codex.lisp" "src/cli-agy.lisp" "src/cli-claude.lisp"
     "src/commands.lisp"
     "src/file-pattern.lisp" "src/file-walk.lisp" "src/file-search.lisp"
     "src/file-edit.lisp" "src/file-ops.lisp"
     "src/git-tools.lisp" "src/executable-tools.lisp" "src/process-tools.lisp"
-    "src/file-tools.lisp" "src/ecosystem.lisp" "src/lisp-runtime.lisp"
+    "src/file-tools.lisp" "src/cli-mcp.lisp"
+    "src/cli-codex.lisp" "src/cli-agy.lisp" "src/cli-claude.lisp"
+    "src/ecosystem.lisp" "src/lisp-runtime.lisp"
     "src/body.lisp"
     "src/benchmark.lisp" "src/web.lisp"))
 

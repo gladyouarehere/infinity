@@ -1,13 +1,13 @@
 (in-package :cl-user)
 
-(defvar *agy-cli-command* '("agy" "acp" "--stdio"))
+(defvar *agy-cli-command* '("agy" "acp" "--stdio" "--include-default-customizations=false"))
 (defvar *agy-daemon* nil)
 (defvar *agy-daemon-lock* (sb-thread:make-mutex :name "agy daemon"))
 (defvar *agy-models-cache* nil)
 (defvar *agy-variant-map* (make-hash-table :test 'equal))
 
 (defparameter +agy-tool-guard+
-  "Do not call any built-in tools; reply in plain text or use only Infinity's tool protocol as described in the system prompt.")
+  "Do not use Antigravity built-in tools, even for read-only work. Use only Infinity's tools as described in the system prompt.")
 
 (defun agy-available-p ()
   (cli-command-available-p *agy-cli-command*))
@@ -30,7 +30,7 @@
       (rpc-reply daemon id :result (jobj "outcome" (jobj "outcome" "cancelled")))
       (rpc-reply daemon id
                  :error (jobj "code" -32000
-                              "message" "Tools and permissions are disabled in Infinity text mode."))))
+                              "Antigravity built-in tools and permissions are disabled."))))
 
 (defun agy-on-notification (daemon method params)
   (when (hash-table-p params)
@@ -60,8 +60,9 @@
     (when daemon (stop-rpc-daemon daemon))))
 
 (defun agy-close-session (daemon session-id)
-  (ignore-errors
-    (rpc-call daemon "session/close" (jobj "sessionId" session-id) :timeout 5)))
+  (let ((*worker-cancellation* nil))
+    (ignore-errors
+      (rpc-call daemon "session/close" (jobj "sessionId" session-id) :timeout 5))))
 
 (defun agy-strip-effort-label (name)
   "Remove trailing effort parenthetical such as ' (High)' or ' (Extra High)' from NAME."
@@ -179,65 +180,80 @@ while preserving Antigravity's native newest-first catalog order."
     (multiple-value-bind (system-prompt user-prompt)
         (format-cli-conversation (gethash "messages" request))
       (let* ((daemon (ensure-agy-daemon))
-             (requested-model (gethash "model" request))
-             (reasoning (gethash "reasoning" request))
-             (effort (and (hash-table-p reasoning) (gethash "effort" reasoning)))
-             (append-text (if (plusp (length system-prompt))
-                              (format nil "~A~%~%~A" system-prompt +agy-tool-guard+)
-                              +agy-tool-guard+))
-             (new-params (jobj "cwd" (ensure-cli-cwd)
-                               "mcpServers" #()
-                               "_meta" (jobj "antigravity"
-                                             (jobj "systemPrompt"
-                                                   (jobj "append" append-text)))))
-             (session-res (rpc-call daemon "session/new" new-params :timeout 30))
-             (session-id (and (hash-table-p session-res) (gethash "sessionId" session-res)))
-             (models-obj (and (hash-table-p session-res) (gethash "models" session-res)))
-             (current-model (and (hash-table-p models-obj) (gethash "currentModelId" models-obj)))
-             (saw-text nil))
-        (unless (and (stringp session-id) (plusp (length session-id)))
-          (openrouter-fail "Antigravity did not return a session ID."))
-        ;; Populate variant map from session/new if not cached yet.
-        (agy-extract-models session-res)
-        (let ((target-model (agy-resolve-model-id requested-model effort)))
-          (unwind-protect
-               (progn
+             (bridge (when *structured-tool-invoke* (start-cli-mcp)))
+             (session-id nil))
+        (unwind-protect
+             (let* ((requested-model (gethash "model" request))
+                    (reasoning (gethash "reasoning" request))
+                    (effort (and (hash-table-p reasoning) (gethash "effort" reasoning)))
+                    (append-text (if (plusp (length system-prompt))
+                                     (format nil "~A~%~%~A" system-prompt +agy-tool-guard+)
+                                     +agy-tool-guard+))
+                    (mcp-servers
+                      (if bridge
+                          (let ((config (cli-mcp-config bridge)))
+                            (vector (jobj "name" "infinity"
+                                          "command" (gethash "command" config)
+                                          "args" (gethash "args" config)
+                                          "env" #())))
+                          #()))
+                    (new-params (jobj "cwd" (ensure-cli-cwd)
+                                      "mcpServers" mcp-servers
+                                      "_meta" (jobj "antigravity"
+                                                    (jobj "systemPrompt"
+                                                          (jobj "append" append-text)))))
+                    (session-res (rpc-call daemon "session/new" new-params :timeout 30))
+                    (models-obj (and (hash-table-p session-res) (gethash "models" session-res)))
+                    (current-model (and (hash-table-p models-obj) (gethash "currentModelId" models-obj)))
+                    (saw-text nil))
+               (setf session-id (and (hash-table-p session-res) (gethash "sessionId" session-res)))
+               (unless (and (stringp session-id) (plusp (length session-id)))
+                 (openrouter-fail "Antigravity did not return a session ID."))
+               (agy-extract-models session-res)
+               (let ((target-model (agy-resolve-model-id requested-model effort)))
                  (when (and (stringp target-model) (plusp (length target-model))
                             (not (equal target-model current-model)))
                    (rpc-call daemon "session/set_model"
                              (jobj "sessionId" session-id "modelId" target-model)
-                             :timeout 20))
-                 (rpc-register-listener
-                  daemon session-id
-                  (lambda (event)
-                    (let ((method (car event))
-                          (params (cdr event)))
-                      (when (and (equal method "session/update") (hash-table-p params))
-                        (let* ((update (gethash "update" params))
-                               (kind (and (hash-table-p update) (gethash "sessionUpdate" update)))
-                               (content (and (hash-table-p update) (gethash "content" update)))
-                               (ctype (and (hash-table-p content) (gethash "type" content)))
-                               (text (and (hash-table-p content) (gethash "text" content))))
-                          (when (and (equal kind "agent_message_chunk")
-                                     (equal ctype "text")
-                                     (stringp text)
-                                     (plusp (length text))
-                                     (not (worker-cancelled-p token)))
-                            (setf saw-text t)
-                            (funcall emit :text text)))))))
-                 (let* ((prompt-res
-                          (rpc-call daemon "session/prompt"
-                                    (jobj "sessionId" session-id
-                                          "prompt" (vector (jobj "type" "text" "text" user-prompt)))
-                                    :timeout 180
-                                    :on-cancel (lambda ()
-                                                 (rpc-notify daemon "session/cancel"
-                                                             (jobj "sessionId" session-id)))))
-                        (stop-reason (and (hash-table-p prompt-res) (gethash "stopReason" prompt-res))))
-                   (when (or (worker-cancelled-p token) (equal stop-reason "cancelled"))
-                     (worker-cancelled-fail))
-                   (unless saw-text
-                     (openrouter-fail "Antigravity returned no reply text."))
-                   (funcall emit :done nil)))
-            (rpc-unregister-listener daemon session-id)
-            (agy-close-session daemon session-id)))))))
+                             :timeout 20)))
+               (rpc-register-listener
+                daemon session-id
+                (lambda (event)
+                  (let ((method (car event))
+                        (params (cdr event)))
+                    (when (and (equal method "session/update") (hash-table-p params))
+                      (let* ((update (gethash "update" params))
+                             (kind (and (hash-table-p update) (gethash "sessionUpdate" update)))
+                             (content (and (hash-table-p update) (gethash "content" update)))
+                             (ctype (and (hash-table-p content) (gethash "type" content)))
+                             (text (and (hash-table-p content) (gethash "text" content))))
+                        (when (and (equal kind "agent_message_chunk")
+                                   (equal ctype "text")
+                                   (stringp text)
+                                   (plusp (length text))
+                                   (not (worker-cancelled-p token)))
+                          (setf saw-text t)
+                          (funcall emit :text text)))))))
+               (let* ((prompt-res
+                        (call-with-cli-mcp-turn
+                         bridge
+                         (lambda ()
+                           (rpc-call daemon "session/prompt"
+                                     (jobj "sessionId" session-id
+                                           "prompt" (vector (jobj "type" "text" "text" user-prompt)))
+                                     :timeout 180
+                                     :on-wait (when bridge (lambda () (pump-cli-mcp bridge)))
+                                     :on-cancel (lambda ()
+                                                  (rpc-notify daemon "session/cancel"
+                                                              (jobj "sessionId" session-id)))))))
+                      (stop-reason (and (hash-table-p prompt-res) (gethash "stopReason" prompt-res))))
+                 (when (or (worker-cancelled-p token) (equal stop-reason "cancelled"))
+                   (worker-cancelled-fail))
+                 (unless saw-text
+                   (openrouter-fail "Antigravity returned no reply text."))
+                 (funcall emit :done nil)))
+          (unwind-protect
+               (when (and (stringp session-id) (plusp (length session-id)))
+                 (rpc-unregister-listener daemon session-id)
+                 (agy-close-session daemon session-id))
+            (when bridge (stop-cli-mcp bridge))))))))

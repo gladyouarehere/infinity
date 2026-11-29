@@ -2,7 +2,11 @@
 
 ## Goal and architecture
 
-Use the unmodified official CLIs — **`agy` (Google Antigravity)**, **`codex` (OpenAI Codex)**, and **`claude` (Anthropic Claude Code)** — as authenticated, **no-tool streaming inference backends** alongside OpenRouter, while keeping **Infinity 100% standalone and self-modifying in Common Lisp**.
+Use the unmodified official CLIs — **`agy` (Google Antigravity)**, **`codex` (OpenAI Codex)**, and **`claude` (Anthropic Claude Code)** — as authenticated streaming inference backends alongside OpenRouter, while keeping **Infinity 100% standalone and self-modifying in Common Lisp**.
+
+Native tool calls are the preferred path. Each CLI is told not to use its own shell/file/patch tools; Infinity registers its scoped commands natively instead (`dynamicTools` for Codex, a local MCP server for Antigravity and Claude). Every call returns through the same `dispatch-tool-call`, path validation, per-turn call budget and journal. The text `[[file]]` protocol remains for providers without native tools and for custom commands.
+
+`src/cli-mcp.lisp` implements the shared bridge: the harness listens on a private Unix socket in a fresh `/tmp` directory, and `src/cli-mcp-stdio.lisp` is a tiny owner-side stdio proxy. MCP `initialize` and `tools/list` work at any time; `tools/call` is admitted only while the owning turn thread is inside `call-with-cli-mcp-turn`, and the tool executes on that thread (the Codex path uses its own protocol and needs no proxy). Calls outside a turn are rejected, cancellation propagates, and the socket is removed on teardown.
 
 Why this replaces the omp-style direct OAuth approach:
 - **Zero OAuth spoofing or private billing hashes:** Uses your real subscriptions through each vendor's official CLI login (`agy`, `codex login`, `claude auth login`).
@@ -108,7 +112,8 @@ Response contains `result.turn.id` (`turnId`). Omit `effort` when `:null` or `"n
   - `"interrupted"` -> treat as cancelled (`worker-cancelled-fail` if cancelled, else fail).
   - `"failed"` -> extract safe summary from `params.turn.error` and fail.
 - **`error`** notification (`params.willRetry` false): record error and fail if turn does not recover.
-- **Any server->client approval request** (`ApplyPatchApproval`, `ExecCommandApproval`, `CommandExecutionRequestApproval`, `FileChangeRequestApproval`, `PermissionsRequestApproval`, `ToolRequestUserInput`, `McpServerElicitation`): reply immediately with a decline/error so Codex never executes tools.
+- **Any server->client approval request** (`ApplyPatchApproval`, `ExecCommandApproval`, `CommandExecutionRequestApproval`, `FileChangeRequestApproval`, `PermissionsRequestApproval`, `ToolRequestUserInput`, `McpServerElicitation`): reply immediately with a decline/error so Codex never executes its own tools.
+- **`item/tool/call`** (`params.threadId`, `turnId`, `callId`, `tool`, `arguments`): run the Infinity tool on the owning turn thread and reply with `{"success": boolean, "contentItems": [{"type":"inputText","text": <JSON result>}]}`. Calls from another thread, turn or after completion are rejected; duplicate `callId`s are not executed twice. `thread/start` receives `dynamicTools` whenever the turn has a structured invoker, and `initialize` advertises `experimentalApi`.
 
 #### Cancellation & teardown
 - On `*worker-cancellation*` cancellation: send `{"jsonrpc":"2.0","id":N,"method":"turn/interrupt","params":{"threadId":"...","turnId":"..."}}` (never kill the shared daemon when cancelling a single subagent!).
@@ -148,11 +153,13 @@ Response contains `result.turn.id` (`turnId`). Omit `effort` when `:null` or `"n
   "method": "session/new",
   "params": {
     "cwd": "/tmp/infinity-cli-cwd.XXXXXX",
-    "mcpServers": [],
+    "mcpServers": [
+      {"name": "infinity", "command": "sbcl", "args": ["--eval", "(...cli-mcp-stdio SOCKET)"], "env": []}
+    ],
     "_meta": {
       "antigravity": {
         "systemPrompt": {
-          "append": "<Infinity system prompt>\n\nDo not call any built-in tools; reply in plain text or Infinity [[file]]/[[delegate]] blocks only."
+          "append": "<Infinity system prompt>\n\nDo not use Antigravity built-in tools. Use the infinity_* MCP tools for Infinity commands, and keep [[delegate]] for delegation."
         }
       }
     }
@@ -232,6 +239,8 @@ claude -p
   --system-prompt <system-prompt>
 ```
 Run with `cwd` set to the empty isolated temp directory. Do **not** pass `--bare` (Claude's `--help` explicitly warns that `--bare` disables OAuth/keychain auth and only accepts `ANTHROPIC_API_KEY`; `--safe-mode` disables CLAUDE.md/hooks/MCP/plugins while preserving your Claude Pro/Max OAuth login!).
+
+When the turn has a structured invoker, the worker instead runs with `--setting-sources "" --strict-mcp-config --mcp-config '{"mcpServers":{"infinity":{...}}}' --permission-mode dontAsk --allowedTools mcp__infinity__*` and without `--safe-mode` (which blocks explicitly configured MCP servers). That worker is fresh per transport call because its bridge socket is short-lived; the warm text worker is left untouched. Built-in tools stay at `--tools ""`.
 
 #### Stdin / Stdout NDJSON protocol
 - **Send one turn (stdin):**

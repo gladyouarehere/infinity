@@ -4,6 +4,7 @@
 (defvar *claude-worker-lock* (sb-thread:make-mutex :name "claude warm worker"))
 (defvar *claude-foreground-worker* nil)
 (defvar *claude-models-cache* nil)
+(defvar *claude-local-bridge* nil)
 
 (defparameter +claude-efforts+ #("low" "medium" "high" "xhigh" "max"))
 
@@ -15,7 +16,8 @@
   model
   effort
   system-prompt
-  sent-messages)
+  sent-messages
+  bridge)
 
 (defun claude-available-p ()
   (cli-command-available-p *claude-cli-command*))
@@ -153,15 +155,18 @@
 
 (register-cli-shutdown-hook #'shutdown-claude-worker)
 
-(defun claude-spawn-worker (model effort system-prompt)
+(defun claude-spawn-worker (model effort system-prompt &optional bridge)
   (let* ((parts (cli-command-parts *claude-cli-command*))
-         (exe (and (consp parts) (find-in-path (first parts)))))
+         (exe (and (consp parts) (find-in-path (first parts))))
+         ;; safe-mode blocks every explicitly configured MCP server, so the
+         ;; tool-enabled worker isolates settings instead and allows only ours.
+         (mcp-config (and bridge (json-encode
+                                  (jobj "mcpServers" (jobj "infinity" (cli-mcp-config bridge)))))))
     (unless exe
       (openrouter-fail "Claude CLI executable (~A) not found on PATH." (first parts)))
     (let* ((args (append (rest parts)
                          (list "-p"
                                "--tools" ""
-                               "--safe-mode"
                                "--strict-mcp-config"
                                "--disable-slash-commands"
                                "--no-session-persistence"
@@ -171,6 +176,12 @@
                                "--include-partial-messages"
                                "--verbose"
                                "--model" model)
+                         (if bridge
+                             (list "--setting-sources" ""
+                                   "--mcp-config" mcp-config
+                                   "--permission-mode" "dontAsk"
+                                   "--allowedTools" "mcp__infinity__*")
+                             (list "--safe-mode"))
                          (when (and (stringp effort) (plusp (length effort))
                                     (not (string= effort "none")))
                            (list "--effort" effort))
@@ -186,7 +197,8 @@
                                        :model model
                                        :effort effort
                                        :system-prompt system-prompt
-                                       :sent-messages nil)))
+                                       :sent-messages nil
+                                       :bridge bridge)))
       (setf (claude-worker-stderr-thread worker)
             (sb-thread:make-thread
              (lambda ()
@@ -237,6 +249,15 @@
                         (stringp (gethash "text" block)))
                 do (write-string (gethash "text" block) out))))))
 
+(defun claude-read-output (out bridge token)
+  ;; Pump pending MCP calls on this owner thread while Claude waits for their reply.
+  (loop
+    (when (worker-cancelled-p token) (worker-cancelled-fail))
+    (pump-cli-mcp bridge)
+    (when (or (listen out)
+              (sb-sys:wait-until-fd-usable (sb-sys:fd-stream-fd out) :input 0.05))
+      (return (read-line out nil :eof)))))
+
 (defun claude-run-turn (worker prompt-text emit token)
   (let* ((process (claude-worker-process worker))
          (in (sb-ext:process-input process))
@@ -256,11 +277,11 @@
         (error ()
           (when (worker-cancelled-p token) (worker-cancelled-fail))
           (openrouter-fail "Could not send prompt to Claude CLI."))))
-    (loop for raw = (handler-case (read-line out nil)
+    (loop for raw = (handler-case (claude-read-output out *claude-local-bridge* token)
                       (stream-error ()
                         (when (worker-cancelled-p token) (worker-cancelled-fail))
-                        nil))
-          while raw
+                        :eof))
+          until (eq raw :eof)
           for line = (string-right-trim '(#\Return) raw)
           when (plusp (length line)) do
             (when (worker-cancelled-p token) (worker-cancelled-fail))
@@ -320,30 +341,49 @@
                            (format nil "Claude CLI stream ended unexpectedly (~A)." summary)
                            "Claude CLI stream ended without a result.")))))
 
-(defun claude-transport (request emit)
+(defun claude-transport-with-bridge (request emit bridge)
   (let ((token *worker-cancellation*))
     (when (worker-cancelled-p token) (worker-cancelled-fail))
     (let* ((messages (gethash "messages" request))
            (model (gethash "model" request))
            (reasoning (gethash "reasoning" request))
            (effort (let ((e (and (hash-table-p reasoning) (gethash "effort" reasoning))))
-                     (when (and (stringp e) (plusp (length e)) (not (string= e "none"))) e))))
+                     (when (and (stringp e) (plusp (length e)) (not (string= e "none"))) e)))
+           (*claude-local-bridge* bridge))
       (multiple-value-bind (system-prompt turns) (claude-extract-turns messages)
         (if *cli-subagent-p*
             ;; Subagent: isolated Claude child registered for instant cancellation.
             (multiple-value-bind (sys full-prompt) (format-cli-conversation messages)
-              (let ((worker (claude-spawn-worker model effort sys)))
+              (let ((worker (claude-spawn-worker model effort sys bridge)))
                 (unwind-protect
                      (progn
                        (register-worker-process (claude-worker-process worker))
                        (when (worker-cancelled-p token) (worker-cancelled-fail))
-                       (claude-run-turn worker full-prompt emit token))
+                       (call-with-cli-mcp-turn bridge
+                                               (lambda () (claude-run-turn worker full-prompt emit token))))
                   (when (claude-worker-process worker)
                     (unregister-worker-process (claude-worker-process worker)))
                   (claude-close-worker worker))))
             ;; Foreground: reuse warm Claude worker when model/effort/system/prefix match,
             ;; while still registering the live process on TOKEN so Stop cancels immediately.
-            (sb-thread:with-mutex (*claude-worker-lock*)
+            (if bridge
+                ;; The bridge socket lives for one transport call, so tool-enabled
+                ;; turns use a fresh child and keep the warm text worker untouched.
+                (let ((worker (claude-spawn-worker model effort system-prompt bridge)))
+                  (unwind-protect
+                       (progn
+                         (register-worker-process (claude-worker-process worker))
+                         (when (worker-cancelled-p token) (worker-cancelled-fail))
+                         (call-with-cli-mcp-turn
+                          bridge
+                          (lambda ()
+                            (claude-run-turn worker
+                                             (nth-value 1 (format-cli-conversation messages))
+                                             emit token))))
+                    (when (claude-worker-process worker)
+                      (unregister-worker-process (claude-worker-process worker)))
+                    (claude-close-worker worker)))
+                (sb-thread:with-mutex (*claude-worker-lock*)
               (let* ((existing *claude-foreground-worker*)
                      (reusable
                        (and existing
@@ -352,6 +392,7 @@
                             (equal (claude-worker-model existing) model)
                             (equal (claude-worker-effort existing) effort)
                             (equal (claude-worker-system-prompt existing) system-prompt)
+                            (eq (not (null (claude-worker-bridge existing))) (not (null bridge)))
                             (let ((sent (claude-worker-sent-messages existing)))
                               (and (plusp (length sent))
                                    (= (length turns) (1+ (length sent)))
@@ -363,7 +404,7 @@
                 (let* ((worker (if reusable
                                    existing
                                    (setf *claude-foreground-worker*
-                                         (claude-spawn-worker model effort system-prompt))))
+                                         (claude-spawn-worker model effort system-prompt bridge))))
                        (prompt-to-send (if reusable
                                            (cdr (first (last turns)))
                                            (nth-value 1 (format-cli-conversation messages)))))
@@ -373,7 +414,9 @@
                              (when token
                                (register-worker-process (claude-worker-process worker))
                                (when (worker-cancelled-p token) (worker-cancelled-fail)))
-                             (let ((reply-text (claude-run-turn worker prompt-to-send emit token)))
+                             (let ((reply-text (call-with-cli-mcp-turn
+                                                bridge
+                                                (lambda () (claude-run-turn worker prompt-to-send emit token)))))
                                (setf (claude-worker-sent-messages worker)
                                      (append turns (list (cons "assistant" reply-text))))))
                         (when (and token (claude-worker-process worker))
@@ -381,4 +424,11 @@
                     (error (condition)
                       (setf *claude-foreground-worker* nil)
                       (claude-close-worker worker)
-                      (error condition)))))))))))
+                      (error condition))))))))))))
+
+(defun claude-transport (request emit)
+  ;; MCP registration and the reply loop share the worker's stdin/stdout stream.
+  (let ((bridge (when *structured-tool-invoke* (start-cli-mcp))))
+    (unwind-protect
+         (claude-transport-with-bridge request emit bridge)
+      (when bridge (stop-cli-mcp bridge)))))

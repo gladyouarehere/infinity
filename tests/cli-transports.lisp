@@ -19,6 +19,8 @@ pid = os.getpid()
 lock = threading.Lock()
 threads = {}
 interrupted = set()
+tool_responses = {}
+experimental = False
 
 def emit(obj):
     with lock:
@@ -39,6 +41,7 @@ for raw in sys.stdin:
     mid = msg.get('id')
     params = msg.get('params') or {}
     if method == 'initialize':
+        experimental = params.get('capabilities', {}).get('experimentalApi') is True
         log({'event': 'init', 'pid': pid, 'cwd': os.getcwd()})
         emit({'jsonrpc': '2.0', 'id': mid, 'result': {'server': 'fake-codex'}})
     elif method == 'initialized':
@@ -52,8 +55,8 @@ for raw in sys.stdin:
     elif method == 'thread/start':
         tid_seq += 1
         tid = f'th-{tid_seq}'
-        threads[tid] = {'dev': params.get('developerInstructions', ''), 'base': params.get('baseInstructions', '')}
-        log({'event': 'thread_start', 'pid': pid, 'tid': tid, 'dev': threads[tid]['dev']})
+        threads[tid] = params
+        log({'event': 'thread_start', 'pid': pid, 'tid': tid, 'dev': params['developerInstructions']})
         emit({'jsonrpc': '2.0', 'id': mid, 'result': {'thread': {'id': tid}}})
     elif method == 'turn/start':
         tid = params['threadId']
@@ -66,21 +69,55 @@ for raw in sys.stdin:
             if prompt == 'ASK_APPROVAL':
                 emit({'jsonrpc': '2.0', 'id': 9001, 'method': 'ExecCommandApproval', 'params': {'cmd': 'rm -rf /'}})
                 time.sleep(0.05)
+            if prompt == 'Create codex-note.txt containing Hello from Codex.':
+                thread = threads[tid]
+                spec = next((s for s in thread.get('dynamicTools', []) if s.get('name') == 'infinity_file'), {})
+                def call(mid, call_id, path, target_tid=tid, target_turn=turn_id, tool='infinity_file'):
+                    emit({'jsonrpc': '2.0', 'id': mid, 'method': 'item/tool/call', 'params': {
+                        'threadId': target_tid, 'turnId': target_turn, 'callId': call_id, 'tool': tool,
+                        'arguments': {'op': 'write', 'path': path, 'content': 'Hello from Codex.'}
+                    }})
+                call(9101, 'unknown-thread', 'wrong-thread.txt', target_tid='unknown')
+                call(9102, 'write', 'wrong-turn.txt', target_turn='wrong')
+                call(9103, 'unknown-tool', 'unknown-tool.txt', tool='infinity_missing')
+                call(9104, 'write', 'codex-note.txt')
+                call(9104, 'duplicate-rpc', 'duplicate-rpc.txt')
+                call(9105, 'write', 'duplicate-call.txt')
+                for _ in range(200):
+                    if all(mid in tool_responses for mid in range(9101, 9106)):
+                        break
+                    time.sleep(0.01)
+                result = tool_responses.get(9104, {})
+                items = result.get('contentItems', [{}])
+                ok = (experimental and spec.get('description') and spec.get('inputSchema', {}).get('type') == 'object'
+                      and thread.get('cwd') == os.getcwd() and thread.get('sandbox') == 'read-only'
+                      and thread.get('approvalPolicy') == 'never' and '[[delegate]]' in thread.get('baseInstructions', '')
+                      and result.get('success') is True and bool(items) and items[0].get('type') == 'inputText'
+                      and str(items[0].get('text')).startswith('{')
+                      and all(tool_responses.get(mid, {}).get('success') is False for mid in (9101, 9102, 9103, 9105)))
+                emit({'jsonrpc': '2.0', 'method': 'item/agentMessage/delta', 'params': {
+                    'threadId': tid, 'turnId': turn_id, 'delta': 'Created.' if ok else 'Unexpected tool response.'
+                }})
+                emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {
+                    'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}
+                }})
+                call(9106, 'late', 'late.txt')
+                return
             if prompt == 'SLOW_CANCEL':
                 emit({'jsonrpc': '2.0', 'method': 'item/agentMessage/delta', 'params': {'threadId': tid, 'delta': 'part'}})
                 for _ in range(100):
                     if tid in interrupted:
-                        emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'status': 'interrupted'}}})
+                        emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'interrupted'}}})
                         return
                     time.sleep(0.02)
             if prompt == 'SIBLING_OK':
                 time.sleep(0.15)
                 emit({'jsonrpc': '2.0', 'method': 'item/agentMessage/delta', 'params': {'threadId': tid, 'delta': f'sibling:{pid}'}})
-                emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'status': 'completed'}}})
+                emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})
                 return
-            dev = threads[tid]['dev']
+            dev = threads[tid]['developerInstructions']
             emit({'jsonrpc': '2.0', 'method': 'item/agentMessage/delta', 'params': {'threadId': tid, 'delta': f'λ:{pid}:{dev}:{prompt}'}})
-            emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'status': 'completed'}}})
+            emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})
         threading.Thread(target=worker, daemon=True).start()
     elif method == 'turn/interrupt':
         interrupted.add(params['threadId'])
@@ -92,6 +129,10 @@ for raw in sys.stdin:
             emit({'jsonrpc': '2.0', 'id': mid, 'result': {}})
     elif mid == 9001 and 'error' in msg:
         log({'event': 'approval_denied', 'code': msg['error'].get('code')})
+    elif mid in range(9101, 9107):
+        tool_responses[mid] = msg.get('result', {})
+        if mid == 9106 and tool_responses[mid].get('success') is False:
+            log({'event': 'late_tool_denied'})
 " log-path))))
     (let ((*codex-cli-command* (list script)))
       (unwind-protect
@@ -103,6 +144,37 @@ for raw in sys.stdin:
                            (equal "codex" (gethash "provider" (aref models 0)))
                            (equal "gpt-6.2-sol" (gethash "id" (aref models 0)))
                            (find "ultra" (gethash "efforts" (aref models 0)) :test #'equal))))
+             (with-temp-dir (workspace)
+               (uiop:with-current-directory (workspace)
+                 (let ((session (open-session workspace)))
+                   (unwind-protect
+                        (let ((*active-tool-session* session)
+                              (*active-tool-context* (list "task_id" "foreground" "turn_id" "codex-native")))
+                          (let ((reply
+                                  (with-output-to-string (out)
+                                    (call-with-file-tools
+                                     #'codex-transport
+                                     (jobj "model" "gpt-6.2-sol"
+                                           "messages" (vector (jobj "role" "user" "content"
+                                                                    "Create codex-note.txt containing Hello from Codex.")))
+                                     (lambda (text) (write-string text out))))))
+                            (check "Codex native tool returns real scoped write result"
+                                   (and (equal "Created." reply)
+                                        (probe-file "codex-note.txt")
+                                        (equal "Hello from Codex." (uiop:read-file-string "codex-note.txt"))
+                                        (notany #'probe-file '("wrong-thread.txt" "wrong-turn.txt" "unknown-tool.txt"
+                                                               "duplicate-rpc.txt" "duplicate-call.txt" "late.txt"))))
+                            (let ((finished (remove-if-not
+                                             (lambda (event) (equal "command.finished" (gethash "event" event)))
+                                             (session-events session))))
+                              (check "Codex native tool writes exactly one successful command.finished event"
+                                     (and (= 1 (length finished))
+                                          (let ((event (elt finished 0)))
+                                            (and (equal "file" (gethash "command" event))
+                                                 (equal "write" (gethash "op" event))
+                                                 (equal "ok" (gethash "status" event))
+                                                 (equal "codex-native" (gethash "turn_id" event)))))))))
+                     (close-session session)))))
              (flet ((call-codex (sys prompt)
                       (let ((chunks '()) (done nil))
                         (codex-transport
@@ -154,7 +226,9 @@ for raw in sys.stdin:
                                  (let ((s (make-string (file-length in))))
                                    (read-sequence s in) s))))
                  (check "Codex server approval request was denied automatically"
-                        (not (null (search "approval_denied" log-text)))))))
+                        (not (null (search "approval_denied" log-text))))
+                 (check "Codex rejects native calls after turn completion"
+                        (not (null (search "late_tool_denied" log-text)))))))
         (reset-codex-daemon)))))
 
 (defun run-cli-agy-tests (dir)
@@ -163,7 +237,7 @@ for raw in sys.stdin:
            (write-mock-cli-script
             dir "fake-agy.py"
             (format nil "#!/usr/bin/env python3
-import json, os, sys, threading, time
+import json, os, select, subprocess, sys, threading, time
 log_path = ~S
 pid = os.getpid()
 lock = threading.Lock()
@@ -178,6 +252,36 @@ def emit(obj):
 def log(entry):
     with open(log_path, 'a', encoding='utf-8') as f:
         f.write(json.dumps(entry) + '\\n')
+
+def mcp_send(peer, message):
+    peer.stdin.write(json.dumps({'jsonrpc': '2.0', **message}) + '\\n')
+    peer.stdin.flush()
+
+def mcp_call(peer, mid, method, params=None):
+    mcp_send(peer, {'id': mid, 'method': method, 'params': params or {}})
+    assert select.select([peer.stdout], [], [], 3)[0], method
+    reply = json.loads(peer.stdout.readline())
+    assert reply['id'] == mid, reply
+    return reply['result']
+
+def mcp_open(servers):
+    server, = servers
+    assert server['name'] == 'infinity' and server['env'] == [], server
+    peer = subprocess.Popen([server['command'], *server['args']],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, encoding='utf-8')
+    try:
+        init = mcp_call(peer, 1, 'initialize', {'protocolVersion': '2024-11-05',
+                         'capabilities': {}, 'clientInfo': {'name': 'fake-agy', 'version': '1'}})
+        assert 'tools' in init['capabilities'], init
+        mcp_send(peer, {'method': 'notifications/initialized'})
+        tools = mcp_call(peer, 2, 'tools/list')['tools']
+        assert any(tool['name'] == 'infinity_file' and tool['inputSchema'] for tool in tools), tools
+    except Exception:
+        peer.kill()
+        peer.wait()
+        raise
+    return peer
 
 sid_seq = 0
 for raw in sys.stdin:
@@ -194,7 +298,13 @@ for raw in sys.stdin:
         sid_seq += 1
         sid = f'sess-{sid_seq}'
         append_sp = ((params.get('_meta') or {}).get('antigravity') or {}).get('systemPrompt', {}).get('append', '')
-        sessions[sid] = {'model': 'gemini-4-neon-high', 'sp': append_sp}
+        try:
+            servers = params['mcpServers']
+            peer = mcp_open(servers) if servers else None
+        except Exception as error:
+            emit({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32000, 'message': str(error)}})
+            continue
+        sessions[sid] = {'model': 'gemini-4-neon-high', 'sp': append_sp, 'peer': peer}
         emit({'jsonrpc': '2.0', 'id': mid, 'result': {
             'sessionId': sid,
             'models': {
@@ -213,9 +323,20 @@ for raw in sys.stdin:
         sid = params['sessionId']
         text = params['prompt'][0]['text']
         def worker(mid=mid, sid=sid, text=text):
-            if text == 'PERM_CHECK':
-                emit({'jsonrpc': '2.0', 'id': 8001, 'method': 'session/request_permission', 'params': {'sessionId': sid}})
+            peer = sessions[sid]['peer']
+            if text in ('PERM_CHECK', 'MCP_CHECK'):
+                emit({'jsonrpc': '2.0', 'id': 8001, 'method': 'session/request_permission', 'params': {
+                    'sessionId': sid, 'toolCall': {'kind': 'read', 'title': 'Built-in read'}}})
                 time.sleep(0.05)
+            try:
+                assert bool(peer) == (text == 'MCP_CHECK'), text
+                if peer:
+                    result = mcp_call(peer, 3, 'tools/call', {'name': 'infinity_file', 'arguments': {
+                        'op': 'write', 'path': 'agy-native.txt', 'content': 'written through Antigravity'}})
+                    assert not result.get('isError'), result
+            except Exception as error:
+                emit({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32000, 'message': str(error)}})
+                return
             if text == 'SLOW_CANCEL':
                 emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
                     'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'partial'}}}})
@@ -236,6 +357,15 @@ for raw in sys.stdin:
         cancelled.add(params['sessionId'])
         log({'event': 'cancel', 'sid': params['sessionId']})
     elif method == 'session/close':
+        peer = sessions.pop(params['sessionId'])['peer']
+        if peer:
+            peer.stdin.close()
+            try:
+                peer.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                peer.kill()
+                peer.wait()
+            peer.stdout.close()
         log({'event': 'close', 'sid': params['sessionId']})
         emit({'jsonrpc': '2.0', 'id': mid, 'result': {}})
     elif mid == 8001 and 'result' in msg:
@@ -288,11 +418,34 @@ for raw in sys.stdin:
                  (sb-thread:join-thread t2 :timeout 5)
                  (check "Antigravity session/cancel stops one worker while sibling completes on shared daemon"
                         (and err1 (stringp res2) (search "|SIBLING_OK" res2))))
+               (uiop:with-current-directory (dir)
+                 (let* ((session (open-session #P".infinity/"))
+                        (*active-tool-session* session)
+                        (request (jobj "model" "gemini-4-neon-high"
+                                       "messages" (vector (jobj "role" "user" "content" "MCP_CHECK")))))
+                   (unwind-protect
+                        (let ((reply (with-output-to-string (out)
+                                       (call-with-file-tools #'agy-transport request
+                                                             (lambda (text) (write-string text out))))))
+                          (check "Antigravity MCP lists tools and writes via Infinity"
+                                 (and (search "|MCP_CHECK" reply)
+                                      (probe-file "agy-native.txt")
+                                      (equal "written through Antigravity" (uiop:read-file-line "agy-native.txt"))))
+                          (check "Antigravity MCP write is journaled"
+                                 (find-if (lambda (event)
+                                            (and (equal "command.finished" (gethash "event" event))
+                                                 (equal "file" (gethash "command" event))
+                                                 (equal "write" (gethash "op" event))
+                                                 (equal "ok" (gethash "status" event))))
+                                          (session-events session))))
+                     (close-session session))))
                (let ((log-text (with-open-file (in log-path)
                                  (let ((s (make-string (file-length in))))
                                    (read-sequence s in) s))))
-                 (check "Antigravity denies session/request_permission with outcome cancelled"
-                        (not (null (search "\"outcome\": \"cancelled\"" log-text)))))))
+                 (check "Antigravity denies built-in reads in both text and MCP sessions"
+                        (let* ((marker "\"outcome\": \"cancelled\"")
+                               (first (search marker log-text)))
+                          (and first (search marker log-text :start2 (+ first (length marker)))))))))
         (reset-agy-daemon)))))
 
 (defun run-cli-claude-tests (dir)
@@ -301,7 +454,7 @@ for raw in sys.stdin:
            (write-mock-cli-script
             dir "fake-claude.py"
             (format nil "#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 log_path = ~S
 pid = os.getpid()
 argv = sys.argv[1:]
@@ -312,7 +465,15 @@ def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\\n')
     sys.stdout.flush()
 
+def mcp_call(peer, mid, method, params):
+    peer.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'method': method, 'params': params}) + '\\n')
+    peer.stdin.flush()
+    reply = json.loads(peer.stdout.readline())
+    assert reply['id'] == mid, reply
+    return reply['result']
+
 sys_prompt = argv[argv.index('--system-prompt') + 1] if '--system-prompt' in argv else ''
+mcp_config = json.loads(argv[argv.index('--mcp-config') + 1]) if '--mcp-config' in argv else None
 for raw in sys.stdin:
     line = raw.strip()
     if not line:
@@ -329,6 +490,34 @@ for raw in sys.stdin:
         }}})
         continue
     text = msg['message']['content'][0]['text']
+    if mcp_config and text == 'MCP_CHECK':
+        server = mcp_config['mcpServers']['infinity']
+        peer = subprocess.Popen([server['command'], *server['args']],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, encoding='utf-8')
+        try:
+            init = mcp_call(peer, 1, 'initialize', {'protocolVersion': '2024-11-05',
+                                                     'capabilities': {}, 'clientInfo': {'name': 'fake-claude', 'version': '1'}})
+            peer.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\\n')
+            peer.stdin.flush()
+            tools = mcp_call(peer, 2, 'tools/list', {})['tools']
+            written = mcp_call(peer, 3, 'tools/call', {'name': 'infinity_file', 'arguments': {
+                'op': 'write', 'path': 'claude-native.txt', 'content': 'written through Claude'}})
+            ok = ('tools' in init['capabilities'] and not written.get('isError')
+                  and any(tool['name'] == 'infinity_file' for tool in tools)
+                  and '--safe-mode' not in argv)
+            out = 'claude-mcp-ok' if ok else 'claude-mcp-fail'
+        finally:
+            peer.stdin.close()
+            try:
+                peer.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                peer.kill()
+                peer.wait()
+            peer.stdout.close()
+        emit({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}})
+        emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': out})
+        continue
     if text == 'SLOW_CANCEL':
         emit({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '[[file]]{\"op\":\"list\"'}}})
         time.sleep(5)
@@ -416,7 +605,30 @@ for raw in sys.stdin:
                         (and (search "\"--tools\", \"\"" log-text)
                              (search "\"--safe-mode\"" log-text)
                              (search "\"--system-prompt-snapshot\", \"off\"" log-text)
-                             (search "\"--system-prompt\"" log-text))))))
+                             (search "\"--system-prompt\"" log-text))))
+               (uiop:with-current-directory (dir)
+                 (let* ((session (open-session #P".infinity/"))
+                        (*active-tool-session* session))
+                   (unwind-protect
+                        (let ((reply (with-output-to-string (out)
+                                       (call-with-file-tools
+                                        #'claude-transport
+                                        (jobj "model" "sonnet"
+                                              "messages" (vector (msg "system" "S")
+                                                                 (msg "user" "MCP_CHECK")))
+                                        (lambda (text) (write-string text out))))))
+                          (check "Claude MCP lists and writes through Infinity without safe mode"
+                                 (and (search "claude-mcp-ok" reply)
+                                      (equal "written through Claude"
+                                             (uiop:read-file-line "claude-native.txt"))))
+                          (check "Claude MCP write is journaled"
+                                 (find-if (lambda (event)
+                                            (and (equal "command.finished" (gethash "event" event))
+                                                 (equal "file" (gethash "command" event))
+                                                 (equal "write" (gethash "op" event))
+                                                 (equal "ok" (gethash "status" event))))
+                                          (session-events session))))
+                     (close-session session))))))
         (shutdown-claude-worker)))))
 
 (defun run-cli-mixed-provider-test (dir)

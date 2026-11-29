@@ -325,7 +325,7 @@
             (error condition)))
         daemon))))
 
-(defun rpc-call (daemon method params &key (timeout 30) on-cancel)
+(defun rpc-call (daemon method params &key (timeout 30) on-cancel on-wait)
   (let* ((waiter (make-rpc-waiter))
          (id (sb-thread:with-mutex ((cli-rpc-daemon-lock daemon))
                (unless (cli-rpc-daemon-alive daemon)
@@ -364,7 +364,8 @@
                    (when on-cancel (ignore-errors (funcall on-cancel)))
                    (worker-cancelled-fail))
                  (when (>= (get-internal-real-time) deadline)
-                   (openrouter-fail "~A timed out waiting for ~A." (cli-rpc-daemon-name daemon) method))))))
+                   (openrouter-fail "~A timed out waiting for ~A." (cli-rpc-daemon-name daemon) method))
+                 (when on-wait (funcall on-wait))))))
       (sb-thread:with-mutex ((cli-rpc-daemon-lock daemon))
         (remhash id (cli-rpc-daemon-pending daemon))))))
 
