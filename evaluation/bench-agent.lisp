@@ -2,7 +2,9 @@
 ;;; Orchestrator and Subagent settings (provider, model, reasoning, routing).
 (in-package :cl-user)
 (require :asdf)
-(load (merge-pathnames "../src/load.lisp" *load-truename*))
+(load (if (probe-file #P"src/load.lisp")
+          (truename #P"src/load.lisp")
+          (merge-pathnames "../src/load.lisp" *load-truename*)))
 
 (defun bench-read-json-file (path)
   (json-decode (uiop:read-file-string path :external-format :utf-8)))
