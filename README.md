@@ -235,6 +235,8 @@ python3 lab/lab.py status                            # the dashboard's data as J
 python3 lab/lab.py stop                              # remove leftover lab containers
 ```
 
+For the next benchmark session, see the [Anthropic pilot and feedback-loop plan](BOOTSTRAP.md#next-lab-session-close-the-benchmark-feedback-loop).
+
 - **Growth uses your Claude subscription.** The lab mounts the host's `claude` binary read-only and copies `~/.claude/.credentials.json` directly into each growth container. It doesn't make a login copy under `.lab/`. Removing the container discards that copy. The organism has full access to the login in its container; a token refresh can sign out your host CLI. This is suitable only for work you trust with that login. No Claude API key is needed. `--model` defaults to `sonnet`, `--effort` to `low`.
 - **Inheritance.** Only the source tree is inherited. Children get the fact of inheritance and a fresh workspace, journal and log-statistics goal. The lab archives regular, bounded source files from stopped containers. Identical bodies get one score, not one chance at a lucky score per organism. `--from-seed` starts the first generation from the original snapshot without changing the archive.
 - **Watching.** The host watcher follows a bounded journal and contacts only the organism's assigned loopback endpoint. If Claude refuses work, the lab stops dispatching goals. In-flight work can finish; subscription downtime counts toward neither the generation budget nor the hang timer.

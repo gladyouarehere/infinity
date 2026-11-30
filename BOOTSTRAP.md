@@ -178,3 +178,35 @@ Ten of eleven tasks kept or raised their solve rate and got faster; nine of them
    - **Outside changes that are capabilities or advice rather than bootstrap fixes:** tolerance for sibling-operation arguments, `(?i)` file patterns and timeout clamping remain. Usage journaling serves measurement.
    - ~~**The loop prompt in the README.**~~ Resolved: it states only the goal and the curriculum's protocol.
 9. **Evolve populations in the lab.** The first Haiku smoke run solved all six goals but produced no changes to `src/`; its score differences were noise. The [lab](README.md#evolution-lab) now states what a child inherits, checks recurring outcomes in fresh sandboxed children, and compares each distinct genome to the frozen seed. Start with one lineage: look for a repeatable improvement on held-out inputs before scaling up. Growth still uses a Claude login copy; measurement uses a separate OpenRouter relay.
+
+## Next lab session: close the benchmark feedback loop
+
+The lab already grades distinct genomes against a frozen seed, but only the host and dashboard see the verdict. The next experiment is **one lineage, one workload, one measured improvement cycle**: measure → show Infinity its result beside Oh My Pi (OMP) → let Infinity analyze and change itself → measure its saved body in a fresh child → report the verdict back. No new built-in capability or advice in the body. OMP sets the performance target; the last accepted Infinity body is the control, starting with the frozen seed.
+
+### What we know
+
+- `93b270a` moved lab grading into networkless Docker containers with an OpenRouter relay, bounded artifact intake, duplicate detection and seed rollback. This is the default lab scorer. The Anthropic pilot below was separate; it did not replace that scorer.
+- Two live lab runs used the Claude subscription. `g1-a` completed seven goal rounds in 49 s and produced correct training statistics. `g2-a` completed four recurring log tasks in 42 s: all four JSON files passed an independent check. On the largest log it switched from reading and writing counts to evaluating code. Neither run changed `src/`; both were seed duplicates, so neither triggered OpenRouter grading. Repetition alone did not produce heritable growth in these runs.
+- The ad hoc matched pilot used `claude-haiku-5-5`, requested effort `low`, identical log contents and goal text, fresh workspaces, alternating execution order and wall time from process launch to exit. OMP v19.2.1 used its Anthropic OAuth login; Infinity used the frozen seed and its Claude Code subscription transport. Resolved model IDs matched; the two clients' exact reasoning-token budgets were not verified. No OpenRouter or API-key fallback.
+
+| Input lines | OMP | Infinity |
+|---:|---:|---:|
+| 32 | 6.23 s | 7.60 s |
+| 57 | 9.28 s | 9.62 s |
+| 110 | 10.67 s | 10.12 s |
+| 158 | 13.72 s | 38.97 s |
+| Median | 9.97 s | 9.87 s |
+
+Both scored 4/4. OMP won three pairs, but the medians were roughly equal. The 158-line case is the lead: 25.25 s and three more tool calls on Infinity (5 versus 2). There was only one sample per input; we do not know whether the slowdown repeats or what caused it. The runner captured OMP usage but not Infinity's token and cost values. Do not rank by cost until comparable usage is recorded on both sides, or treat missing usage as zero.
+
+Local evidence: `.evaluations/haiku-anthropic-ihyz7vk3/summary.json`; pilot inputs in `.lab/organisms/g2-a/workspace/logs/round-{1,2,3,4}.log`; frozen body in `.lab/archive/seed/src/`. These paths are gitignored; the table above travels with the repository. The checked-in [OMP transform baseline](evaluation/baselines/3-transform.json) used DeepSeek and a different task fixture. Do not compare those scores with the Anthropic run.
+
+### Start here
+
+1. **Make the matched run produce a reusable report.** Work in the lab/evaluation layer. Reuse `LOG_GOAL` and external exact-JSON grading from [`lab/measurement.py`](lab/measurement.py) and the event handling in [`evaluation/harness_compare.py`](evaluation/harness_compare.py). The existing `harness_compare.py` CLI is OpenRouter-based; the ad hoc Anthropic runner was not checked in. Use `omp --model=anthropic/claude-haiku-5-5 --thinking=low` with OAuth, and Infinity's `claude` transport with the exact same model ID and requested effort. Verify the resolved model on both sides and stop on auth, quota or routing failure without falling back. Start with a few fresh variants near the 158-line case, paired and sequential. The lab's current `log_fixture()` only makes 12–35 lines; use larger variants of the same schema, not a different problem. Keep process-start-to-exit timing comparable and collect startup, model and tool timings where observable. Report per trial: input size, correctness, runtime, calls, tool errors and measured usage if available. Keep reports on the host; send only results and relevant trace excerpts to Infinity.
+2. **Give Infinity one analysis-and-improvement turn.** Send the report as the next normal lab goal, not as a change to the system prompt or a new built-in tool. Label what is measured, what is suspected, and which run is being compared. Report slow trials rather than only the median. For example:
+
+   > Your benchmark report shows your results alongside Oh My Pi's on the same task. Investigate any verified slowdown. Make your results no less correct and reduce the time needed on new inputs. The next measurement starts from your saved body in a fresh workspace with no conversation history.
+
+3. **Test the saved body and return the verdict.** Use unseen variants and identical conditions for OMP, the fresh candidate and the last accepted Infinity body. Keep the candidate only with no correctness regression and a repeatable gain over the incumbent; a single fast run is not enough. If there is no reliable gain or the candidate changes nothing, keep the incumbent. Return the measured comparison and keep/reject reason either way. Keep the grader, expected outputs and held-out inputs outside the growth workspace; never run grown code on the host to make Anthropic auth convenient. The manual pilot ran the known seed; an Anthropic run of a grown body needs its own container and an explicit credential boundary. The networkless OpenRouter scorer does not currently provide that Anthropic path. Preserve the subscription-only constraint and do not silently substitute OpenRouter.
+4. **Stop after one complete cycle.** Record the baseline, report delivered, candidate digest, held-out comparison and keep/reject reason. Only automate further cycles once that feedback path actually works. Do not increase population or reward source changes for their own sake.
