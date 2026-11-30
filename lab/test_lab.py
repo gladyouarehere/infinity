@@ -15,6 +15,7 @@ SPEC = {"levels": ["5-reuse"], "trials": 3}
 
 def score(solved, usd, seconds=10):
     return {"solved": solved, "trials": 3, "usd": usd, "seconds": seconds,
+            "repeatable": {"usd": True, "seconds": True},
             "tasks": {"reuse": {"trials": 3, "solved": solved}}}
 
 
@@ -78,12 +79,24 @@ class SelectionTests(unittest.TestCase):
         self.lab.load_champion(self.seed)
         self.assertEqual(self.lab.champion["id"], "seed")
 
+    def test_adding_csv_keeps_the_incumbent_without_resetting_the_lineage(self):
+        winner = self.archive("g1-a", 1, "log champion")
+        self.lab.save_champion(winner)
+        self.lab.champion = None
+        self.lab.measurement = {**SPEC, "csv_holdout": True}
+        self.lab.load_champion(self.seed)
+        saved = json.loads((self.lab.archive_dir.parent / "champion.json").read_text())
+        self.assertEqual(saved["id"], "g1-a")
+        self.assertTrue(saved["measurement"]["csv_holdout"])
+
     def test_efficiency_does_not_excuse_a_correctness_regression(self):
         self.assertFalse(improves(score(2, .01), score(3, .04)))
         self.assertFalse(improves(score(2, .01), score(2, .04)))
         self.assertFalse(improves(score(3, .039), score(3, .04)))
         self.assertTrue(improves(score(3, .03), score(3, .04)))
         self.assertTrue(improves(score(3, .04, 8), score(3, .04)))
+        one_lucky_pair = {**score(3, .01), "repeatable": {"usd": False, "seconds": False}}
+        self.assertFalse(improves(one_lucky_pair, score(3, .04)))
         self.assertTrue(improves(score(3, .04), score(2, .02)))
         previous = {**score(2, .04), "solved": 5, "trials": 6}
         previous["tasks"]["older"] = {"trials": 3, "solved": 3}

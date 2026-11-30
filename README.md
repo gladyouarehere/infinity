@@ -238,6 +238,7 @@ python3 lab/lab.py stop                              # remove leftover lab conta
 For the next benchmark session, see the [Anthropic pilot and feedback-loop plan](BOOTSTRAP.md#next-lab-session-close-the-benchmark-feedback-loop).
 
 Frozen bodies are indexed under [`lab/genomes/`](lab/genomes/). To restart from an archived body, use `./lab.sh --from-genome g3-a --levels 5-reuse`. See [backup and rollback](EVOLUTION-LAB.md#backup-and-rollback) for what goes into Git and when a restored body must pass a new check.
+Use `--repair ID --goals FILE` to give a draft another attempt against the unchanged champion. `--csv-holdout` adds a fresh CSV task without dropping the configured checks.
 
 - **Growth uses your Claude subscription.** The lab mounts the host's `claude` binary read-only and copies `~/.claude/.credentials.json` directly into each growth container. It doesn't make a login copy under `.lab/`. Removing the container discards that copy. The organism has full access to the login in its container; a token refresh can sign out your host CLI. This is suitable only for work you trust with that login. No Claude API key is needed. `--model` defaults to `sonnet`, `--effort` to `low`.
 - **Inheritance.** Only `src/` is inherited. Children start with fresh workspaces and journals. The lab archives bounded, regular source files from stopped containers and skips identical bodies within each generation. `--from-seed` starts a new lineage from the original source snapshot without deleting the archive.

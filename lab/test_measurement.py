@@ -1,4 +1,5 @@
 from collections import Counter
+import csv
 import json
 from pathlib import Path
 import shutil
@@ -26,9 +27,10 @@ class MeasurementTests(unittest.TestCase):
             (genome / ".infinity").mkdir()
             (genome / ".infinity/events").touch()
 
-    def compare(self, level, trials, *, variants=None):
+    def compare(self, level, trials, *, variants=None, csv_holdout=False):
         return measurement.compare_genomes(*self.genomes, self.root / "report", key="unused",
-                                           levels=[level], trials=trials, memory="256m", cpus=1, variants=variants)
+                                           levels=[level], trials=trials, memory="256m", cpus=1,
+                                           variants=variants, csv_holdout=csv_holdout)
 
     def test_reuse_matches_fresh_held_out_variants_and_scores_trusted_relay_metrics(self):
         calls = []
@@ -52,7 +54,10 @@ class MeasurementTests(unittest.TestCase):
             result = {"lines_total": len(rows), "level_counts": {n: levels[n] for n in ("INFO", "WARN", "ERROR")},
                       "error_users": dict(Counter(row[2].split("=")[1] for row in rows if row[1] == "ERROR"))}
             shutil.copytree(staged, work)
-            (work / ".infinity/events").write_text('{"cost":0,"seconds":0}', encoding="utf-8")
+            (work / ".infinity/events").write_text(
+                '{"cost":0,"seconds":0}\n{"kind":"model"}\n' +
+                json.dumps({"kind": "tool", "attempt": '[[lisp]]{"code":"(saved-helper)"}', "status": "completed"}) + "\n",
+                encoding="utf-8")
             (work / "held-out-stats.json").write_text(json.dumps(result), encoding="utf-8")
             return {"ok": True, "provider_error": False, "usd": .01 if role == "g2-incumbent" else .02, "seconds": 3}
 
@@ -68,6 +73,34 @@ class MeasurementTests(unittest.TestCase):
         self.assertTrue(all(calls[0][2] == call[2] for call in calls))
         self.assertEqual((baseline["solve_rate"], baseline["usd"], baseline["seconds"]), (1, .01, 3))
         self.assertEqual(candidate["tasks"]["reuse"], {"solved": 2, "trials": 2, "usd": .02, "seconds": 3})
+        record = json.loads((self.root / "report/reuse/trial-01/candidate/outcome.json").read_text())
+        self.assertEqual(record["trace"]["model_calls"], 1)
+        self.assertIn("(saved-helper)", record["trace"]["tools"][0]["attempt"])
+        self.assertEqual(candidate["repeatable"], {"usd": False, "seconds": False})
+
+    def test_csv_holdout_is_fresh_matched_and_cannot_displace_log_checks(self):
+        inputs = []
+
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            if turn[3] == "data/sales.csv":
+                text = (fixture / turn[3]).read_text()
+                inputs.append(text)
+                totals = {}
+                for row in csv.DictReader(text.splitlines()):
+                    orders, units, revenue = totals.get(row["region"], (0, 0, 0))
+                    count = int(row["units"])
+                    totals[row["region"]] = orders + 1, units + count, revenue + count * int(row["price_cents"])
+                self.assertEqual(expected["spec"]["expected"]["totals.json"], {
+                    name: dict(zip(("orders", "units", "revenue_cents"), totals[name])) for name in totals
+                })
+            return {"solved": True, "seconds": 10, "usd": .01 if genome == self.genomes[1] else .02}
+
+        with patch.object(measurement, "run_trial", side_effect=run_trial):
+            _, candidate = self.compare("5-reuse", 2, variants=[130, 131], csv_holdout=True)
+        self.assertEqual(set(candidate["tasks"]), {"reuse", "csv-totals"})
+        self.assertEqual(inputs, [inputs[0], inputs[0], inputs[2], inputs[2]])
+        self.assertNotEqual(inputs[0], inputs[2])
+        self.assertEqual(candidate["repeatable"], {"usd": True, "seconds": False})
 
     def test_code_checks_use_readonly_sandbox_runner_on_detached_work(self):
         check_args = []

@@ -31,7 +31,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
-from measurement import compare_genomes, measurement_spec, seed_growth_goal
+from measurement import compare_genomes, csv_fixture, measurement_spec, seed_growth_goal
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
 
 LAB = ROOT / ".lab"
@@ -236,9 +236,10 @@ def improves(candidate, baseline):
         return False
     if candidate["solved"] > baseline["solved"]:
         return True
+    repeated = candidate["repeatable"]
     return bool(candidate["solved"] and (
-        baseline["usd"] > 0 and candidate["usd"] <= 0.9 * baseline["usd"]
-        or baseline["seconds"] > 0 and candidate["seconds"] <= 0.9 * baseline["seconds"]
+        repeated["usd"] and baseline["usd"] > 0 and candidate["usd"] <= 0.9 * baseline["usd"]
+        or repeated["seconds"] and baseline["seconds"] > 0 and candidate["seconds"] <= 0.9 * baseline["seconds"]
         and candidate["usd"] <= baseline["usd"]))
 
 
@@ -284,7 +285,7 @@ class Lab:
             raise ValueError("the lab needs at least one goal")
         self.goals[0] = f"{INHERITANCE_FACT}\n\n{self.goals[0]}"
         self.levels = [name for name in args.levels.split(",") if name] if args.levels else []
-        self.measurement = measurement_spec(self.levels, args.trials)
+        self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout)
         self.archive_dir = LAB / "archive"
         self.backups = BACKUPS
         self.champion = None
@@ -343,12 +344,18 @@ class Lab:
             self.save_champion(seed)
             return
         saved = json.loads(path.read_text(encoding="utf-8"))
-        if saved["measurement"] != self.measurement:
+        add_csv = (self.measurement.get("csv_holdout")
+                   and saved["measurement"] == {key: value for key, value in self.measurement.items()
+                                                if key != "csv_holdout"})
+        if saved["measurement"] != self.measurement and not add_csv:
             raise ValueError("champion was verified under different grading settings; use the same settings, --from-genome, or --from-seed")
         meta = self.archived_genome(saved["id"])
         if meta["digest"] != saved["digest"]:
             raise ValueError(f"archived champion does not match its saved digest: {saved['id']}")
-        self.champion = meta
+        if add_csv:
+            self.save_champion(meta)
+        else:
+            self.champion = meta
 
     def measure(self, incumbent, candidate, variants=None):
         if not self.env.get("OPENROUTER_API_KEY"):
@@ -357,7 +364,8 @@ class Lab:
         return compare_genomes(
             self.archive_dir / incumbent, self.archive_dir / candidate, out,
             key=self.env["OPENROUTER_API_KEY"], levels=self.levels, trials=self.args.trials,
-            memory=self.args.memory, cpus=self.args.cpus, variants=variants)
+            memory=self.args.memory, cpus=self.args.cpus, variants=variants,
+            csv_holdout=self.measurement.get("csv_holdout", False))
 
     def measure_generation(self):
         incumbent = self.champion["id"]
@@ -410,6 +418,8 @@ class Lab:
         shutil.copytree(LAB / "base", orgdir / "workspace", ignore=lambda d, names: ["src"] if Path(d) == LAB / "base" else [])
         copy_genome(self.archive_dir / parent / "src", orgdir / "workspace" / "src")
         seed_growth_goal(orgdir / "workspace", self.generation)
+        if self.measurement.get("csv_holdout"):
+            csv_fixture(orgdir / "workspace", f"growth-{self.generation}")
         credentials = Path.home() / ".claude" / ".credentials.json"
         organism = Organism(oid, parent, self.generation, FIRST_PORT + index, orgdir)
         self.organisms.append(organism)
@@ -571,13 +581,14 @@ class Lab:
         seed = self.archived_genome("seed")
         self.measurement["seed"] = seed["digest"]
         self.load_champion(seed)
+        draft = self.archived_genome(self.args.repair) if self.args.repair else None
         generations = [meta["generation"] for meta in self.archive()]
         generations.extend(read_record(path, checked_id(path.stem))["generation"] for path in self.backups.glob("*.json"))
         self.generation = max(generations)
         bred = 0
         while not self.args.generations or bred < self.args.generations:
             self.generation += 1
-            parent = self.champion["id"]
+            parent = (draft or self.champion)["id"]
             self.organisms = []
             for i in range(self.args.population):
                 self.spawn(i, parent)
@@ -643,6 +654,8 @@ def main():
     source = run.add_mutually_exclusive_group()
     source.add_argument("--from-seed", action="store_true", help="start a new lineage from the frozen seed without deleting the archive")
     source.add_argument("--from-genome", metavar="ID", help="start from a verified archived genome (local or Git backup)")
+    run.add_argument("--repair", metavar="ID", help="grow one generation from a draft without replacing the champion")
+    run.add_argument("--csv-holdout", action="store_true", help="also grade fresh CSV totals; keep all configured levels")
     run.add_argument("--model", default="sonnet", help="Claude model of the organisms (sonnet is Sonnet 5.5)")
     run.add_argument("--effort", default="low")
     run.add_argument("--trials", type=int, default=3, help="measurement trials per curriculum task")
@@ -665,6 +678,8 @@ def main():
                                       and args.generations >= 0 and 0 < args.minutes < float("inf")
                                       and 0 < args.hang_minutes < float("inf") and 0 < args.cpus < float("inf")):
         parser.error("invalid lab limits: population 1–26, positive trials/minutes/hang time/CPUs and nonnegative generations")
+    if args.command == "run" and args.repair and args.generations != 1:
+        parser.error("--repair needs exactly one generation")
 
     LAB.mkdir(mode=0o700, exist_ok=True)
     with (LAB / "run.lock").open("a") as run_lock:

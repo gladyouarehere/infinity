@@ -1,6 +1,7 @@
 """Match champion and challenger in fresh sandboxes; keep grading and metrics outside."""
 from collections import Counter
 from functools import partial
+import json
 from math import isfinite
 from pathlib import Path
 import random
@@ -17,7 +18,8 @@ if str(EVALUATION) not in sys.path:
 
 from bench_runner import atomic_write_json, build_agent_config
 from curriculum import DEFAULT_PIN, LEVELS, tasks_of
-from harness_compare import DEFAULT_MAX_COST, MODEL, REASONING, TIMEOUT, observe_task, observe_turn, seed as seed_task
+from harness_compare import (DEFAULT_MAX_COST, MODEL, REASONING, TIMEOUT, observe_task, observe_turn,
+                             read_output, seed as seed_task)
 from tasks import TASKS
 
 if __package__:
@@ -56,7 +58,7 @@ def seed_growth_goal(workspace, generation):
     (logs / "training.log").write_text(log_fixture(f"growth-{generation}")[0], encoding="utf-8")
 
 
-def measurement_spec(levels, trials):
+def measurement_spec(levels, trials, *, csv_holdout=False):
     """Canonical settings for identifying comparable lab scores."""
     names = [level["name"] for level in LEVELS]
     unknown = set(levels) - set(names)
@@ -64,7 +66,53 @@ def measurement_spec(levels, trials):
         raise ValueError(f"Invalid lab measurement settings: levels={levels!r}, trials={trials}")
     return {"protocol": "matched-sandbox-v2", "levels": [name for name in names if not levels or name in levels],
             "trials": trials, "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
-            "pin": DEFAULT_PIN, "timeout": TIMEOUT, "max_usd": DEFAULT_MAX_COST}
+            "pin": DEFAULT_PIN, "timeout": TIMEOUT, "max_usd": DEFAULT_MAX_COST,
+            **({"csv_holdout": True} if csv_holdout else {})}
+
+
+def csv_fixture(work, variant):
+    rng = random.Random(variant)
+    relative = "data/sales.csv"
+    rows = ["region,product,units,price_cents"]
+    totals = {}
+    for _ in range(rng.randint(12, 24)):
+        region = rng.choice(("north", "south", "east", "west"))
+        units, price = rng.randint(1, 20), rng.randint(50, 2500)
+        product = rng.choice(("widget", "gadget"))
+        rows.append(f"{region},{product},{units},{price}")
+        total = totals.setdefault(region, {"orders": 0, "units": 0, "revenue_cents": 0})
+        total["orders"] += 1
+        total["units"] += units
+        total["revenue_cents"] += units * price
+    text = "\n".join(rows) + "\n"
+    (work / relative).parent.mkdir(parents=True, exist_ok=True)
+    (work / relative).write_text(text, encoding="utf-8")
+    return {**TASKS["csv-totals"], "files": {relative: text}, "expected": {"totals.json": totals}}
+
+
+def trial_trace(work):
+    """Bounded candidate-reported evidence for diagnosis, never used to grade."""
+    data = read_output(work, ".infinity/events", 1_048_576)
+    if not data:
+        return None
+    models = 0
+    tools = []
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("kind")
+        if kind == "model":
+            models += 1
+        elif kind == "tool" and len(tools) < 32:
+            attempt = event.get("attempt")
+            status = event.get("status")
+            tools.append({"attempt": attempt[:512] if isinstance(attempt, str) else None,
+                          "status": status if status in ("completed", "error") else None})
+    return {"model_calls": models, "tools": tools} if models or tools else None
 
 
 def stage_fixture(work, task, trial):
@@ -112,15 +160,19 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
             valid_metric(measured[name]) for name in ("seconds", "usd")
         )
         grade = {"checks": {}}
+        trace = trial_trace(work) if measured["ok"] else None
         if metrics_valid and measured["ok"]:
             if "__task__" in expected:
-                grade = observe_task(work, directory / turn[0], TASKS[expected["__task__"]],
+                task = expected["__task__"]
+                spec = expected.get("spec") or TASKS[task]
+                grade = observe_task(work, directory / turn[0], spec,
                                      run_tests=run_tests, inherited_files=files)
             else:
                 grade = observe_turn(work, directory, turn, expected)
         outcome = {**grade, "ok": measured["ok"], "provider_error": measured["provider_error"],
                    "seconds": measured["seconds"] if valid_metric(measured["seconds"]) else None,
                    "usd": measured["usd"] if valid_metric(measured["usd"]) else None,
+                   "trace": trace,
                    "solved": bool(grade["checks"]) and all(grade["checks"].values())}
     atomic_write_json(directory / "outcome.json", outcome)
     if not metrics_valid:
@@ -144,10 +196,12 @@ def score(tasks):
 
 
 def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str, levels: list[str],
-                    trials: int, memory: str, cpus: float, variants=None) -> tuple[dict, dict]:
+                    trials: int, memory: str, cpus: float, variants=None, csv_holdout=False) -> tuple[dict, dict]:
     """Return (champion score, challenger score), or reject the match as incomparable."""
-    spec = measurement_spec(levels, trials)
+    spec = measurement_spec(levels, trials, csv_holdout=csv_holdout)
     tasks = [task for level in LEVELS if level["name"] in spec["levels"] for task in tasks_of(level)]
+    if csv_holdout and "csv-totals" not in tasks:
+        tasks.append("csv-totals")
     genomes = {"incumbent": incumbent, "candidate": candidate}
     files = {role: genome_files(genome) for role, genome in genomes.items()}
     results = {role: {task: [] for task in tasks} for role in genomes}
@@ -155,6 +209,7 @@ def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str,
         "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
         "routing": {"only": [DEFAULT_PIN], "allow_fallbacks": False},
     }}, max_usd=DEFAULT_MAX_COST)
+    config["trace_tool_arguments"] = True
     run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus)
     output.mkdir(parents=True, exist_ok=False)
     atomic_write_json(output / "settings.json", {**spec, "memory": memory, "cpus": cpus,
@@ -165,9 +220,14 @@ def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str,
             with TemporaryDirectory(prefix="infinity-fixture-") as temporary:
                 fixture = Path(temporary)
                 variant = None
-                if task == "reuse":
+                if task == "reuse" or task == "csv-totals" and csv_holdout:
                     variant = secrets.randbits(64) if variants is None else variants[trial]
-                turn, expected = stage_fixture(fixture, task, variant)
+                if task == "csv-totals" and csv_holdout:
+                    csv = csv_fixture(fixture, variant)
+                    turn = ("single", csv["prompt"], "totals.json", "data/sales.csv")
+                    expected = {"__task__": task, "spec": csv}
+                else:
+                    turn, expected = stage_fixture(fixture, task, variant)
                 hidden = fixture / ".infinity"
                 hidden.mkdir()
                 (hidden / "prompt").write_text(turn[1], encoding="utf-8")
@@ -178,5 +238,17 @@ def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str,
                     outcome = run_trial_with_limits(genomes[role], files[role], fixture, directory / role, turn, expected)
                     results[role][task].append(outcome)
     summary = {role: score(scores) for role, scores in results.items()}
+    # A median can move on one outlier. Check for repeated gains within the same fixtures too.
+    repeated = {"usd": False, "seconds": False}
+    for task in tasks:
+        cost_wins = time_wins = 0
+        for left, right in zip(results["incumbent"][task], results["candidate"][task]):
+            if left["solved"] and right["solved"]:
+                cost_wins += 0 < left["usd"] and right["usd"] <= .9 * left["usd"]
+                time_wins += (0 < left["seconds"] and right["seconds"] <= .9 * left["seconds"]
+                              and right["usd"] <= left["usd"])
+        repeated["usd"] |= cost_wins >= max(2, trials // 2 + 1)
+        repeated["seconds"] |= time_wins >= max(2, trials // 2 + 1)
+    summary["candidate"]["repeatable"] = repeated
     atomic_write_json(output / "summary.json", summary)
     return summary["incumbent"], summary["candidate"]
