@@ -11,7 +11,9 @@ root=$(pwd -P)
 is_infinity() {
     [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null)" = "$root" ] || return 1
     case "$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")" in
-        'sbcl --script boot.lisp --open-browser '|'sbcl --script boot.lisp --headless ') return 0 ;;
+        'sbcl --script boot.lisp --open-browser '|'sbcl --script boot.lisp --headless '|\
+        'sbcl --script boot.lisp --open-browser --revision r'[0-9]*' '|\
+        'sbcl --script boot.lisp --headless --revision r'[0-9]*' ') return 0 ;;
         *) return 1 ;;
     esac
 }

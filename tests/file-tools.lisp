@@ -124,29 +124,31 @@
            (funcall emit :done nil))
          request #'identity)
         (check "XML-wrapped write executes once" (equal "from wrapper" (uiop:read-file-line "wrapped"))))
-      (check "default tool call limit supports multi-step coding and self-modification workflows"
-             (>= *tool-call-limit* 96))
-      (let ((*tool-call-limit* 96))
-        (check "Results report tool_calls_left only once the budget runs low"
-               (and (null (gethash "tool_calls_left" (tool-budget-note (jobj "ok" :true) 10)))
-                    (eql 6 (gethash "tool_calls_left" (tool-budget-note (jobj "ok" :true) 90))))))
-      (let ((*tool-call-limit* 12)
-            (calls 0))
-        (check "the thirteenth tool call is skipped, and a call in the summary round ends the turn"
-               (and (handler-case
-                        (call-with-file-tools
-                         (lambda (req emit)
-                           (declare (ignore req))
-                           (funcall emit :text
-                                    (if (= 13 (incf calls))
-                                        "[[file]]{\"op\":\"edit\",\"path\":\"note\",\"pattern\":\"pin\",\"replacement\":\"lost\",\"apply\":true}"
-                                        "[[file]]{\"op\":\"list\",\"path\":\"note\"}"))
-                           (funcall emit :done nil)
-                           (when (> calls 14) (error "Unexpected extra request")))
-                         (jobj "messages" #()) #'identity)
-                      (error (e) (search "call limit" (princ-to-string e))))
-                    (= calls 14)
-                    (equal "pin in a haystack" (uiop:read-file-line "note")))))
+      (let ((calls 0))
+        (check "a response loop has no tool call limit: 150 calls in a row all run"
+               (progn
+                 (call-with-file-tools
+                  (lambda (req emit)
+                    (declare (ignore req))
+                    (funcall emit :text (if (<= (incf calls) 150) "[[file]]{\"op\":\"list\",\"path\":\"note\"}" "done"))
+                    (funcall emit :done nil))
+                  (jobj "messages" #()) #'identity)
+                 (= calls 151))))
+      (let ((*active-tool-context* (list "turn_id" "u97"))
+            (round 0)
+            (seen nil))
+        (observe-turn "u97" "the same call ran four times")
+        (call-with-file-tools
+         (lambda (req emit)
+           (if (= 1 (incf round))
+               (funcall emit :text "[[file]]{\"op\":\"list\",\"path\":\"note\"}")
+               (progn (setf seen (gethash "content" (aref (gethash "messages" req) 1)))
+                      (funcall emit :text "done")))
+           (funcall emit :done nil))
+         (jobj "messages" #()) #'identity)
+        (clear-turn-guard "u97")
+        (check "a watcher observation reaches the turn in its next tool result, once"
+               (search "the same call ran four times" seen)))
       (dolist (path '("/etc/passwd" "../note" ".env" "alias"))
         (check "workspace path escape rejected" (nth-value 1 (ignore-errors (workspace-tool-path path)))))
       ;; Complete structured-tool-specs schemas for git, lisp, and custom defcommand tools.
@@ -316,58 +318,56 @@
                     (equal '("replace_all" "start_line")
                            (sort (coerce (gethash "ignored_arguments" result) 'list) #'string<))
                     (equal "ok" (uiop:read-file-string "sibling-args.txt")))))
-      ;; *tool-call-limit* enforced across batched native tool calls.
-      (let ((*request-provider* "openrouter")
-            (*tool-call-limit* 2)
-            (limit-hit nil))
-        (handler-case
-            (call-with-file-tools
-             (lambda (req emit)
-               (declare (ignore req))
-               (funcall emit :tool-calls
-                        (vector (jobj "id" "b1" "type" "function"
-                                      "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
-                                (jobj "id" "b2" "type" "function"
-                                      "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
-                                (jobj "id" "b3" "type" "function"
-                                      "function" (jobj "name" "infinity_file_write"
-                                                       "arguments" "{\"path\":\"blocked.txt\",\"content\":\"no\"}"))))
-               (funcall emit :done nil))
-             (jobj "model" "test/model" "messages" #())
-             #'identity)
-          (error (e) (setf limit-hit (search "call limit" (princ-to-string e)))))
-        (check "Tool call limit stops batched native tool calls before over-limit write"
-               (and limit-hit (not (probe-file "blocked.txt")))))
-      ;; Reaching the limit skips over-limit calls and asks once, without tools, for a summary.
+      ;; A paused turn runs no further tool calls and ends after one tool-free round.
       (let* ((*request-provider* "openrouter")
-             (*tool-call-limit* 1)
+             (*active-tool-context* (list "turn_id" "u98"))
              (seen '())
              (texts '())
              (statuses '())
-             (*evaluation-observer* (lambda (event) (push (gethash "status" event) statuses))))
+             (*evaluation-observer* (lambda (event)
+                                      (push (gethash "status" event) statuses)
+                                      (when (equal "completed" (gethash "status" event))
+                                        (pause-turn "u98" "test pause")))))
         (call-with-file-tools
          (lambda (req emit)
            (let ((msgs (gethash "messages" req)))
              (push (list (gethash "tool_choice" req)
                          (and (plusp (length msgs)) (gethash "content" (aref msgs (1- (length msgs))))))
                    seen))
-           (if (= 1 (length seen))
-               (funcall emit :tool-calls
-                        (vector (jobj "id" "w1" "type" "function"
-                                      "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
-                                (jobj "id" "w2" "type" "function"
-                                      "function" (jobj "name" "infinity_file_write"
-                                                       "arguments" "{\"path\":\"blocked2.txt\",\"content\":\"no\"}"))))
-               (funcall emit :text "summary"))
+           ;; Both rounds ask for tools; the tool-free last round must end the loop anyway.
+           (funcall emit :tool-calls
+                    (vector (jobj "id" "w1" "type" "function"
+                                  "function" (jobj "name" "infinity_file" "arguments" "{\"op\":\"list\"}"))
+                            (jobj "id" "w2" "type" "function"
+                                  "function" (jobj "name" "infinity_file_write"
+                                                   "arguments" "{\"path\":\"blocked2.txt\",\"content\":\"no\"}"))))
            (funcall emit :done nil))
          (jobj "model" "test/model" "messages" #())
          (lambda (text) (push text texts)))
-        (check "Hitting the tool call limit grants one tool-free round for a final summary"
-               (and (equal '("summary") texts)
+        (check "A paused turn skips its remaining calls, gets one tool-free round and then ends"
+               (and (= 2 (length seen))
                     (equal "none" (first (first seen)))
-                    (search "limit reached" (second (first seen)))
+                    (search "was paused (test pause)" (second (first seen)))
                     (equal '("error" "completed") statuses)
-                    (not (probe-file "blocked2.txt")))))
+                    (not (probe-file "blocked2.txt"))))
+        (check "A subagent of a paused turn sees the same pause"
+               (let ((*active-tool-context* (list "turn_id" "u98s2")))
+                 (equal "test pause" (turn-pause-reason))))
+        (clear-turn-guard "u98")
+        (check "Clearing the guard lifts the pause" (null (turn-pause-reason "u98"))))
+      (let* ((*context-char-limit* 2000)
+             (big (make-string 600 :initial-element #\x))
+             (request (jobj "messages"
+                            (coerce (cons (jobj "role" "system" "content" "sys")
+                                          (loop for i from 1 to 10
+                                                collect (jobj "role" "tool" "tool_call_id" (format nil "t~D" i)
+                                                              "content" big)))
+                                    'vector))))
+        (trim-tool-results request)
+        (let ((messages (gethash "messages" request)))
+          (check "Over the context limit, the oldest tool results are stubbed and the newest six stay whole"
+                 (and (search "removed to keep the request" (gethash "content" (aref messages 1)))
+                      (every (lambda (i) (equal big (gethash "content" (aref messages i)))) '(5 6 7 8 9 10))))))
       ;; file grep supports | alternation and (...) grouping across workspace files.
       (let* ((res1 (dispatch-file-call "[[file]]{\"op\":\"grep\",\"pattern\":\"alpha|pin\",\"path\":\".\",\"recursive\":false}"))
              (m1 (gethash "matches" res1))

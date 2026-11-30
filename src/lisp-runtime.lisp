@@ -603,7 +603,7 @@ this test in the same activation."
                   (not (or (symbol-char-p (1- pos)) (symbol-char-p (+ pos (length name))))))))
 
 (defun lisp-eval-error-hint (result)
-  "Return a single-step recovery hint for common package/UIOP eval mistakes, or NIL."
+  "Return the facts behind common package errors in evaluated code, or NIL."
   (when (and (hash-table-p result) (eq :false (gethash "ok" result)))
     (let ((etype (or (gethash "error_type" result) ""))
           (msg (or (gethash "error" result) "")))
@@ -612,15 +612,34 @@ this test in the same activation."
          (cond
            ((or (search "UIOP" msg :test #'char-equal)
                 (search "ASDF" msg :test #'char-equal))
-            "ASDF/UIOP is not loaded in Infinity. Use standard CL (with-open-file ...), *default-pathname-defaults* or (sb-posix:getcwd) for cwd, and infinity_file for workspace files.")
+            "ASDF and UIOP are not loaded in this image; standard Common Lisp, SB-POSIX and the CL-USER helpers are.")
            ((names-token-p "INFINITY" msg)
-            "Infinity helpers live in CL-USER (not a package named INFINITY): infinity-split-whitespace, jobj, json-encode, json-decode.")
+            "There is no package named INFINITY; Infinity's helpers (infinity-split-whitespace, jobj, json-encode, json-decode) live in CL-USER.")
            (t
-            "Runtime helpers live in CL-USER (and SB-POSIX); neither ASDF nor UIOP is loaded.")))
+            "That package is not loaded in this image; Infinity's helpers live in CL-USER, and ASDF and UIOP are not loaded.")))
         ((and (stringp etype) (search "UNDEFINED-FUNCTION" etype :test #'char-equal)
               (stringp msg) (or (search "UIOP" msg :test #'char-equal)
                                 (search "ASDF" msg :test #'char-equal)))
-         "ASDF/UIOP is not loaded in Infinity. Use standard CL (with-open-file ...) or infinity_file op=\"read\" instead.")))))
+         "ASDF and UIOP are not loaded in this image; standard Common Lisp, SB-POSIX and the CL-USER helpers are.")))))
+
+;;; Exit guard. Code Infinity evaluates runs inside its own process, so exit and quit called from
+;;; it would end Infinity. They signal instead; outside evaluated code they behave as usual.
+(defvar *agent-evaluating* nil "True while code Infinity evaluates is running.")
+
+(define-condition process-exit-blocked (error) ()
+  (:report "exit and quit are blocked inside evaluated code: they would end this process, which is you."))
+
+(defun install-exit-guard ()
+  (sb-ext:without-package-locks
+    (dolist (name '(sb-ext:exit sb-ext:quit))
+      (unless (sb-int:encapsulated-p name 'agent-exit-guard)
+        (sb-int:encapsulate name 'agent-exit-guard
+                            (lambda (function &rest args)
+                              (if *agent-evaluating*
+                                  (error 'process-exit-blocked)
+                                  (apply function args))))))))
+
+(install-exit-guard)
 
 (defun lisp-eval-tool (code &key package (timeout infinity-live:eval-default-timeout))
   (let ((token *worker-cancellation*))
@@ -632,7 +651,8 @@ this test in the same activation."
              :bindings (list (cons '*active-tool-session* *active-tool-session*)
                              (cons '*active-tool-context* *active-tool-context*)
                              (cons '*active-tool-call-id* *active-tool-call-id*)
-                             (cons '*worker-cancellation* token))
+                             (cons '*worker-cancellation* token)
+                             (cons '*agent-evaluating* t))
              :cancelled-p (lambda () (worker-cancelled-p token)))))
       (refresh-command-prompts)
       (unless result (worker-cancelled-fail))

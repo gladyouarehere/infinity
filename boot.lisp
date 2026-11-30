@@ -7,7 +7,7 @@
 
 (defvar *infinity-boot-revision*)
 (declaim (special *body-revision* +web-directory+ +benchmark-repo-root+
-                  *infinity-headless* *infinity-shutdown-request*)
+                  *infinity-headless* *infinity-shutdown-request* *infinity-source-root*)
          (ftype (function (t t) *) infinity-main))
 
 (defun %boot-valid-revision-p (rev)
@@ -57,6 +57,9 @@
                   (setf +web-directory+ (merge-pathnames "web/" *infinity-root-directory*)))
                 (when (boundp '+benchmark-repo-root+)
                   (setf +benchmark-repo-root+ (truename *infinity-root-directory*)))
+                ;; Own notes live in the working tree, not in the saved snapshot.
+                (when (boundp '*infinity-source-root*)
+                  (setf *infinity-source-root* *infinity-root-directory*))
                 (format t "Infinity | recovery mode: booting saved revision ~A (working edits and CURRENT preserved)~%"
                         revision)))
             (load (merge-pathnames "src/load.lisp" *infinity-root-directory*) :external-format :utf-8))

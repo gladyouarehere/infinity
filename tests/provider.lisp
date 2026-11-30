@@ -109,7 +109,10 @@
                       (map 'list (lambda (message) (gethash "content" message))
                            (subseq (gethash "messages" (build-request session prompt)) 1))))
                (check "Queued future prompts aren't sent ahead of the active turn"
-                      (equal (contents first) '("first")))
+                      (let ((sent (contents first)))
+                        (and (equal (last sent) '("first"))
+                             (not (member "second" sent :test #'equal))
+                             (not (member "third" sent :test #'equal)))))
                (check "OpenRouter stream joins Unicode chunks across SSE events"
                       (equal "λ雪"
                              (gethash
@@ -118,15 +121,18 @@
                                    (format nil "~A: heartbeat~%~%data: {~%data: \"choices\":[{\"delta\":{\"content\":\"λ\"}}]}~%~%data: {\"choices\":[{\"delta\":{\"content\":\"雪\"}}]}~%~%data: [DONE]~%~%"
                                            header)))))
                (check "The next queued request includes the first reply even when accepted before it"
-                      (equal (contents second) '("first" "λ雪" "second")))
+                      (equal (last (contents second) 3) '("first" "λ雪" "second")))
                (check "A truncated response is marked failed instead of completed"
                       (let ((event (run second
                                         (format nil "~Adata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}~%~%"
                                                 header))))
                         (and (equal "failed" (gethash "status" event))
                              (search "[DONE]" (gethash "error" event)))))
-               (check "Failed turns do not appear in later model context"
-                      (equal (contents third) '("first" "λ雪" "third")))
+               (check "A failed turn stays in later model context as a note, never as a reply"
+                      (let ((tail (last (contents third) 5)))
+                        (and (equal (subseq tail 0 3) '("first" "λ雪" "second"))
+                             (search "[This turn ended without an answer: failed" (fourth tail))
+                             (equal "third" (fifth tail)))))
                (check "HTTP authentication failures do not expose the provider body"
                       (let ((event (run third (format nil "HTTP/2 401~%~%secret-sentinel"))))
                         (and (equal "failed" (gethash "status" event))
@@ -151,10 +157,15 @@
     (let ((session (open-session dir)))
       (unwind-protect
            (let ((prompt (accept-prompt session "some/model" "after restart")))
-             (check "Cold boot restores completed turns but not failed context"
-                    (equal '("first" "λ雪" "after restart")
-                           (map 'list (lambda (message) (gethash "content" message))
-                                (subseq (gethash "messages" (build-request session prompt)) 1)))))
+             (check "Cold boot restores completed turns and keeps failed ones as notes"
+                    (let ((tail (last (map 'list (lambda (message) (gethash "content" message))
+                                           (subseq (gethash "messages" (build-request session prompt)) 1))
+                                      7)))
+                      (and (equal (subseq tail 0 3) '("first" "λ雪" "second"))
+                           (search "without an answer: failed" (fourth tail))
+                           (equal "third" (fifth tail))
+                           (search "without an answer: failed" (sixth tail))
+                           (equal "after restart" (seventh tail))))))
         (close-session session)))
     ;; A real curl blocked on a local stream must stop on cancellation, not on --max-time.
     (let* ((lock (sb-thread:make-mutex :name "provider test server"))

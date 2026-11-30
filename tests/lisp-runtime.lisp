@@ -71,15 +71,23 @@
                         (jobj "ok" :false
                               "error_type" "SB-INT:SIMPLE-READER-PACKAGE-ERROR"
                               "error" "Symbol \"ENCODE\" not found in the INFINITY-JSON package."))))
-    (check "lisp eval returns actionable single-step hints for UIOP, INFINITY, and unknown package errors"
+    (check "lisp eval answers UIOP, INFINITY, and unknown package errors with the facts behind them"
            (and (stringp uiop-pkg-hint)
-                (search "sb-posix:getcwd" uiop-pkg-hint)
+                (search "not loaded" uiop-pkg-hint)
                 (eq :false (gethash "ok" uiop-fn))
-                (search "with-open-file" (gethash "hint" uiop-fn))
+                (search "ASDF and UIOP are not loaded" (gethash "hint" uiop-fn))
                 (eq :false (gethash "ok" inf-pkg))
                 (search "CL-USER" (gethash "hint" inf-pkg))
                 (eq :false (gethash "ok" other-pkg))
                 (search "CL-USER" (gethash "hint" other-pkg))))
+    (let ((exit (lisp-test-call (jobj "op" "eval" "code" "(sb-ext:exit :code 3)")))
+          (abort (lisp-test-call (jobj "op" "eval" "code" "(sb-ext:exit :abort t)")))
+          (quit (lisp-test-call (jobj "op" "eval" "code" "(sb-ext:quit)"))))
+      (check "exit and quit inside evaluated code signal instead of ending the process"
+             (every (lambda (result)
+                      (and (eq :false (gethash "ok" result))
+                           (search "PROCESS-EXIT-BLOCKED" (gethash "error_type" result))))
+                    (list exit abort quit))))
     (check "a real INFINITY-JSON package error is not told that no INFINITY package exists"
            (not (search "not a package named INFINITY" (or json-pkg-hint "")))))
   (let* ((log (make-string-output-stream))
@@ -338,7 +346,7 @@
                                       (search "no-such-file.txt" (gethash "arguments" det-obj))))
                           (check "session-command-history is callable directly from Lisp eval and advertised in system prompt"
                                  (and (search "\"values\":[\"1\",\"T\"]" seen-eval-hist)
-                                      (search "\"op\":\"history\"" (orchestrator-system-prompt))
+                                      (search "op=history" (orchestrator-system-prompt))
                                       (search "session-command-history" (orchestrator-system-prompt))
                                       (tool-readonly-call-p +lisp-tool-prefix+ (jobj "op" "history"))))
                           ;; 7. Rejected narrated write call emits assistant.reset and is visible in retrospection history
@@ -537,7 +545,7 @@
                                                          "overwrite" :true
                                                          "content" "(in-package #:cl-user)
 (defun iso-good-v2 () :v2)
-(defun process-program-basename (name) (declare (ignore name)) :overridden)
+(defun excerpt (text limit) (declare (ignore text limit)) :overridden)
 (defvar *test-live-load-fail* nil)
 (when *test-live-load-fail* (error \"simulated rollback failure\"))
 "))))
@@ -575,7 +583,7 @@
                                     (equal "r2" *body-revision*)
                                     (fboundp 'iso-good-v1)
                                     (not (fboundp 'iso-good-v2))
-                                    (equal "git" (process-program-basename "/usr/bin/git"))))
+                                    (equal "abc" (excerpt "abc" 10))))
                           (check "rollback preserves a working draft in its reported backup"
                                  (and (= 1 (length drafts))
                                       (equal draft-path (gethash "path" (aref drafts 0)))
@@ -589,7 +597,7 @@
                                     (equal "r2" *body-revision*)
                                     (equal "r2" (lisp-read-current-revision))
                                     (equalp before (lisp-read-raw-octets "src/extensions/good.lisp"))
-                                    (equal "git" (process-program-basename "/usr/bin/git"))
+                                    (equal "abc" (excerpt "abc" 10))
                                     (fboundp 'iso-good-v1)
                                     (not (fboundp 'iso-good-v2)))))
                       (let ((before (lisp-read-raw-octets "src/extensions/good.lisp"))
@@ -616,7 +624,7 @@
                                     (json-encode (jobj "op" "write" "path" "src/extensions/partial-a.lisp"
                                                        "content" "(in-package #:cl-user)
 (defun partial-live-fn () :ok)
-(defun process-program-basename (name) (declare (ignore name)) :overridden)
+(defun excerpt (text limit) (declare (ignore text limit)) :overridden)
 (defcommand \"partial_live_cmd\" (:title \"Partial\" :description \"test\") (args) (declare (ignore args)) (jobj \"ok\" :true))
 "))))
                       (dispatch-file-call
@@ -627,7 +635,7 @@
 (when *test-live-load-fail* (error \"simulated live failure\"))
 "))))
                       (let ((*test-live-load-fail* t)
-                            (original (fdefinition 'process-program-basename)))
+                            (original (fdefinition 'excerpt)))
                         (let ((res (lisp-test-call
                                     (jobj "op" "activate"
                                           "paths" #("src/extensions/partial-a.lisp" "src/extensions/partial-b.lisp")
@@ -637,7 +645,7 @@
                                       (search "simulated live failure" (gethash "error" res))
                                       (equal "r2" *body-revision*)
                                       (equal "r2" (lisp-read-current-revision))
-                                      (eq original (fdefinition 'process-program-basename))
+                                      (eq original (fdefinition 'excerpt))
                                       (not (fboundp 'partial-live-fn))
                                       (null (find-command "partial_live_cmd"))))))
                       ;; Interrupted partial revision dir r99 (no manifest.json) is ignored and next activate uses r100

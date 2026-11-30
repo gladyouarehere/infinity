@@ -688,7 +688,7 @@ Does NOT scan unactivated files on disk; persisted definitions update on startup
       (let ((shown (subseq entries 0 (min (length entries) max-entries)))
             (total (length entries)))
         (with-output-to-string (out)
-          (format out "Your grown Lisp ecosystem (~D definition~:P; already loaded in CL-USER — call directly when a helper fits the task, or search via infinity_lisp op=\"ecosystem\"):~%"
+          (format out "What you have grown so far (~D definition~:P, already loaded in CL-USER; infinity_lisp op=\"ecosystem\" searches all):~%"
                   total)
           (dolist (e shown)
             (let ((name (gethash "name" e))
@@ -704,5 +704,5 @@ Does NOT scan unactivated files on disk; persisted definitions update on startup
                       (if persisted (if (stringp file) file "persisted") "live-RAM")
                       (when (plusp (length doc)) (tool-truncate-text doc 120)))))
           (when (> total max-entries)
-            (format out "(+ ~D more; call infinity_lisp with op=\"ecosystem\" and query=\"...\" to search.)~%"
+            (format out "(~D more; infinity_lisp op=\"ecosystem\" with query=\"...\" searches them.)~%"
                     (- total max-entries))))))))

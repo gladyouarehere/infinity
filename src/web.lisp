@@ -443,6 +443,30 @@ Returns (values provider model effort routing sub-provider sub-model sub-effort 
                             (string-trim '(#\Space #\Tab)
                                          (subseq type 0 (position #\; type)))))))
 
+(defun web-watcher-message (session headers body)
+  "Accept an observation, pause or heartbeat from the outside watcher. It can never stop the process."
+  (unless (web-json-content-type-p headers)
+    (return-from web-watcher-message
+      (http-response 415 "application/json; charset=utf-8" (json-encode (jobj "error" "Expected application/json")))))
+  (let* ((request (ignore-errors (json-decode (sb-ext:octets-to-string body :external-format :utf-8))))
+         (kind (and (hash-table-p request) (gethash "kind" request)))
+         (text (and (hash-table-p request) (gethash "text" request)))
+         (turn (and (hash-table-p request) (turn-guard-key (gethash "turn_id" request)))))
+    (flet ((reject (message)
+             (return-from web-watcher-message
+               (http-response 400 "application/json; charset=utf-8" (json-encode (jobj "error" message))))))
+      (unless (member kind '("observation" "pause" "heartbeat") :test #'equal)
+        (reject "kind must be observation, pause or heartbeat"))
+      (unless (or (equal kind "heartbeat") (and (stringp turn) (plusp (length turn))))
+        (reject "turn_id is required"))
+      (unless (and (stringp text) (<= (length text) 2000))
+        (reject "text must be a string of at most 2000 characters"))
+      (cond ((equal kind "observation") (observe-turn turn text))
+            ((equal kind "pause") (pause-turn turn (format nil "the watcher saw: ~A" text))))
+      (record-event session (concatenate 'string "watcher." kind) "text" text
+                    "turn_id" (if (equal kind "heartbeat") :null turn) "revision" *body-revision*)
+      (http-response 200 "application/json; charset=utf-8" (json-encode (jobj "ok" :true))))))
+
 (defun web-default-prefs-path (session)
   (merge-pathnames "model-prefs.json" (pathname (session-stream session))))
 
@@ -778,6 +802,12 @@ hot-patch running routes immediately without restarting SBCL."
                           (json-encode (jobj "error"
                                              (format nil "Could not load ~A models. Reload to try again."
                                                      label)))))))
+      ((and (string= method "POST") (string= path "/api/watcher"))
+       (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
+         (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)
+             (web-watcher-message session headers body)
+             (http-response 403 "application/json; charset=utf-8"
+                            (json-encode (jobj "error" "Cross-origin request rejected"))))))
       ((and (string= method "POST") (string= path "/api/prompts"))
        (let ((bound-port (or (and server (http-server-port server)) (and (plusp port) port))))
          (if (web-origin-allowed-p (cdr (assoc "origin" headers :test #'string=)) bound-port)

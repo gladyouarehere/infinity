@@ -19,6 +19,10 @@
 
 (defvar *infinity-live-reload-p* nil)
 (defvar *lisp-loading-source-path* nil)
+(defvar *infinity-source-root*
+  (make-pathname :directory (butlast (pathname-directory *load-truename*)) :name nil :type nil
+                 :version nil :defaults *load-truename*)
+  "Directory that holds src/: the body this image was loaded from.")
 
 (with-compilation-unit ()
   (dolist (rel +core-source-files+)

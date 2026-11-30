@@ -34,16 +34,14 @@ BASELINES = HERE / "baselines"
 STATE = ROOT / ".evaluations" / "curriculum" / "state.json"
 TRIALS = 10  # enough to expose a task that fails one run in five
 PLATEAU = 3  # rejected candidates in a row before a level counts as exhausted
-GAIN = 0.9  # with equal model calls, median cost or time must drop by at least 10 %
+GAIN = 0.9  # median cost, or time at no higher cost, must drop by at least 10 % to count
 DEFAULT_MODE, DEFAULT_PIN = "controlled", "deepinfra"
 METRICS = ("model_calls", "tool_calls", "tool_errors", "seconds", "usd")
 NEXT = {
-    "reference": "Reference recorded for this level. Find the largest avoidable cost in median_trial_calls "
-                 "and failures, change your source under src/, then run again.",
-    "keep": "Kept: activate the changed files in your running image and commit them, then look for the "
-            "next avoidable cost.",
-    "revert": "Not better: restore the files you changed since your last commit (git restore), then try "
-              "a different change.",
+    "reference": "Reference recorded for this level.",
+    "keep": "Kept: this candidate is the new reference. Activate and commit the changed files to keep "
+            "them in you.",
+    "revert": "Not better than the reference: restore the files you changed since your last commit.",
 }
 
 
@@ -69,40 +67,40 @@ def solve_rate(agg):
 def judge(candidate, reference, train):
     """Return (verdict, reason) for candidate task aggregates against the accepted reference.
 
-    Model calls are the primary metric: they drive time and cost and do not depend on provider
-    cache warmth. No task may lose solve rate and holdout tasks may not need more calls.
+    Solve rate comes first, then median cost, then median time. Model calls are reported but never
+    judged: many small calls can cost less than a few large ones. No task may lose solve rate, and a
+    holdout may not get more than 10 % costlier, so gains have to generalize.
     """
     if reference is None:
         return "reference", "first run on this level"
 
-    def calls(agg):
-        return agg.get("median_model_calls")
+    def cost(agg):
+        return agg.get("median_usd")
 
     worse = [task for task in reference if solve_rate(candidate[task]) < solve_rate(reference[task])]
     if worse:
         return "revert", "lower solve rate on " + ", ".join(worse)
     regressed = [task for task in reference if task != train
-                 and None not in (calls(candidate[task]), calls(reference[task]))
-                 and calls(candidate[task]) > calls(reference[task])]
+                 and None not in (cost(candidate[task]), cost(reference[task]))
+                 and cost(candidate[task]) * GAIN > cost(reference[task])]
     if regressed:
-        return "revert", "more model calls on holdout " + ", ".join(regressed)
+        return "revert", "holdout got more than 10 % costlier: " + ", ".join(regressed)
     better = [task for task in reference if solve_rate(candidate[task]) > solve_rate(reference[task])]
     if better:
         return "keep", "higher solve rate on " + ", ".join(better)
     new, old = candidate[train], reference[train]
-    if None in (calls(new), calls(old)):
+    if None in (cost(new), cost(old)):
         return "revert", f"{train}: no solved trial to compare"
-    if calls(new) < calls(old):
-        return "keep", f"{train}: median model calls {calls(old):g} -> {calls(new):g}"
-    for key, label in (("median_usd", "cost"), ("median_seconds", "time")):
-        pair = (new.get(key), old.get(key))
-        if calls(new) == calls(old) and None not in pair and pair[0] <= GAIN * pair[1]:
-            return "keep", f"{train}: same calls, median {label} {pair[1]:.5g} -> {pair[0]:.5g}"
-    return "revert", f"{train}: no gain (median model calls {calls(old):g} -> {calls(new):g})"
+    if cost(new) <= GAIN * cost(old):
+        return "keep", f"{train}: median cost {cost(old):.5g} -> {cost(new):.5g}"
+    times = (new.get("median_seconds"), old.get("median_seconds"))
+    if None not in times and times[0] <= GAIN * times[1] and cost(new) <= cost(old):
+        return "keep", f"{train}: median time {times[1]:.3g}s -> {times[0]:.3g}s at no higher cost"
+    return "revert", f"{train}: no gain (median cost {cost(old):.5g} -> {cost(new):.5g})"
 
 
 def parity_gaps(aggregates, omp):
-    """What keeps the level from beating OMP: an unsolved trial, or median calls, time or cost above OMP's."""
+    """What keeps the level from beating OMP: an unsolved trial, or median time or cost above OMP's."""
     if not omp:
         return ["no OMP baseline"]
     gaps = []
@@ -110,8 +108,7 @@ def parity_gaps(aggregates, omp):
         target = omp.get(task) or {}
         if not agg.get("trials") or agg.get("solved") != agg["trials"]:
             gaps.append(f"{task}: solved {agg.get('solved', 0)}/{agg.get('trials', 0)}")
-        for key, label in (("median_model_calls", "model calls"), ("median_seconds", "seconds"),
-                           ("median_usd", "cost")):
+        for key, label in (("median_seconds", "seconds"), ("median_usd", "cost")):
             mine, theirs = agg.get(key), target.get(key)
             if mine is None or theirs is None or mine > theirs:
                 gaps.append(f"{task}: {label} {mine} vs OMP {theirs}")
@@ -220,7 +217,7 @@ def cmd_run(args):
     if promoted:
         state["level"] += 1
         upcoming = LEVELS[state["level"]]["name"] if state["level"] < len(LEVELS) else "nothing (all levels done)"
-        why = "at or below OMP on calls, time and cost" if not gaps else f"no gain in {PLATEAU} tries"
+        why = "at or below OMP on time and cost" if not gaps else f"no gain in {PLATEAU} tries"
         advice += f" Level {level['name']} is finished ({why}); the next run uses {upcoming}."
     atomic_write_json(STATE, state)
     result = {

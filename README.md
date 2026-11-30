@@ -56,7 +56,7 @@ The native client uses the existing loopback HTTP/JSON and SSE endpoints. For a 
 
 The terminal and browser at `http://127.0.0.1:8080/` share one conversation. Enter sends; Shift+Enter inserts a newline in the browser. `INFINITY_PORT` changes the port. Ctrl-D or `./stop.sh` exits; running `./start.sh` again replaces the running instance from this checkout. If an older offline process still owns the port, stop it from its original terminal.
 
-`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. External edits to `boot.lisp` or `src/*.lisp` restart the backend after accepted prompts finish. Agent-managed Lisp edits use live activation. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again, or boot a saved revision directly with `sbcl --script boot.lisp --revision r1` (preserving working edits and `CURRENT`).
+`./start.sh` watches the served HTML and JavaScript and refreshes open pages on save. External edits to `boot.lisp` or `src/*.lisp` restart the backend after accepted prompts finish; `INFINITY_WATCH=0` turns this watcher off, so external edits never restart the process. Agent-managed Lisp edits use live activation. A page with an unsent draft waits until you send or clear it before refreshing. If edited Lisp fails to boot, fix the reported error and run `./start.sh` again, or boot a saved revision directly with `sbcl --script boot.lisp --revision r1` (preserving working edits and `CURRENT`).
 
 **Tools** shows registered commands, the active revision and the SBCL PID. **Growth** shows recognized Lisp definitions in memory and on disk, with source, module grouping, timestamps and observed use. **Chat** streams expandable tool and revision cards with arguments, timing, diffs and results. **Stop** requests cancellation of the active turn. The arrows above and below the composer jump between your submitted prompts without changing your draft. Scroll up to reveal the separate jump-to-bottom arrow.
 
@@ -66,9 +66,19 @@ The default is to collect all independent findings. Only interchangeable alterna
 
 Prompts, completed conversation history **and requested tool results** are sent to the active model provider. Run in a trusted workspace: the file tools exclude hidden paths (including `.env`) and symlinks, and child processes strip provider credentials, but visible files may still contain secrets. Do not run against a tree being modified by untrusted processes. The local transcript and saved Lisp revisions are stored in `.infinity/`; old offline transcripts are not sent to providers.
 
+### Staying alive
+
+`./start.sh` is also the reviver. Exit status 0 or a stop request ends it, and 75 restarts after external edits. Any other end is a death. The reviver then writes a death report to `.infinity/death/` (exit status or signal, time, the last 3,000 bytes of error output) and starts Infinity again. The new process journals `process.died`. Its first prompt reports the death and carries the interrupted goal and the calls made for it. It asks Infinity to continue and to make sure that cause of death cannot happen again. After three deaths in a row, each within two minutes of starting, the reviver boots the previous saved revision and stops sending that prompt. After five it gives up.
+
+Inside the process, code evaluated through `infinity_lisp` cannot call `sb-ext:exit` or `sb-ext:quit`. A turn can fail after a loop function such as the request builder was redefined. Infinity then restores the last definitions that completed a turn, journals `body.healed` and tells itself what failed instead of retrying. A turn has no call limit. It ends when the model answers or **Stop** is pressed, or it is paused: by the watcher, or once its provider spend passes `INFINITY_TURN_USD` (default 2 dollars). A paused turn gets one tool-free request to report where it stands. Once a request passes `INFINITY_CONTEXT_CHARS` characters (default 400,000), older turns are condensed into the system message and older tool results are trimmed. The journal keeps everything.
+
+`watcher/watcher.py` runs beside Infinity unless `INFINITY_WATCHER=0` or `python3` is missing. It reads the journal and flags repeated calls, call cycles and repeated errors. With an OpenRouter key it asks a reviewer model (`INFINITY_WATCHER_MODEL`, default the OpenRouter model) about each flag and after 25, 50, 100, … calls in a turn. Its observation reaches the next tool result as `watcher_observation`. It can pause a turn only after an earlier observation left the pattern unchanged, and it never stops the process. It posts a heartbeat every ten minutes. The system prompt states these facts.
+
+`src/notes.md` holds Infinity's own notes; every system prompt includes them.
+
 ### Native Lisp file tools
 
-Agents call workspace file operations by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model. `*tool-call-limit*` defaults to 96 calls per response loop. Calls past the limit are not run; the model instead gets one tool-free request to report what it finished and what remains.
+Agents call workspace file operations by returning one `[[file]]` prefix followed immediately by a JSON object. Each result goes back to the calling model. There is no limit on calls per turn; see [Staying alive](#staying-alive) for how a turn ends.
 
 ```text
 [[file]]{"op":"list","path":"src","pattern":"\\.lisp$","recursive":true}
@@ -87,7 +97,7 @@ Saves are serialized per file and written via atomic temp-file rename while pres
 
 ### Process execution
 
-`[[process]]` runs local programs directly with an argument vector, a filtered child environment, bounded stdout and stderr, a timeout of up to 600 seconds and cancellation support. Every child carries a marker for its response loop; when the loop ends, Infinity stops processes still carrying it, including ones detached with `setsid` or `nohup`. The system prompt favors native Lisp for reusable logic and direct execution for project toolchains such as compilers and test runners. Recognized shells, inline scripts and replaceable utilities receive an advisory `lisp_first_hint`.
+`[[process]]` runs local programs directly with an argument vector, a filtered child environment, bounded stdout and stderr, a timeout of up to 600 seconds and cancellation support. Every child carries a marker for its response loop; when the loop ends, Infinity stops processes still carrying it, including ones detached with `setsid` or `nohup`.
 
 ```text
 [[process]]{"op":"run","program":"pytest","args":["-q"],"cwd":".","timeout":30}
@@ -115,8 +125,6 @@ The orchestrator uses `[[lisp]]` to inspect and evaluate code in the running SBC
 The `infinity-live` ASDF system can be loaded by another SBCL application without the harness or graphics toolkit. It shares the JSON codec and live evaluator used by `[[lisp]]`. The target application explicitly starts `infinity-live:start-server` on an absolute Unix socket path in a private directory owned by its user and calls `infinity-live:stop-server` on exit. This opens the existing image to live development; it does not spawn a second copy or persist `eval` changes to source.
 
 `./start.sh` and `./GUI.sh` enable the private local connection automatically. The orchestrator can then use `[[gui]]` to inspect or evaluate in the desktop. `[[lisp]]` still targets the harness itself.
-
-When Infinity builds a new application that runs in its own SBCL process, its system prompt requires the same local live-development setup in the application's normal launcher. Harness extensions stay in the harness image and use `[[lisp]]`.
 
 The desktop keeps SDL work on its main thread. From `[[gui]]`, use `infinity-desktop::on-desktop-thread` to queue a thunk there, or `infinity-desktop::wake-desktop` to repaint after redefining `infinity-desktop::render-desktop-frame`.
 
@@ -235,7 +243,7 @@ For the local rule control, run the main revision with `python3 evaluation/run.p
 
 `python3 evaluation/curriculum.py baseline` runs OMP ten times per task, pinned to DeepInfra over Chat Completions, and stores the medians in `evaluation/baselines/<level>.json`. It runs once; later runs measure only Infinity.
 
-`python3 evaluation/curriculum.py run` boots fresh Infinity processes from the working tree's `src/` and runs ten concurrent trials of the current level's tasks, enough to expose a task that fails one run in five. The first run on a level sets the reference. A later run is kept when no task loses solve rate, holdout tasks need no more median model calls, and the train task solves more trials, needs fewer median model calls, or needs the same calls at least 10 % cheaper or faster. Anything else is reverted. Model calls are the primary metric because they drive time and cost and do not depend on provider cache warmth. A level is finished when every trial is solved and the median model calls, time and cost are each at or below OMP's on every task, or after three rejected candidates in a row. `gaps_to_omp` in the report lists what still stands in the way.
+`python3 evaluation/curriculum.py run` boots fresh Infinity processes from the working tree's `src/` and runs ten concurrent trials of the current level's tasks, enough to expose a task that fails one run in five. The first run on a level sets the reference. A later run is kept when no task loses solve rate, no holdout gets more than 10 % costlier, and the train task solves more trials, costs at least 10 % less, or is at least 10 % faster at no higher cost. Anything else is reverted. Model calls are reported but never judged, because many small calls can cost less than a few large ones. A level is finished when every trial is solved and median time and cost are at or below OMP's on every task, or after three rejected candidates in a row. `gaps_to_omp` in the report lists what still stands in the way.
 
 Each run prints medians beside the reference and OMP, the call log of the median solved trial and up to two failures per task, and saves them as `.evaluations/curriculum/<run>/report.json`. `status` lists all levels. State lives in `.evaluations/curriculum/state.json`; delete it to start over. `run` records the commit of its first run and records nothing while `evaluation/` differs from it. This makes grader edits visible, not impossible: Infinity's process and Lisp tools can write anywhere.
 
@@ -244,17 +252,13 @@ Run the loop in its own worktree, so the improver gets a fresh session and commi
 ```sh
 git worktree add ../infinity-self-improve -b "self-improve-$(date +%Y%m%d-%H%M)"
 cp .env ../infinity-self-improve/.env
-cd ../infinity-self-improve && INFINITY_PORT=8091 sbcl --script boot.lisp --headless
+cd ../infinity-self-improve && INFINITY_WATCH=0 INFINITY_PORT=8091 ./start.sh --headless
 ```
 
-The direct boot has no file watcher, so the improver keeps one SBCL process throughout. Its own spend is journaled as `model.usage` events in `.infinity/journal.jsonl` of the worktree.
+With `INFINITY_WATCH=0` the improver keeps one SBCL process throughout, still revived and watched. Its own spend is journaled as `model.usage` events in `.infinity/journal.jsonl` of the worktree.
 
 To start the loop, send Infinity:
 
 ```text
-Improve yourself with the curriculum. Repeat until a run reports "done" or you reach your tool limit:
-1. Run `python3 evaluation/curriculum.py run` with the process tool (timeout 600).
-2. Apply its `next` instruction to your previous change: on keep, activate the changed files and commit them; on revert, restore them with git.
-3. Compare median_trial_calls and failures with the OMP numbers and pick the largest avoidable cost: extra model rounds, tool errors, unneeded reads or checks.
-4. Change your own source under src/ to remove that cost (system prompt, tool behavior, tool results, error hints). Keep it general, because holdout tasks catch task-specific tricks, and never edit evaluation/. Validate with infinity_lisp check, then go back to step 1.
+Improve yourself with the curriculum until a run reports "done". Each run is `python3 evaluation/curriculum.py run`, takes up to ten minutes, and judges the changes you made since the level's reference; its `next` field says what to do with them. Do not edit evaluation/.
 ```

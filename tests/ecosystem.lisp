@@ -21,17 +21,16 @@
                           (*active-tool-context* (list "task_id" "foreground" "turn_id" "u1")))
                       (capture-initial-source-snapshot)
                       (ecosystem-sync-extensions)
-                      (let* ((marker "Do not fence or annotate the block.")
+                      (let* ((marker "without fences or annotation. ")
                              (before-prompt (orchestrator-system-prompt))
                              (static-end (+ (search marker before-prompt) (length marker))))
-                        (check "empty ecosystem prompt omits ALWAYS reuse and keeps static prefix exact"
+                        (check "empty ecosystem prompt says so as a fact and keeps the static prefix exact"
                                (let ((*ecosystem-entries* (make-hash-table :test #'equal))
                                      (*ecosystem-loaded-dir* (sb-posix:getcwd)))
                                  (let ((empty-prompt (orchestrator-system-prompt)))
                                    (and (not (search "ALWAYS reuse" empty-prompt))
-                                        (search "do not search for them" empty-prompt)
-                                        (string= empty-prompt before-prompt :end2 static-end)
-                                        (= (length empty-prompt) static-end)))))
+                                        (search "You have not grown any definitions yet" empty-prompt)
+                                        (string= empty-prompt before-prompt :end1 static-end :end2 static-end)))))
                         ;; 1. Live eval defines a plain Lisp function (not a [[command]]) -> tracked immediately!
                         (let ((ev1 (dispatch-lisp-call
                                     (concatenate 'string +lisp-tool-prefix+
@@ -41,7 +40,7 @@
                                                         "(defun eco-square (n) \"Return N squared.\" (* n n))"))))))
                           (check "live eval of a defun succeeds" (eq :true (gethash "ok" ev1))))
                         (let* ((grown-prompt (orchestrator-system-prompt))
-                               (eco-pos (search "Your grown Lisp ecosystem" grown-prompt)))
+                               (eco-pos (search "What you have grown so far" grown-prompt)))
                           (check "growing ecosystem appends at the end so static system prompt prefix stays cache-identical"
                                  (and eco-pos
                                       (> eco-pos static-end)

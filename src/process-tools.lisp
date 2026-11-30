@@ -13,31 +13,7 @@
 (defparameter *process-max-stderr-chars* 16384)
 
 (defparameter +process-tool-help+
-  "Use infinity_process (text fallback [[process]]{...} when native tools are unavailable) to run existing programs directly, including project test runners and compilers. Reuse a suitable Lisp helper if one exists; do not build a permanent helper for a one-off invocation. Required: op=\"run\", program. Optional: args (array of strings), cwd (relative workspace directory, default \".\"), timeout (seconds 1-600, default 30), stdin (string). Output is bounded, credentials are stripped, and background processes are stopped when the response ends. ")
-
-(defparameter +process-avoidable-shells+
-  '("sh" "bash" "zsh" "dash" "fish" "ksh" "csh" "tcsh"))
-
-(defparameter +process-avoidable-utilities+
-  '("jq" "awk" "gawk" "mawk" "sed" "nmap" "nc" "netcat" "ncat" "lsof" "ps"
-    "netstat" "ss" "find" "grep" "egrep" "fgrep" "rg" "ag" "fd" "wc" "sort"
-    "uniq" "cut" "tr" "head" "tail" "cat" "ls" "stat" "file" "xxd" "hexdump"
-    "od" "md5sum" "sha256sum" "base64" "curl" "wget"))
-
-(defun process-program-basename (program)
-  (let ((slash (position #\/ program :from-end t)))
-    (if slash (subseq program (1+ slash)) program)))
-
-(defun process-native-lisp-hint (program arg-list)
-  "Return a gentle reminder when PROGRAM looks like a shell, inline one-liner, or re-implementable CLI utility."
-  (let ((base (process-program-basename program)))
-    (cond
-      ((or (member base +process-avoidable-shells+ :test #'string=)
-           (and (member base '("python" "python3" "node" "perl" "ruby") :test #'string=)
-                (some (lambda (a) (member a '("-c" "-e") :test #'string=)) arg-list))
-           (member base +process-avoidable-utilities+ :test #'string=))
-       "Reuse a suitable Lisp helper or a short infinity_lisp_eval expression if simpler. There is no need to save a helper for one-off work.")
-      (t nil))))
+  "Use infinity_process (text fallback [[process]]{...} when native tools are unavailable) to run existing programs directly, including project test runners and compilers. Required: op=\"run\", program. Optional: args (array of strings), cwd (relative workspace directory, default \".\"), timeout (seconds 1-600, default 30), stdin (string). Output is bounded, credentials are stripped, and background processes are stopped when the response ends. ")
 
 (defun process-bounded-read-stream (stream limit)
   "Read from STREAM up to LIMIT characters, draining any excess so the child cannot block.
@@ -204,7 +180,6 @@ Return (values text truncated-p)."
            (when (or cancelled (worker-cancelled-p *worker-cancellation*))
              (worker-cancelled-fail))
            (let* ((code (sb-ext:process-exit-code proc))
-                  (hint (process-native-lisp-hint program arg-list))
                   (res (jobj "program" program
                              "args" (coerce arg-list 'vector)
                              "cwd" dir
@@ -216,7 +191,6 @@ Return (values text truncated-p)."
                              "stdout_truncated" (if stdout-trunc :true :false)
                              "stderr_truncated" (if stderr-trunc :true :false)
                              "elapsed_ms" (round (elapsed-ms start)))))
-             (when hint (setf (gethash "lisp_first_hint" res) hint))
              res))
       (unregister-worker-process proc)
       (when (sb-ext:process-alive-p proc)

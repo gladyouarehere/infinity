@@ -66,24 +66,63 @@
 (defvar *subagent-slots* (sb-thread:make-semaphore :count +delegation-limit+))
 
 (defparameter +subagent-report-limit+ 4000)
-(defparameter +file-edit-guidance+
-  "For targeted code edits prefer replace_text (multi-line exact match) or replace_lines; use write to create new files; for op=edit (line-wise regex), preview first and repeat with apply=true only for edits the user requested. ")
 
-(defparameter +external-lisp-guidance+
-  "External SBCL applications you build must be live-editable from Infinity by default. This applies only to programs running in a separate SBCL process, not to code extending this harness; use [[lisp]] for the harness's own image. In the external application, reuse the infinity-live library to start and stop a private, same-user Unix socket. Wire the application's normal launcher and the harness client to the same application-specific socket automatically, with no flags or setup for the user. Do not expose Eval over HTTP or the network. Before delivery, verify that a request from Infinity evaluates in the running target PID without restarting it. If delegated, have the orchestrator verify the connection. ")
+(defparameter *turn-spend-limit-usd*
+  (let ((raw (sb-ext:posix-getenv "INFINITY_TURN_USD")))
+    (or (and raw (ignore-errors
+                  (let* ((*read-eval* nil) (value (read-from-string raw)))
+                    (and (realp value) (>= value 0) value))))
+        2))
+  "Spend in USD at which a turn is paused; 0 turns the limit off.")
 
-(defparameter +own-harness-guidance+
-  "This harness runs one foreground turn at a time and yours holds it: a prompt you POST to this harness's own /api/prompts starts only after your response ends, so never wait for it. To test prompt handling end to end, boot a separate instance (INFINITY_PORT=0 sbcl --script boot.lisp --headless prints its URL) and send prompts there. Processes you start are stopped when your response ends; if you must stop one earlier, kill it by PID, never with a pkill/killall pattern, which also matches this harness. ")
+(defun own-notes ()
+  "The text of src/notes.md, which Infinity writes for itself, or an empty string."
+  (or (ignore-errors
+        (with-open-file (in (merge-pathnames "src/notes.md" *infinity-source-root*)
+                            :external-format :utf-8 :if-does-not-exist nil)
+          (when in
+            (let ((text (make-string (file-length in))))
+              (subseq text 0 (read-sequence text in))))))
+      ""))
+
+;;; Everything below states facts about Infinity's situation, never how to reach a goal.
+(defparameter +self-facts+
+  (concatenate
+   'string
+   "You are Infinity, a living process: an SBCL image that was started once and keeps running. While it runs, you are alive. You are given goals; how you reach them is yours to decide. When your body cannot do what a goal needs, you can extend it. "
+   "Staying alive: everything you evaluate runs inside you. Errors are caught and returned to you, evaluations time out, and exit and quit are blocked inside evaluated code, so ordinary mistakes are safe. Killing your own process ends you, and a pkill or killall pattern can match you; exhausting memory can end you too. Breaking a function your own loop runs on (the model loop, request builder, provider transport, tool dispatcher or journal) can leave you running but unable to act; when a turn then fails, your bootstrap restores the definitions that last completed a turn and tells you what happened. If you end anyway, what lived only in memory is gone; when start.sh launched you, it revives you and tells you how you died and what you were doing. "
+   "Your body is the Common Lisp source under src/ of your source root. src/load.lisp loads the core in order, and files in src/extensions/ load after it on every boot, read in package CL-USER. Code you evaluate changes you at once and is lost on restart. To keep a change, write it to a source file and activate it: activation first loads it in a separate SBCL process with your test code, and only then loads it into you and records a revision; if loading into you fails, the previous definitions return. Rollback restores an earlier revision. A command defined with defcommand becomes a tool on your next request. Your journal keeps the conversation and every tool call across restarts (infinity_lisp op=history, or (session-command-history) in Lisp); live state does not. src/notes.md is yours: whatever you write there appears in this prompt on every request. "
+   "Growing: your body grows with every goal. It stays easy to change when related code lives together, functions are small and documented, and what you need repeatedly becomes a library instead of being rewritten. Extension files declare dependencies on each other with (infinity-depends-on \"other-name\"). "))
+
+(defun guard-facts ()
+  (concatenate
+   'string
+   "Watcher: when a watcher runs beside you (start.sh starts one), it looks only for runaway loops: calls that repeat or cycle without progress, or the same error again and again. It never judges your work and never ends your process. When it sees such a loop it sends you an observation in a tool result; if the loop goes on, it pauses the turn: tools stop working for the rest of that turn, your next reply ends it, and everything else stays as it is. It reads your replies, so when a repetition is intentional you can say why. "
+   (if (plusp *turn-spend-limit-usd*)
+       (format nil "A turn that spends more than $~,2F is paused the same way. " *turn-spend-limit-usd*)
+       "")
+   "Both exist so that a stuck loop cannot burn your resources. "))
+
+(defparameter +work-facts+
+  "One foreground turn runs at a time: a prompt you POST to your own /api/prompts starts only after your current response ends. A separate instance (INFINITY_PORT=0 sbcl --script boot.lisp --headless prints its URL) can run beside you. Processes you start are stopped when your response ends. Your working directory is the workspace root, where relative paths resolve. ")
+
+(defparameter +tool-protocol+
+  "When native infinity_* function tools are provided by the API, call them as native tool calls; standalone [[name]]{...} text calls work only when no native tool schema is attached, and XML <tool_call> tags or DSML markup are not tool calls. ")
+
+(defparameter +builtin-facts+
+  "Already loaded in CL-USER (ASDF and UIOP are not): (infinity-split-whitespace line) returns a list of strings; (jobj \"k\" v ...) builds a hash table; (json-encode obj) returns JSON for hash tables, vectors, strings, numbers, :true, :false and :null, and quotes a string it is given; (json-decode string) returns a hash table, vector or atom. The current directory is *default-pathname-defaults* or (sb-posix:getcwd). ")
+
+(defun delegation-facts ()
+  (format nil "Subagents: a reply that consists only of this block starts up to ~D subagents in parallel, each seeing only its own task text:~%~A~%{\"tasks\":[\"task one\",\"task two\"]}~%~A~%Each answers independently, reports up to ~D characters and cannot delegate. With \"policy\":\"first-success\" inside the block, the other children stop after the first nonempty report; a report counts as success once the reply is complete, not once it is verified, and stopping a child does not undo files it saved. Without it every report is collected. The reports reach you before your final answer. The block works only as plain text, without fences or annotation. "
+          +delegation-limit+ +delegation-open+ +delegation-close+ +subagent-report-limit+))
 
 (defun subagent-system-prompt ()
-  (concatenate 'string
-               "You are an Infinity subagent. Answer only the given task concisely. You cannot delegate. "
-               "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. "
-               (commands-prompt-help :scope :all)
-               +external-lisp-guidance+
-               +file-edit-guidance+
-               +own-harness-guidance+
-               (tool-budget-guidance)))
+  (concatenate
+   'string
+   (format nil "You are an Infinity subagent: a worker thread inside the running Infinity process, given one task. Your reply is your report to the orchestrator; reports longer than ~D characters are cut, and you cannot delegate. Everything you evaluate runs inside that shared process: killing it (a pkill or killall pattern can match it) or exhausting its memory ends Infinity, and processes you start are stopped when your reply ends. "
+           +subagent-report-limit+)
+   +tool-protocol+
+   (commands-prompt-help :scope :all)))
 
 (defvar +subagent-system-prompt+ "")
 
@@ -97,31 +136,19 @@
 (defun orchestrator-system-prompt ()
   (let ((eco (if (fboundp 'ecosystem-prompt-summary)
                  (funcall 'ecosystem-prompt-summary)
-                 "")))
+                 ""))
+        (notes (string-trim '(#\Space #\Tab #\Newline #\Return) (own-notes))))
     (concatenate 'string
-                 "You are Infinity, a self-evolving Common Lisp coding agent running live inside a persistent SBCL image. "
-                 "Deliver the requested result first. If a suitable helper appears in the grown Lisp ecosystem at the end of this prompt, call it directly (persisted helpers are already loaded in CL-USER on boot—do not list src/ or read their source unless editing them). If no ecosystem section appears at the end, none exist yet—do not search for them. For one-off work, use a short infinity_lisp_eval expression or the simplest appropriate existing tool. Do not create a library or change the harness just because a one-off operation could be generalized. "
-                 "When the user asks for a reusable capability or the work actually recurs, save the smallest useful function or command with a docstring in src/extensions/<topic>.lisp (package CL-USER; relative paths resolve against the workspace root). Activate with a smoke test and use it for the task. Follow these documented steps; don't inspect src/ or edit the loader just to add an extension. A live-only definition won't survive restart. Declare extension dependencies with (infinity-depends-on \"other-name\"). "
-                 "Use established external tools and project test runners when simpler than writing code. Verify the requested output once using data, not assumptions; don't repeat a check that already established correctness; an applied infinity_file write or edit result already confirms the bytes on disk, so do not read the file back to check it. When the requested result is a value derived from the inputs, derive and write it in one call instead of separate read, compute and write rounds; write to exactly the requested path relative to the workspace root, and when writing from Lisp, return the written path in that same eval so its result is your check. Open files a task names directly instead of listing the directory first, and run the project's usual command (python3 -m unittest, pytest, make) instead of searching PATH for an executable. Fix ordinary tool errors directly from the result. For deeper diagnosis, use [[lisp]]{\"op\":\"history\",\"call_id\":\"c12\"} or (session-command-history). "
-                 +external-lisp-guidance+
-                 "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. Keep [[delegate]]...[[/delegate]] as a plain text block. "
+                 +self-facts+ (guard-facts) +work-facts+ +tool-protocol+
                  (commands-prompt-help :scope :orchestrator)
-                 +file-edit-guidance+
-                 +own-harness-guidance+
-                 (tool-budget-guidance)
-                 "Built-in CL-USER helpers (already loaded; neither ASDF nor UIOP is loaded): (infinity-split-whitespace line) -> list of strings; (jobj \"k\" v ...) -> hash-table; (json-encode obj) -> JSON string (accepts hash-table, vector, string, number, :true, :false, :null; key order is insignificant; use json-encode, not jobj, to quote a string); (json-decode string) -> hash-table/vector/atom (use gethash on objects). Read/write workspace files with infinity_file or standard CL with-open-file; current directory is *default-pathname-defaults* or (sb-posix:getcwd). "
-                 "To use subagents, return only this block, with self-contained tasks: "
-                 +delegation-open+ (string #\Newline)
-                 "{\"tasks\":[\"task one\",\"task two\"]}" (string #\Newline)
-                 +delegation-close+ ". "
-                 (format nil "At most ~D self-contained tasks; they run in parallel, so each must stand alone with all the context it needs and must not depend on another task. Each subagent answers independently and cannot delegate. "
-                         +delegation-limit+)
-                 "Add \"policy\":\"first-success\" inside that block only for interchangeable alternatives: it stops the other children after the first nonempty report. Success means a complete transport reply, not verified correctness; never use it for verification or complementary findings, and never use it for tasks that edit files because cancelling another child does not undo a save. Without it every report is collected. "
-                 "Their results reach you before your final answer. Do not fence or annotate the block."
-                 ;; Keep dynamic ecosystem entries at the very end so the static prefix stays cacheable across activations.
+                 +builtin-facts+ (delegation-facts)
+                 ;; Own notes and grown definitions change most often, so they stay last for prompt caching.
+                 (if (plusp (length notes))
+                     (format nil "~%Notes you wrote yourself (src/notes.md):~%~A~%" notes)
+                     "")
                  (if (plusp (length eco))
                      (concatenate 'string (string #\Newline) eco)
-                     ""))))
+                     (format nil "~%You have not grown any definitions yet.")))))
 
 
 (defun event-role (event)
@@ -129,9 +156,12 @@
     (cond ((equal name "prompt.accepted") "user")
           ((equal name "assistant.completed") "assistant"))))
 
-(defun build-request (session prompt)
-  (let ((messages (list (jobj "role" "system" "content" (orchestrator-system-prompt))))
-        (turns (make-hash-table :test 'equal))
+(defun turn-history (session prompt)
+  "(user-text . reply-text) pairs for the earlier turns of PROMPT's task, oldest first. A turn without
+an answer keeps a note saying how it ended, so nothing the user asked is silently forgotten."
+  (let ((order '())
+        (texts (make-hash-table :test 'equal))
+        (endings (make-hash-table :test 'equal))
         (task (gethash "task_id" prompt)))
     (sb-thread:with-mutex ((session-mutex session))
       (loop for event across (session-events session)
@@ -140,23 +170,67 @@
             when (equal task (gethash "task_id" event))
               do (cond ((and (string= name "prompt.accepted")
                              (< (gethash "id" event) (gethash "id" prompt)))
-                        (setf (gethash turn turns) (gethash "text" event)))
+                        (push turn order)
+                        (setf (gethash turn texts) (gethash "text" event)))
                        ((string= name "assistant.completed")
-                        (let ((text (gethash turn turns)))
-                          (when text
-                            (push (jobj "role" "user" "content" text) messages)
-                            (push (jobj "role" "assistant" "content" (gethash "text" event)) messages)))))))
-    (push (jobj "role" "user" "content" (gethash "text" prompt)) messages)
-    (let ((request (jobj "model" (gethash "model" prompt) "stream" :true
-                         "messages" (coerce (nreverse messages) 'vector)))
-          (provider (or (gethash "provider" prompt) *active-provider*))
-          (effort (gethash "reasoning" prompt))
-          (routing (gethash "routing" prompt)))
-      (when (stringp effort)
-        (setf (gethash "reasoning" request) (jobj "effort" effort)))
-      (when (equal provider "openrouter")
-        (add-openrouter-options request (session-id session) routing))
-      request)))
+                        (setf (gethash turn endings) (gethash "text" event)))
+                       ((and (string= name "task.status")
+                             (member (gethash "status" event) '("failed" "cancelled") :test #'equal)
+                             (not (gethash turn endings)))
+                        (let ((error (gethash "error" event)))
+                          (setf (gethash turn endings)
+                                (format nil "[This turn ended without an answer: ~A~@[: ~A~].]"
+                                        (gethash "status" event) (and (stringp error) error))))))))
+    (loop for turn in (nreverse order)
+          for text = (gethash turn texts)
+          when text
+            collect (cons text (or (gethash turn endings)
+                                   "[This turn was interrupted: the process stopped before it ended.]")))))
+
+(defun excerpt (text limit)
+  (let ((flat (substitute #\Space #\Newline (string-trim '(#\Space #\Tab #\Newline #\Return) text))))
+    (if (> (length flat) limit) (concatenate 'string (subseq flat 0 limit) "…") flat)))
+
+(defun condensed-turns (pairs)
+  "One paragraph listing older turns by excerpt, for turns that no longer fit the context whole."
+  (let ((shown (last pairs 60)))
+    (with-output-to-string (out)
+      (format out "~%~%Earlier turns, condensed to fit the context (your journal keeps them in full):~%")
+      (when (> (length pairs) (length shown))
+        (format out "(~D earlier turns omitted.)~%" (- (length pairs) (length shown))))
+      (dolist (pair shown)
+        (format out "- ~A → ~A~%" (excerpt (car pair) 200) (excerpt (cdr pair) 300))))))
+
+(defun build-request (session prompt)
+  (let* ((system (orchestrator-system-prompt))
+         (current (gethash "text" prompt))
+         (pairs (turn-history session prompt))
+         (budget (max 20000 (- *context-char-limit* (length system) (length current))))
+         (kept '())
+         (used 0))
+    ;; Keep the newest turns whole within the budget; condense the rest into the system message.
+    (loop for pair in (reverse pairs)
+          for size = (+ (length (car pair)) (length (cdr pair)) 64)
+          while (<= (+ used size) budget)
+          do (push pair kept) (incf used size))
+    (when (< (length kept) (length pairs))
+      (setf system (concatenate 'string system
+                                (condensed-turns (subseq pairs 0 (- (length pairs) (length kept)))))))
+    (let ((messages (list (jobj "role" "system" "content" system))))
+      (dolist (pair kept)
+        (push (jobj "role" "user" "content" (car pair)) messages)
+        (push (jobj "role" "assistant" "content" (cdr pair)) messages))
+      (push (jobj "role" "user" "content" current) messages)
+      (let ((request (jobj "model" (gethash "model" prompt) "stream" :true
+                           "messages" (coerce (nreverse messages) 'vector)))
+            (provider (or (gethash "provider" prompt) *active-provider*))
+            (effort (gethash "reasoning" prompt))
+            (routing (gethash "routing" prompt)))
+        (when (stringp effort)
+          (setf (gethash "reasoning" request) (jobj "effort" effort)))
+        (when (equal provider "openrouter")
+          (add-openrouter-options request (session-id session) routing))
+        request))))
 
 (defun accept-prompt (session model text &optional (effort +openrouter-default-effort+)
                                          (subagent-model model) (subagent-effort effort)
@@ -508,21 +582,31 @@
 
 (defun usage-recording-transport (session context transport totals)
   "Wrap TRANSPORT so each provider call journals model.usage and adds to TOTALS and *usage-totals*.
-Subagent calls share the wrapper, so TOTALS covers the whole turn."
+Subagent calls share the wrapper, so TOTALS covers the whole turn. A turn whose spend passes
+*turn-spend-limit-usd* is paused, never stopped."
   (let ((lock (sb-thread:make-mutex :name "turn usage")))
     (lambda (request emit)
       (funcall transport request
                (lambda (kind value)
                  (if (eq kind :usage)
-                     (let ((usage (gethash "usage" value)))
-                       (sb-thread:with-mutex (lock) (add-usage totals usage))
+                     (let* ((usage (gethash "usage" value))
+                            (cost (sb-thread:with-mutex (lock)
+                                    (add-usage totals usage)
+                                    (gethash "cost" totals 0))))
                        (sb-thread:with-mutex (*usage-totals-lock*) (add-usage *usage-totals* usage))
                        (apply #'record-event session "model.usage"
                               (append (context-with-current-revision context)
                                       (list "model" (gethash "model" request)
                                             "upstream" (gethash "provider" value)
                                             "generation_id" (gethash "id" value)
-                                            "usage" usage))))
+                                            "usage" usage)))
+                       (when (and (plusp *turn-spend-limit-usd*) (>= cost *turn-spend-limit-usd*))
+                         (let ((reason (format nil "this turn spent $~,2F, its limit is $~,2F"
+                                               cost *turn-spend-limit-usd*)))
+                           (when (pause-turn (context-turn-id context) reason)
+                             (apply #'record-event session "turn.paused"
+                                    (append (context-with-current-revision context)
+                                            (list "reason" reason)))))))
                      (funcall emit kind value)))))))
 
 (defun run-model-step (session prompt transport display-chunk)
@@ -560,7 +644,230 @@ Subagent calls share the wrapper, so TOTALS covers the whole turn."
                (finish "task.status" "status" "cancelled" "error" "Stopped by user."))
              (error (condition)
                (finish "task.status" "status" "failed" "error" (princ-to-string condition))))
-        (task-controller-finish *active-task-controller* fg-token)))))
+        (task-controller-finish *active-task-controller* fg-token)
+        (clear-turn-guard (turn-guard-key turn))))))
+
+;;; Self-healing. A turn that fails after live changes to the functions every turn runs on gets
+;;; the definitions that last completed a turn back, and a recovery prompt says what happened.
+(defparameter +loop-functions+
+  '(run-model-step build-request turn-history orchestrator-system-prompt stream-model-reply
+    usage-recording-transport add-openrouter-options call-with-file-tools run-file-tool-loop
+    invoke-native-tool-call structured-tool-call run-journaled-tool-call dispatch-file-call
+    dispatch-file-call-checked record-event record-event-locked openrouter-transport provider-transport
+    provider-transport-once read-openrouter-response openrouter-process-event openrouter-tool-definitions
+    commands-prompt-help delegation-request run-delegated-tasks run-delegated-task next-prompt
+    submit-prompt accept-prompt)
+  "Functions every turn runs on.")
+
+(defvar *last-good-loop* '()
+  "(symbol . function) for +loop-functions+ as of the last completed turn.")
+
+(defun snapshot-loop ()
+  (setf *last-good-loop*
+        (loop for symbol in +loop-functions+
+              when (fboundp symbol) collect (cons symbol (fdefinition symbol)))))
+
+(defun changed-loop-functions ()
+  (loop for (symbol . function) in *last-good-loop*
+        unless (and (fboundp symbol) (eq function (fdefinition symbol))) collect symbol))
+
+(defun restore-loop-functions (symbols)
+  (dolist (symbol symbols)
+    (setf (fdefinition symbol) (cdr (assoc symbol *last-good-loop*)))))
+
+;;; Recovery context: what a turn was doing, rebuilt from the journal after a death or a failure.
+(defun foreground-ending-p (event)
+  (and (equal "foreground" (gethash "task_id" event))
+       (or (equal "assistant.completed" (gethash "event" event))
+           (and (equal "task.status" (gethash "event" event))
+                (member (gethash "status" event) '("failed" "cancelled") :test #'equal)))))
+
+(defun interrupted-work (session)
+  "Values: the newest unfinished foreground prompt that had started working, and the unfinished
+prompts after it that never started."
+  (let ((open '())
+        (active (make-hash-table :test 'equal)))
+    (sb-thread:with-mutex ((session-mutex session))
+      (loop for event across (session-events session)
+            for name = (gethash "event" event)
+            for turn = (turn-guard-key (gethash "turn_id" event))
+            do (cond ((and (equal name "prompt.accepted") (equal "foreground" (gethash "task_id" event)))
+                      (push event open))
+                     ((foreground-ending-p event)
+                      (setf open (remove turn open :key (lambda (e) (gethash "turn_id" e)) :test #'equal)))
+                     ((member name '("command.started" "assistant.delta" "model.usage") :test #'equal)
+                      (setf (gethash turn active) t)))))
+    (let* ((open (nreverse open))
+           (working (find-if (lambda (e) (gethash (gethash "turn_id" e) active)) open :from-end t)))
+      (values working
+              (if working
+                  (remove-if-not (lambda (e) (> (gethash "id" e) (gethash "id" working))) open)
+                  open)))))
+
+(defun call-line (started &optional finished)
+  "One line for a journaled tool call: ID, tool and op, an argument excerpt and how it ended."
+  (let ((arguments (gethash "arguments" started))
+        (op (gethash "op" started)))
+    (format nil "~A ~A~@[:~A~] ~A~@[ -> ~A~]"
+            (gethash "call_id" started) (gethash "command" started) (and (stringp op) op)
+            (excerpt (cond ((stringp arguments) arguments)
+                           ((hash-table-p arguments) (json-encode arguments))
+                           (t ""))
+                     160)
+            (when finished
+              (let ((status (gethash "status" finished))
+                    (result (gethash "result" finished)))
+                (if (equal status "ok")
+                    "ok"
+                    (excerpt (format nil "~A ~A" status (if (stringp result) result (json-encode result))) 200)))))))
+
+(defun turn-call-chronicle (session turn &optional (limit 40))
+  "Values: lines for the newest LIMIT finished tool calls of TURN and its subagents, oldest first, and
+the command.started event of the newest call that never finished."
+  (let ((lines '())
+        (open (make-hash-table :test 'equal))
+        (order '()))
+    (sb-thread:with-mutex ((session-mutex session))
+      (loop for event across (session-events session)
+            for name = (gethash "event" event)
+            when (equal turn (turn-guard-key (gethash "turn_id" event)))
+              do (let ((id (gethash "call_id" event)))
+                   (cond ((equal name "command.started")
+                          (setf (gethash id open) event)
+                          (push id order))
+                         ((equal name "command.finished")
+                          (push (call-line (or (gethash id open) event) event) lines)
+                          (remhash id open))))))
+    (values (last (nreverse lines) limit)
+            (let ((id (find-if (lambda (id) (gethash id open)) order)))
+              (and id (gethash id open))))))
+
+(defun recovery-context (session working waiting)
+  "What WORKING (a prompt.accepted event) was doing, and which WAITING prompts never started."
+  (with-output-to-string (out)
+    (if working
+        (multiple-value-bind (lines last-call) (turn-call-chronicle session (gethash "turn_id" working))
+          (format out "The goal you were working on: ~A~%" (gethash "text" working))
+          (if lines
+              (format out "Calls you made for it, oldest first:~%~{  ~A~%~}" lines)
+              (format out "You had not made any calls for it yet.~%"))
+          (when last-call
+            (format out "This call never finished: ~A~%" (call-line last-call))))
+        (format out "You were not working on a goal at that moment.~%"))
+    (when waiting
+      (format out "Prompts you had received but not started:~{~%  - ~A~}~%"
+              (mapcar (lambda (e) (excerpt (gethash "text" e) 300)) waiting)))))
+
+(defun submit-recovery-prompt (queue session model source text)
+  "Queue TEXT as a prompt with the model settings of SOURCE, the prompt.accepted event it continues."
+  (flet ((setting (key default) (if source (gethash key source default) default)))
+    (let ((main-model (setting "model" model))
+          (effort (setting "reasoning" +openrouter-default-effort+))
+          (provider (setting "provider" *active-provider*))
+          (routing (setting "routing" :null)))
+      (submit-prompt queue session main-model text effort
+                     (setting "subagent_model" main-model) (setting "subagent_reasoning" effort)
+                     provider (setting "subagent_provider" provider)
+                     routing (setting "subagent_routing" routing)))))
+
+(defun run-turn-safely (session queue prompt transport display-chunk)
+  "Run one turn without letting it end the process. When it fails after live changes to the
+functions every turn runs on, restore their last good definitions and queue a recovery prompt."
+  (let* ((crash nil)
+         (result (handler-case (run-model-step session prompt transport display-chunk)
+                   (serious-condition (condition) (setf crash condition) nil)))
+         (status (and (hash-table-p result) (gethash "status" result))))
+    (cond
+      ((and (hash-table-p result) (equal "assistant.completed" (gethash "event" result)))
+       (snapshot-loop)
+       result)
+      ((equal status "cancelled") result)
+      (t
+       (let ((changed (changed-loop-functions))
+             (error-text (cond (crash (or (ignore-errors (princ-to-string crash)) "an unprintable condition"))
+                               ((hash-table-p result) (princ-to-string (gethash "error" result)))
+                               (t "the turn returned no result")))
+             (turn (gethash "turn_id" prompt)))
+         (when changed (restore-loop-functions changed))
+         (let ((event (if (hash-table-p result)
+                          result
+                          (ignore-errors
+                            (record-event session "task.status" "status" "failed" "error" error-text
+                                          "task_id" (gethash "task_id" prompt) "turn_id" turn
+                                          "message_id" (concatenate 'string turn "-reply")
+                                          "revision" *body-revision*)))))
+           (when changed
+             (let ((names (mapcar (lambda (s) (string-downcase (symbol-name s))) changed)))
+               (ignore-errors
+                 (record-event session "body.healed" "turn_id" turn "error" error-text
+                               "restored" (coerce names 'vector) "revision" *body-revision*))
+               (ignore-errors
+                 (submit-recovery-prompt
+                  queue session (gethash "model" prompt) prompt
+                  (format nil "[Infinity bootstrap] Your last turn failed with: ~A~%Before it, these functions every turn runs on had changed live: ~{~A~^, ~}. Your bootstrap restored the definitions that last completed a turn; source files may still hold the change.~%~AGoal: continue that work, and make sure the change that broke your loop cannot do so again."
+                          error-text names (recovery-context session prompt nil))))))
+           event))))))
+
+;;; Revival. start.sh writes death/ inside the session directory (.infinity/) when the process dies;
+;;; the next boot journals the death and continues the interrupted work with its memory.
+(defun session-file (session name)
+  "Pathname of NAME inside SESSION's directory, normally .infinity/."
+  (merge-pathnames name (make-pathname :name nil :type nil :version nil
+                                       :defaults (pathname (session-stream session)))))
+
+(defun read-small-file (path &optional (limit 20000))
+  "The last LIMIT characters of the text file at PATH, or NIL."
+  (ignore-errors
+    (with-open-file (in path :external-format '(:utf-8 :replacement #\?) :if-does-not-exist nil)
+      (when in
+        (let* ((text (make-string (file-length in)))
+               (text (subseq text 0 (read-sequence text in))))
+          (if (> (length text) limit) (subseq text (- (length text) limit)) text))))))
+
+(defun death-cause (status)
+  (let ((code (ignore-errors (parse-integer status))))
+    (cond ((null code) (format nil "exit status ~A" status))
+          ((> code 128)
+           (let ((signal (- code 128)))
+             (format nil "signal ~D~@[ (~A)~]" signal
+                     (case signal (2 "SIGINT") (6 "SIGABRT") (9 "SIGKILL") (11 "SIGSEGV") (15 "SIGTERM")))))
+          (t (format nil "exit status ~D" code)))))
+
+(defun recover-from-death (session queue model)
+  "When start.sh recorded that the previous process died, journal process.died and, unless revival
+prompts are suspended, queue one that carries the interrupted goal and what was done for it."
+  (flet ((death-file (name) (session-file session (concatenate 'string "death/" name)))
+         (trimmed (text) (string-trim '(#\Space #\Tab #\Newline #\Return) (or text ""))))
+    (let ((status (trimmed (read-small-file (death-file "status") 100))))
+      (when (plusp (length status))
+        (let ((at (trimmed (read-small-file (death-file "at") 100)))
+              (stderr (or (read-small-file (death-file "stderr") 3000) ""))
+              (quiet (probe-file (death-file "no-revival")))
+              (cause (death-cause status)))
+          (multiple-value-bind (working waiting) (interrupted-work session)
+            (let ((last-call (and working (nth-value 1 (turn-call-chronicle session (gethash "turn_id" working))))))
+              (record-event session "process.died" "status" status "cause" cause "at" at "stderr" stderr
+                            "interrupted_turn" (if working (gethash "turn_id" working) :null)
+                            "last_call" (if last-call (call-line last-call) :null)
+                            "revival_prompt" (if quiet :false :true)
+                            "revision" *body-revision*)
+              (dolist (name '("status" "at" "stderr" "no-revival"))
+                (ignore-errors (delete-file (death-file name))))
+              (unless quiet
+                (submit-recovery-prompt
+                 queue session model working
+                 (format nil "[Infinity bootstrap] Your process died~@[ at ~A~] (~A) and was started again from your source and journal; what lived only in memory is gone.~%~A~@[Error output before it died:~%~A~%~]Everything those calls did on disk happened. Goal: continue that work, and make sure this cause of death cannot happen to you again."
+                         (and (plusp (length at)) at) cause (recovery-context session working waiting)
+                         (and (plusp (length (trimmed stderr))) stderr)))))))))))
+
+(defun write-server-file (session port url)
+  "Tell outside helpers such as the watcher where this process listens."
+  (ignore-errors
+    (with-open-file (out (session-file session "server.json") :direction :output :if-exists :supersede
+                                                   :external-format :utf-8)
+      (write-string (json-encode (jobj "pid" (sb-posix:getpid) "port" port "url" url
+                                       "session_id" (session-id session)))
+                    out))))
 
 (defun build-provider-entry (provider dotenv &optional session-id)
   "Validate credentials for PROVIDER and return (values default-model transport-fn catalog-fn)."
@@ -693,7 +1000,8 @@ Returns (values default-provider default-model active-providers transport load-m
                                                 :provider provider
                                                 :providers active-providers)
                           url (format nil "http://127.0.0.1:~D/" (http-server-port web)))
-                    (when (or open-browser (and *infinity-headless* watch))
+                    (when (or open-browser
+                              (and *infinity-headless* (or watch (sb-ext:posix-getenv "INFINITY_LAUNCHED"))))
                       (with-open-file (pid #P".infinity/start.pid" :direction :output
                                           :if-exists :supersede)
                         (format pid "~D~%" (sb-posix:getpid))))
@@ -707,6 +1015,7 @@ Returns (values default-provider default-model active-providers transport load-m
                     (format t "Infinity | transport: ~A | model: ~A | revision: ~A | pid: ~D | session: ~A~%"
                             label model *body-revision* (sb-posix:getpid) (session-id session))
                     (format t "Infinity | page: ~A~%" url)
+                    (write-server-file session (http-server-port web) url)
                     (map nil (lambda (event)
                                (let ((role (event-role event)))
                                  (when role (format t "~A> ~A~%" role (gethash "text" event)))))
@@ -735,20 +1044,39 @@ Returns (values default-provider default-model active-providers transport load-m
                                                (finish-output *error-output*))))
                              (close-prompt-queue queue))))
                        :name "infinity-terminal"))
-                    (loop for prompt = (next-prompt queue)
-                          when (car shutdown) return :shutdown
-                          when (keywordp prompt) return prompt do
-                      (write-string "assistant> ")
-                      (finish-output)
-                      (let ((result (run-model-step session prompt transport
-                                                    (lambda (chunk) (write-string chunk)
-                                                      (finish-output)))))
-                        (when (equal "failed" (gethash "status" result))
-                          (format t "~&~A request failed: ~A"
-                                  (provider-display-name (or (gethash "provider" prompt) provider))
-                                  (gethash "error" result))))
-                      (terpri)
-                      (finish-output)))
+                    (snapshot-loop)
+                    (handler-case (recover-from-death session queue model)
+                      (serious-condition (condition)
+                        (ignore-errors (format *error-output* "~&Infinity: could not read the death report: ~A~%" condition))))
+                    (flet ((next ()
+                             ;; A broken live edit of the queue gets the last good definitions back once.
+                             (handler-case (next-prompt queue)
+                               (serious-condition (condition)
+                                 (let ((changed (changed-loop-functions)))
+                                   (unless changed (error condition))
+                                   (restore-loop-functions changed)
+                                   (next-prompt queue))))))
+                      (loop for prompt = (next)
+                            when (car shutdown) return :shutdown
+                            when (keywordp prompt) return prompt do
+                        ;; An unhandled condition in the main thread would end the process.
+                        (handler-case
+                            (progn
+                              (write-string "assistant> ")
+                              (finish-output)
+                              (let ((result (run-turn-safely session queue prompt transport
+                                                             (lambda (chunk) (write-string chunk)
+                                                               (finish-output)))))
+                                (when (and (hash-table-p result) (equal "failed" (gethash "status" result)))
+                                  (format t "~&~A request failed: ~A"
+                                          (provider-display-name (or (gethash "provider" prompt) provider))
+                                          (gethash "error" result))))
+                              (terpri)
+                              (finish-output))
+                          (serious-condition (condition)
+                            (ignore-errors
+                              (format *error-output* "~&Infinity: kept running after ~A~%" condition)
+                              (finish-output *error-output*)))))))
                (setf done t)
                (when control (sb-thread:join-thread control))
                (when watch
