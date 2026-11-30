@@ -1,6 +1,20 @@
 # Infinity
 
-Infinity is a coding agent whose running Common Lisp program can rewrite itself. Its editor, command dispatcher, model-request builder, and agent loop are part of the editable program. A native desktop client and the browser viewer can both connect to the same harness.
+Infinity is not one more coding harness with a feature list. It is a minimal living core: started once inside a persistent SBCL image and meant never to be switched off, it receives goals and grows whatever its body lacks to reach them. Its editor, command dispatcher, model-request builder and agent loop are part of the editable program. A native desktop client and the browser viewer can both connect to the same harness.
+
+## Core idea
+
+Most harnesses gain abilities when their authors ship them. Infinity reverses that. We write the smallest correct bootstrap, give it a goal and never say how to reach it. Asked which ports are open, a body that can only evaluate code and read, write and delete files has to give itself a way to run programs, keep it and reuse it for the next goal. After enough goals the harness has grown large because each task forced it to, not because anyone planned the features.
+
+Every decision in this repository follows from that:
+
+1. **Goals, never methods.** Tasks and prompts state the desired result. Nothing tells Infinity which language, tool or approach to use, not even as a hint.
+2. **Facts instead of advice.** Its prompt describes its situation truthfully: it runs inside a persistent SBCL image; its body is the code under `src/`; code it evaluates takes effect at once but is lost on restart unless written to source and activated; a restart ends the running process, while the journal survives.
+3. **We build the bootstrap; Infinity builds the rest.** People and outside agents write only the minimal core: the primitives (evaluate code; read, write and delete files), the model loop, and what keeps the process alive and repairable: validation before activation, rollback, recovery boot, timeouts, cancellation and the journal. Every other capability should come from Infinity growing itself in response to goals.
+4. **Correct and unkillable first.** An error in evaluated code, a failed activation or a broken edit must never stop the process or leave it unable to repair itself. Bootstrap defects are the one kind of work that belongs outside Infinity.
+5. **Measure from outside, change from inside.** Benchmarks, graders and baselines are its environment, not its body. They may be improved from outside; the body improves itself against them.
+
+Before changing anything, ask whether it fixes the bootstrap: a crash, an unrecoverable state, or an inability to repair or extend itself. If it instead adds a capability or tells Infinity how to work, give Infinity a goal that needs it and let it make the change. Parts of the current code predate this rule; [priority 8 in the bootstrap guide](BOOTSTRAP.md#improvement-priorities) lists them.
 
 ## First milestone
 
