@@ -244,10 +244,9 @@ def improves(candidate, baseline):
 
 
 def rank_key(meta):
-    score, baseline = meta["score"], meta["baseline"]
-    return (baseline["solved"] - score["solved"],
-            score["usd"] / baseline["usd"] if baseline["usd"] else 1,
-            score["seconds"] / baseline["seconds"] if baseline["seconds"] else 1)
+    # Challengers of one generation share fixtures; ratios against separate, noisy incumbent runs mislead.
+    score = meta["score"]
+    return -score["solved"], score["usd"], score["seconds"]
 
 
 def snapshot_base(target):

@@ -69,6 +69,15 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different grading settings"):
             lab.load_champion(self.seed)
 
+    def test_qualifying_challengers_are_ranked_on_their_own_shared_fixture_results(self):
+        self.archive("g1-a", 1, "cheaper")
+        self.archive("g1-b", 1, "dearer, but its incumbent run was dearer still")
+        self.lab.generation = 1
+        with patch("lab.compare_genomes", side_effect=[(score(2, .01), score(3, .02)),
+                                                      (score(2, .04), score(3, .03))]):
+            self.lab.measure_generation()
+        self.assertEqual(self.lab.champion["id"], "g1-a")
+
     def test_restart_grades_the_archived_cohort_before_growing_again(self):
         lab = self.lab
         winner = self.archive("g1-a", 1, "would qualify")
