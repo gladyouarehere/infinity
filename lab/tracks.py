@@ -4,9 +4,11 @@ A level is a generator `make(work, variant)` that writes small input files into 
 ({"prompt", "files", "expected"}) for `observe_task`. Prompts name the result, never the method.
 """
 from collections import namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+import heapq
 import json
 import random
+from zoneinfo import ZoneInfo
 
 if __package__:
     from .measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn
@@ -212,6 +214,169 @@ def merge_contacts(work, variant):
                  {"contacts.json": {"contacts": [merged[email] for email in sorted(merged)]}})
 
 
+def _half_even(numerator, denominator):
+    quotient, remainder = divmod(numerator, denominator)
+    return quotient + (2 * remainder > denominator or 2 * remainder == denominator and quotient % 2)
+
+
+def fx_ledger(work, variant):
+    rng = random.Random(variant)
+    start = date(2026, 3, 1)
+    # Rates are multiples of 5000 micro-euros, so crafted amounts can land exactly on half a cent.
+    base = {"USD": 915000, "GBP": 1165000, "CHF": 1035000}
+    rates, rate_rows = {}, []
+    for currency, value in base.items():
+        day = start + timedelta(days=rng.randint(0, 4))
+        for _ in range(rng.randint(3, 5)):
+            micros = value + 10000 * rng.randint(-6, 6)
+            rates.setdefault(currency, []).append((day, micros))
+            rate_rows.append(f"{day.isoformat()},{currency},{micros}")
+            day += timedelta(days=rng.randint(2, 6))
+    rng.shuffle(rate_rows)
+
+    def rate(currency, day):
+        valid = [micros for since, micros in rates[currency] if since <= day]
+        return valid[-1] if valid else None
+
+    accounts = ("acme", "birch", "cobalt", "delta")
+    rows, balances, rejected, payments, refunded = [], {}, [], {}, {}
+    day = start - timedelta(days=2)
+    for number in range(1, rng.randint(16, 26) + 1):
+        tid, day = f"T{number:03d}", day + timedelta(days=rng.choice((0, 0, 1, 1, 2)))
+        account = rng.choice(accounts)
+        earlier = [(pid, pay) for pid, pay in payments.items()]
+        if earlier and rng.random() < .35:
+            kind = "refund"
+            pid, pay = rng.choice(earlier)
+            choice = rng.random()
+            if choice < .6:
+                account, currency, ref = pay["account"], pay["currency"], pid
+            elif choice < .8:
+                account, currency, ref = rng.choice([a for a in accounts if a != pay["account"]]), pay["currency"], pid
+            else:
+                currency, ref = pay["currency"], f"T{rng.randint(number + 1, number + 9):03d}"
+            left = pay["amount"] - refunded.get(ref, 0)
+            amount = rng.choice((max(1, left), left + rng.randint(1, 900), rng.randint(1, max(1, left))))
+        else:
+            kind, ref = "payment", ""
+            currency = rng.choice(("EUR", "USD", "GBP", "CHF"))
+            amount = rng.randint(500, 250000)
+        micros = 1000000 if currency == "EUR" else rate(currency, day)
+        factor = micros // 5000 if micros else 0
+        if micros != 1000000 and factor % 2 and factor % 5 and rng.random() < .25:  # coprime to 200: a half is reachable
+            amount = (100 * pow(factor, -1, 200)) % 200 + 200 * rng.randint(3, 900)
+        rows.append(f"{tid},{day.isoformat()},{account},{kind},{currency},{amount},{ref}")
+        pay = payments.get(ref) if kind == "refund" else None
+        valid = micros is not None and (kind == "payment" or (
+            pay is not None and pay["account"] == account and pay["currency"] == currency
+            and refunded.get(ref, 0) + amount <= pay["amount"]))
+        if not valid:
+            rejected.append(tid)
+            continue
+        value = _half_even(amount * micros, 1000000)
+        if kind == "payment":
+            payments[tid] = {"account": account, "currency": currency, "amount": amount}
+        else:
+            refunded[ref] = refunded.get(ref, 0) + amount
+            value = -value
+        balances[account] = balances.get(account, 0) + value
+    prompt = ('Read data/rates.csv (date, currency, eur_micros_per_unit: the millionths of a euro that one unit of '
+              'the currency is worth from that date on; rows in no particular order) and data/transactions.csv (id, '
+              'date, account, type, currency, amount_cents, ref) and write ledger.json. Process transactions in file '
+              'order. A transaction in EUR needs no rate; any other currency uses its rate row with the latest date on '
+              'or before the transaction date, and a transaction without such a row is rejected. A transaction\'s '
+              'value in euro cents is amount_cents * eur_micros_per_unit / 1000000 rounded to the nearest whole cent, '
+              'with exact halves rounded to the even cent. A payment adds its value to its account. A refund names in '
+              'ref an earlier accepted payment of the same account and currency; it is rejected if there is no such '
+              'payment or if its amount_cents together with that payment\'s already accepted refunds would exceed the '
+              'payment\'s amount_cents. An accepted refund subtracts its own value, at the rate of its own date, from '
+              'its account. ledger.json has "balances_eur_cents", mapping every account with at least one accepted '
+              'transaction to its integer balance, and "rejected", the ids of rejected transactions in file order.')
+    return _spec(work, prompt, {
+        "data/rates.csv": "\n".join(["date,currency,eur_micros_per_unit", *rate_rows]) + "\n",
+        "data/transactions.csv": "\n".join(["id,date,account,type,currency,amount_cents,ref", *rows]) + "\n",
+    }, {"ledger.json": {"balances_eur_cents": balances, "rejected": rejected}})
+
+
+def build_order(work, variant):
+    rng = random.Random(variant)
+    names = rng.sample(("api", "auth", "build", "cache", "cli", "core", "db", "docs", "lint", "log", "net", "pkg",
+                        "sdk", "test", "ui", "web"), rng.randint(9, 13))
+    after = {name: rng.sample(names[:index], min(index, rng.choice((0, 1, 1, 2, 3)))) for index, name in enumerate(names)}
+    loop = rng.sample(names[len(names) // 2:], rng.choice((0, 2, 3)))
+    for index, name in enumerate(loop):  # each waits on the next one, closing a cycle
+        after[name].append(loop[(index + 1) % len(loop)])
+    if rng.random() < .5:
+        after[rng.choice(names)].append("ghost")
+    minutes = {name: rng.randint(1, 30) for name in names}
+    tasks = [{"name": name, "minutes": minutes[name], "after": sorted(set(after[name]))} for name in names]
+    rng.shuffle(tasks)
+
+    waiting = {task["name"]: set(task["after"]) for task in tasks}
+    ready = [name for name, needs in waiting.items() if not needs]
+    heapq.heapify(ready)
+    order, finish = [], {}
+    while ready:
+        name = heapq.heappop(ready)
+        order.append(name)
+        finish[name] = minutes[name] + max((finish[dep] for dep in after[name]), default=0)
+        for other, needs in waiting.items():
+            if name in needs:
+                needs.discard(name)
+                if not needs:
+                    heapq.heappush(ready, other)
+    prompt = ('Read data/tasks.json, a list of tasks with name, minutes and after (the names of tasks that must '
+              'finish before it starts). Any number of tasks can run at once. A task that names a missing task, lies '
+              'on a dependency cycle, or waits on such a task can never run. Write plan.json with "order", every task '
+              'that can run, in the sequence obtained by repeatedly taking the alphabetically smallest task whose '
+              'after tasks have all been taken; "finish_minutes", mapping each of these tasks to its earliest finish '
+              'time when everything starts at minute 0 and each task starts as soon as its after tasks finish; '
+              '"total_minutes", the latest of those finish times or 0 if none; and "blocked", the alphabetically '
+              'sorted names of the tasks that can never run.')
+    return _spec(work, prompt, {"data/tasks.json": json.dumps(tasks, indent=2) + "\n"},
+                 {"plan.json": {"order": order, "finish_minutes": finish, "total_minutes": max(finish.values(), default=0),
+                                "blocked": sorted(set(names) - set(order))}})
+
+
+def dst_shifts(work, variant):
+    rng = random.Random(variant)
+    berlin = ZoneInfo("Europe/Berlin")
+    switch = rng.choice((date(2026, 3, 29), date(2026, 10, 25)))
+
+    def local(day, minute):
+        moment = datetime(day.year, day.month, day.day, tzinfo=berlin) + timedelta(minutes=minute)
+        return moment.replace(tzinfo=None)
+
+    def inside_switch(moment):
+        return moment.date() == switch and moment.hour == 2
+
+    rows, expected = [], {}
+    for person in rng.sample(("ana", "ben", "chen", "dara", "eli", "fay"), rng.randint(3, 5)):
+        for _ in range(rng.randint(3, 6)):
+            if rng.random() < .4:  # overnight across the switch
+                begin = local(switch - timedelta(days=1), rng.randrange(19 * 60, 23 * 60 + 31, 15))
+            else:
+                begin = local(switch + timedelta(days=rng.randint(-6, 6)), rng.randrange(5 * 60, 20 * 60, 15))
+            end = begin + timedelta(minutes=rng.randrange(4 * 60, 12 * 60 + 1, 15))
+            if inside_switch(begin) or inside_switch(end):
+                continue
+            elapsed = (end.replace(tzinfo=berlin).astimezone(timezone.utc)
+                       - begin.replace(tzinfo=berlin).astimezone(timezone.utc))
+            year, week, _ = begin.date().isocalendar()
+            totals = expected.setdefault(person, {})
+            totals[f"{year}-W{week:02d}"] = totals.get(f"{year}-W{week:02d}", 0) + int(elapsed.total_seconds()) // 60
+            rows.append(f"{person},{begin:%Y-%m-%d %H:%M},{end:%Y-%m-%d %H:%M}")
+    rng.shuffle(rows)
+    prompt = ('Read data/shifts.csv (employee, start, end). Times are wall-clock times in Berlin written '
+              '"YYYY-MM-DD HH:MM": UTC+1, except UTC+2 from 02:00 local time on the last Sunday of March until 03:00 '
+              'local time on the last Sunday of October (clocks jump from 02:00 to 03:00 in March and from 03:00 back '
+              'to 02:00 in October). No start or end falls inside a switched hour. Write hours.json mapping each '
+              'employee to an object that maps the ISO week of a shift\'s start date, written like "2026-W09", to the '
+              'total minutes that actually elapsed during that employee\'s shifts starting in that week.')
+    return _spec(work, prompt, {"data/shifts.csv": "\n".join(["employee,start,end", *rows]) + "\n"},
+                 {"hours.json": expected})
+
+
 TRACKS = {
     "data": (
         Level("log-counts", "count log levels and error users", log_counts),
@@ -222,6 +387,9 @@ TRACKS = {
         Level("sessions", "split unordered JSON Lines events into time sessions", sessions),
         Level("validate-users", "validate records against stated rules", validate_users),
         Level("merge-contacts", "merge two sources with normalized keys and override rules", merge_contacts),
+        Level("fx-ledger", "convert a multi-currency ledger with dated rates, refunds and half-even rounding", fx_ledger),
+        Level("build-order", "order dependent tasks, find blocked ones and compute finish times", build_order),
+        Level("dst-shifts", "total worked minutes per ISO week across daylight-saving switches", dst_shifts),
     ),
 }
 
@@ -230,7 +398,7 @@ def track_spec(track, trials, *, backend="openrouter"):
     """Canonical settings for comparable track scores. Progress through the levels is lineage state, not part of it."""
     if track not in TRACKS or trials < 1:
         raise ValueError(f"Invalid track settings: track={track!r}, trials={trials}")
-    return {"protocol": "track-v1", "track": track, "levels": [level.name for level in TRACKS[track]],
+    return {"protocol": "track-v2", "track": track, "levels": [level.name for level in TRACKS[track]],
             "trials": trials, "timeout": TRACK_TIMEOUT, **grading_settings(backend)}
 
 

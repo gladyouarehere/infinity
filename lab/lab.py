@@ -34,9 +34,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
-from codex_relay import CodexQuotaError, CodexRelayError, codex_socket
+from codex_relay import CodexQuotaError, CodexRelayError, codex_socket, quota_reset
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
-from measurement import compare_genomes, csv_fixture, measurement_spec, seed_growth_goal, suite_cases
+from measurement import compare_genomes, csv_fixture, measurement_spec, meets, seed_growth_goal, suite_cases
 from track_measure import measure_track
 from tracks import TRACKS, track_spec, track_stages
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
@@ -50,6 +50,9 @@ CONTAINER_PORT = 9000
 NOT_INHERITED = ("evaluation", "lab", "watcher")  # the grader and the lab stay out of the organisms' world
 QUOTA_TEXT = re.compile(r"usage limit|rate limit|limit reached|hit your limit|out of (extra )?usage", re.I)
 QUOTA_FALLBACK_SECONDS = 900
+MAX_QUOTA_WAIT_MINUTES = 300  # sleep through the short subscription window; a longer one belongs to the user too
+TRACK_TRIALS = 5              # inputs of the current level; failures end a check early, so passing is the costly case
+REGRESSION_TRIALS = 2         # inputs of each mastered level; one must pass, the second only runs after a failure
 INHERITANCE_FACT = "In this lab your children inherit only your src/ tree. They start with a fresh workspace and journal."
 
 
@@ -358,6 +361,7 @@ class Lab:
         self.claude_bin = None
         self.organisms = []
         self.generation = 0
+        self.bred = 0  # generations grown by this process, across waits for the subscription
         self.phase = "starting"
         self.grown_seconds = 0.0
         self.blocked_until = None
@@ -431,13 +435,20 @@ class Lab:
             self.champion = meta
 
     def case_plan(self, level=None):
-        """[task, trials] to grade: the whole suite, or in a track LEVEL plus one trial of each mastered level."""
+        """[task, trials] to grade: the whole suite, or in a track LEVEL plus spares for each mastered level."""
         if self.track:
-            return [[level.name, self.args.trials]] + [[name, 1] for name in self.track_state["mastered"]]
+            return [[level.name, self.args.trials]] + [[name, REGRESSION_TRIALS] for name in self.track_state["mastered"]]
         return [[task, count] for task, count, _ in
                 suite_cases(self.levels, self.args.trials, self.measurement.get("csv_holdout", False))]
 
-    def measure(self, incumbent, candidate, plan, variants=None, *, report=None):
+    def required(self, plan):
+        """Track mode: every trial of the current level and one per mastered level. Suite mode compares instead."""
+        if not self.track:
+            return None
+        (level, count), *mastered = plan
+        return {level: count, **{name: 1 for name, _ in mastered}}
+
+    def measure(self, incumbent, candidate, plan, variants=None, *, report=None, required=None):
         key = None
         if self.backend == "openrouter":
             key = self.env.get("OPENROUTER_API_KEY")
@@ -450,11 +461,11 @@ class Lab:
             self.archive_dir / incumbent if incumbent else None, self.archive_dir / candidate, out,
             key=key, cases=[(task, count, stages[task]) for task, count in plan],
             spec=self.measurement, memory=self.args.grade_memory, cpus=self.args.grade_cpus, variants=variants,
-            resume=report is not None, parallel=self.args.parallel)
+            resume=report is not None, parallel=self.args.parallel, required=required)
 
     def measure_generation(self, plan=None, pending=None):
-        """Grade this generation's distinct bodies against the champion. Return the winner, if any, and the
-        champion's own score from the first comparison, if anything was compared."""
+        """Grade this generation's distinct bodies. Suite mode pairs each with the champion; a track grades each
+        alone against its required solves. Return the winner, the champion's paired score and every graded body."""
         if pending is None:
             plan = plan or self.case_plan()
             pending = {
@@ -470,14 +481,16 @@ class Lab:
         champion = self.champion
         if champion["id"] == pending.get("winner") and champion["digest"] == pending["bodies"][champion["id"]]:
             self.pending_grade.unlink()
-            return {"winner": champion, "baseline": None}
+            return {"winner": champion, "baseline": None, "tested": []}
         if (champion["id"], champion["digest"]) != (incumbent, pending["incumbent_digest"]):
             raise ValueError("saved champion changed during pending grading")
         cohort = [self.archived_genome(name) for name in sorted(pending["bodies"])]
         if any(meta["digest"] != pending["bodies"][meta["id"]] for meta in cohort):
             raise ValueError("archived body changed during pending grading")
         seen = {champion["digest"]: incumbent}
-        eligible, champion_score = [], None
+        eligible, champion_score, tested = [], None, []
+        required = self.required(pending["cases"])
+        opponent = None if required else incumbent
         for meta in cohort:
             digest = meta["digest"]
             if digest in seen:
@@ -487,11 +500,11 @@ class Lab:
             seen[digest] = meta["id"]
             report = f"{meta['id']}-{pending['run']}"
             meta.update(baseline_id=incumbent, measurement=self.measurement, report=report)
-            self.phase = f"measuring {meta['id']} against {incumbent}"
+            self.phase = f"measuring {meta['id']}" + (f" against {incumbent}" if opponent else "")
             self.publish()
             try:
-                baseline, candidate = self.measure(incumbent, meta["id"], pending["cases"], pending["variants"],
-                                                   report=report)
+                baseline, candidate = self.measure(opponent, meta["id"], pending["cases"], pending["variants"],
+                                                   report=report, required=required)
             except (Exception, KeyboardInterrupt) as error:
                 meta.update(qualified=None, measure_error=excerpt(str(error) or "interrupted", 500))
                 self.save_meta(meta)
@@ -499,17 +512,20 @@ class Lab:
                 self.publish()
                 raise
             champion_score = champion_score or baseline
-            meta.update(score=candidate, baseline=baseline, qualified=improves(candidate, baseline))
+            qualified = meets(candidate, required) if required else improves(candidate, baseline)
+            meta.update(score=candidate, baseline=baseline, qualified=qualified)
             meta.pop("measure_error", None)
             self.save_meta(meta)
-            if meta["qualified"]:
+            tested.append(meta)
+            if qualified:
                 eligible.append(meta)
-        winner = min(eligible, key=rank_key) if eligible else None
+        # Track qualifiers passed the same gate; skipped spares make their solve counts incomparable.
+        winner = min(eligible, key=(lambda meta: rank_key(meta)[1:]) if required else rank_key) if eligible else None
         if winner:
             atomic_write_json(self.pending_grade, {**pending, "winner": winner["id"]})
             self.save_champion(winner)
         self.pending_grade.unlink()
-        return {"winner": winner, "baseline": champion_score}
+        return {"winner": winner, "baseline": champion_score, "tested": tested}
 
     # tracks
     @property
@@ -529,26 +545,27 @@ class Lab:
     def save_track_state(self):
         atomic_write_json(self.track_path, self.track_state)
 
-    def note(self, level, score, source):
-        """Advance only when the champion solves this level and all sampled prior tasks."""
-        state, tasks = self.track_state, score["tasks"]
+    def note(self, level, score, source, plan):
+        """Advance only when the champion passes the whole check: this level and every mastered one."""
+        state, tasks, required = self.track_state, score["tasks"], self.required(plan)
         task = tasks[level.name]
         metric = efficiency_metric(task)
         regressions = {name: [stats["solved"], stats["trials"]] for name, stats in tasks.items()
-                       if name != level.name and stats["solved"] != stats["trials"]}
+                       if name != level.name and stats["trials"] and stats["solved"] < required[name]}
         state["report"] = {
             "level": level.name, "champion": self.champion["id"], "solved": task["solved"], "trials": task["trials"],
-            "seconds": task["seconds"], metric: task[metric], "regressions": regressions,
+            "planned": required[level.name], "seconds": task["seconds"], metric: task[metric],
+            "regressions": regressions,
             "failures": [f"{name}: {note}" for name, stats in tasks.items() for note in stats["failures"]][:6],
         }
-        mastered = task["solved"] == task["trials"] and not regressions
+        mastered = meets(score, required)
         state["history"].append({"generation": self.generation, "champion": self.champion["id"], "level": level.name,
                                  "solved": task["solved"], "trials": task["trials"], "source": source,
                                  "regressions": regressions,
                                  "event": "mastered" if mastered else "not yet"})
         if mastered:
             state["mastered"].append(level.name)
-            state.update(level=state["level"] + 1, report=None, stall=0)
+            state.update(level=state["level"] + 1, report=None, stall=0, last_generation=None)
         self.save_track_state()
 
     def track_goal(self, level, example):
@@ -561,12 +578,23 @@ class Lab:
         lines = [
             f'Lab track "{self.args.track}", level {state["level"] + 1} of {len(self.track)}: {level.title}.',
             f"Example task with its inputs in this workspace: {example}",
-            f"Next check: fresh instances of your saved body get {self.args.trials} new inputs of this kind and one "
-            f"new input of each mastered level ({mastered}). Each must finish within {self.measurement['timeout']} "
-            "seconds with the exact result and no other changes.",
-            f"Last check of the current body on this level: {report['solved']} of {report['trials']} solved"
+            f"Next check: fresh instances of your saved body get up to {self.args.trials} new inputs of this kind and "
+            f"up to {REGRESSION_TRIALS} new inputs of each mastered level ({mastered}). It passes by solving every input "
+            f"of this level and at least one of each mastered level, each within {self.measurement['timeout']} seconds "
+            "with the exact result and no other changes. The check stops as soon as its outcome is decided.",
+            f"Last check of the current body on this level: {report['solved']} of {report['trials']} inputs solved"
+            + (f" ({report['planned'] - report['trials']} not run after the outcome was decided)"
+               if report.get("planned", report["trials"]) > report["trials"] else "")
             + (f", median {report['seconds']:.0f} s{budget} per solved input." if report["solved"] else "."),
         ]
+        last = state.get("last_generation")
+        if last and last["level"] == level.name and last["champion"] == self.champion["id"]:
+            lines.append(
+                f"Previous generation: {last['bodies']} changed bodies grown from this body took the same check and "
+                f"none passed; the best solved {last['best']} of the {self.args.trials} inputs of this level before its "
+                "check was decided." + (" Their unsolved inputs: " + "; ".join(last["failures"]) + "."
+                                        if last["failures"] else "")
+                if last["bodies"] else "Previous generation: no grown body differed from this one.")
         if report.get("regressions"):
             lines.append("Regressions on mastered levels: " + "; ".join(
                 f"{name}: {solved} of {trials} solved" for name, (solved, trials) in report["regressions"].items()) + ".")
@@ -577,31 +605,33 @@ class Lab:
 
     def run_track(self, pending):
         self.load_track_state()
-        state, bred = self.track_state, 0
+        state = self.track_state
         interrupted = state.get("pending_measurement")
         if interrupted and interrupted["report"].startswith("exam-"):
             self.final_exam(state["history"][-1]["reason"])
             return
         if pending is not None:
             level = next(level for level in self.track if level.name == pending["cases"][0][0])
-            self.after_generation(level, self.measure_generation(pending=pending))
-            bred = 1
+            self.after_generation(level, self.measure_generation(pending=pending), pending["cases"])
+            self.bred += 1
         while (state["level"] < len(self.track) and state["stall"] < self.args.patience
-               and (not self.args.generations or bred < self.args.generations)):
+               and (not self.args.generations or self.bred < self.args.generations)):
             level = self.level = self.track[state["level"]]
+            plan = self.case_plan(level)
             if not state["report"] or state["report"]["level"] != level.name:
                 self.phase = f"checking {self.champion['id']} on {level.name}"
                 self.publish()
-                _, score = measure_track(self, None, self.case_plan(level), f"check-{self.champion['id']}-{level.name}")
-                self.note(level, score, "check")
+                _, score = measure_track(self, None, plan, f"check-{self.champion['id']}-{level.name}",
+                                         self.required(plan))
+                self.note(level, score, "check", plan)
                 continue
             self.generation += 1
             with tempfile.TemporaryDirectory() as temp:
                 example = level.make(Path(temp), f"growth-{self.generation}")["prompt"]
             self.goals = [f"{INHERITANCE_FACT}\n\n{self.track_goal(level, example)}"]
             self.grow_generation(self.champion["id"])
-            self.after_generation(level, self.measure_generation(self.case_plan(level)))
-            bred += 1
+            self.after_generation(level, self.measure_generation(plan), plan)
+            self.bred += 1
         reason = ("track complete" if state["level"] >= len(self.track) else
                   f"no progress for {state['stall']} generations" if state["stall"] >= self.args.patience else
                   "generation limit of this run")
@@ -610,20 +640,26 @@ class Lab:
         if self.args.exam:
             self.final_exam(reason)
 
-    def after_generation(self, level, result):
+    def after_generation(self, level, result, plan):
         state = self.track_state
         if result["winner"]:
             state["stall"] = 0
             state["history"].append({"generation": self.generation, "event": "promoted",
                                      "champion": result["winner"]["id"], "level": level.name})
-            self.note(level, result["winner"]["score"], "promotion")
-        elif result["baseline"]:
-            state["stall"] += 1
-            self.note(level, result["baseline"], "champion in comparison")
-        else:
-            state["stall"] += 1
-            state["history"].append({"generation": self.generation, "event": "no distinct body", "level": level.name})
-            self.save_track_state()
+            self.note(level, result["winner"]["score"], "promotion", plan)
+            return
+        state["stall"] += 1
+        tested = result["tested"]
+        # Facts for the next goal: what this champion's children already tried, not how to do better.
+        state["last_generation"] = {
+            "generation": self.generation, "champion": self.champion["id"], "level": level.name, "bodies": len(tested),
+            "best": max((meta["score"]["tasks"][level.name]["solved"] for meta in tested), default=0),
+            "failures": [f"{name}: {note}" for meta in tested
+                         for name, stats in meta["score"]["tasks"].items() for note in stats["failures"]][:6],
+        }
+        state["history"].append({"generation": self.generation, "level": level.name, "bodies": len(tested),
+                                 "event": "no winner" if tested else "no distinct body"})
+        self.save_track_state()
 
     def final_exam(self, reason):
         """The body this lineage started from and its final champion, on fresh inputs of every level."""
@@ -853,6 +889,23 @@ class Lab:
             self.snapshot = snapshot
             atomic_write_json(self.state_dir / "state.json", snapshot)
 
+    def wait_for_subscription(self, error):
+        """Sleep through an exhausted short window; stop on a longer one, which the user's own work shares."""
+        reset = quota_reset(self.model, self.effort)
+        until, minutes = reset or (time.time() + 60, 0)
+        if minutes > MAX_QUOTA_WAIT_MINUTES:
+            raise CodexRelayError(f"{error} The {minutes // 1440}-day window resets "
+                                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}; run the same command then.")
+        self.stop_all()
+        self.organisms = []
+        self.blocked_until = until
+        self.phase = f"subscription exhausted; resuming at {time.strftime('%H:%M', time.localtime(until))}"
+        self.publish()
+        time.sleep(max(0.0, until - time.time()) + 60)
+        self.blocked_until = None
+        # The lineage exists now; resuming must continue it, not start it again.
+        self.args.from_seed, self.args.from_genome = False, None
+
     def run(self):
         self.archive_dir.mkdir(exist_ok=True)
         self.phase = "building the organism image"
@@ -890,18 +943,17 @@ class Lab:
         if self.track:
             self.run_track(pending)
         else:
-            bred = 0
             if pending is not None:
                 latest = self.generation
                 self.measure_generation(pending=pending)
                 self.generation = latest
-                bred = 1
-            while not self.args.generations or bred < self.args.generations:
+                self.bred += 1
+            while not self.args.generations or self.bred < self.args.generations:
                 draft = self.archived_genome(self.args.repair) if self.args.repair else None
                 self.generation += 1
                 self.grow_generation((draft or self.champion)["id"])
                 self.measure_generation()
-                bred += 1
+                self.bred += 1
         self.phase = "finished"
         self.publish()
 
@@ -963,12 +1015,13 @@ def main():
     run.add_argument("--track", choices=sorted(TRACKS), help="autonomous mode: climb this track's levels")
     run.add_argument("--patience", type=int, default=5, help="track mode: stop after this many generations without progress")
     run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
-                     help="track mode: end with a seed-vs-champion exam on every level")
+                     help="track mode: end with an exam of the lineage's first body against its final champion")
     run.add_argument("--backend", choices=("codex", "openrouter"), default="codex",
                      help="Codex for both phases (default), or legacy Claude growth and OpenRouter grading")
     run.add_argument("--model", help="growth model (legacy default: sonnet; Codex preset: gpt-6.1-terra)")
     run.add_argument("--effort", default="low")
-    run.add_argument("--trials", type=int, default=3, help="measurement trials per task (track: per current level)")
+    run.add_argument("--trials", type=int, help=f"trials per task (default 3); track: inputs of the current level "
+                                                f"(default {TRACK_TRIALS})")
     run.add_argument("--levels", default="", help="comma-separated curriculum levels to measure; default all")
     run.add_argument("--goals", default=str(HERE / "goals.txt"))
     run.add_argument("--hang-minutes", type=float, default=10)
@@ -985,6 +1038,8 @@ def main():
     archive.add_argument("genomes", metavar="ID", nargs="+")
     args = parser.parse_args()
     args.state_dir = args.state_dir.expanduser().resolve()
+    if args.command == "run" and args.trials is None:
+        args.trials = TRACK_TRIALS if args.track else 3
     if args.command == "status":
         path = args.state_dir / "state.json"
         print(path.read_text(encoding="utf-8") if path.exists() else "{}")
@@ -1034,7 +1089,12 @@ def main():
         serve(lab, args.port)
         print(f"Lab dashboard: http://127.0.0.1:{args.port}/", flush=True)
         try:
-            lab.run()
+            while True:
+                try:
+                    lab.run()
+                    break
+                except CodexQuotaError as error:
+                    lab.wait_for_subscription(error)
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError, CodexRelayError) as error:

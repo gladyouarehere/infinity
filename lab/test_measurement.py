@@ -214,6 +214,42 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("retry-", calls[2][2].as_posix())
         self.assertEqual(candidate["solved"], 1)
 
+    def required_run(self, outcomes, cases):
+        """Grade the candidate alone; OUTCOMES maps (task, trial) to whether that trial is solved."""
+        from tracks import track_spec, track_stages
+        stages, ran = track_stages("data"), []
+
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            task, trial = directory.parent.parent.name, int(directory.parent.name.removeprefix("trial-")) - 1
+            ran.append((task, trial))
+            return {"ok": True, "solved": outcomes[task, trial], "seconds": 1, "total_tokens": 10}
+
+        with patch.object(measurement, "run_trial", side_effect=run_trial):
+            _, candidate = measurement.compare_genomes(
+                None, self.genomes[1], self.root / f"report-{len(cases)}",
+                cases=[(task, count, stages[task]) for task, count in cases], spec=track_spec("data", 3, backend="codex"),
+                memory="256m", cpus=1, required={cases[0][0]: cases[0][1], **{t: 1 for t, _ in cases[1:]}})
+        return ran, candidate
+
+    def test_required_grading_stops_once_the_body_cannot_pass(self):
+        cases = [["csv-totals", 3], ["log-counts", 2]]
+        ran, candidate = self.required_run({("csv-totals", 0): True, ("csv-totals", 1): False, ("csv-totals", 2): True,
+                                            ("log-counts", 0): True, ("log-counts", 1): True}, cases)
+        self.assertEqual(ran, [("csv-totals", 0), ("csv-totals", 1)])
+        self.assertEqual(candidate["tasks"]["csv-totals"], {"solved": 1, "trials": 2, "total_tokens": 10, "seconds": 1,
+                                                            "failures": ["failed the check"], "skipped": 1})
+        self.assertFalse(measurement.meets(candidate, {"csv-totals": 3, "log-counts": 1}))
+
+    def test_a_mastered_level_runs_its_spare_input_only_after_a_failure(self):
+        cases = [["csv-totals", 2], ["log-counts", 2], ["sessions", 2]]
+        outcome = {("csv-totals", 0): True, ("csv-totals", 1): True, ("log-counts", 0): True,
+                   ("log-counts", 1): True, ("sessions", 0): False, ("sessions", 1): True}
+        ran, candidate = self.required_run(outcome, cases)
+        self.assertNotIn(("log-counts", 1), ran)
+        self.assertIn(("sessions", 1), ran)
+        self.assertEqual(candidate["tasks"]["log-counts"]["skipped"], 1)
+        self.assertTrue(measurement.meets(candidate, {"csv-totals": 2, "log-counts": 1, "sessions": 1}))
+
     def test_exhausted_subscription_stops_grading_without_a_retry(self):
         with patch.object(measurement, "run_trial", side_effect=CodexQuotaError("usage limit")) as trial:
             with self.assertRaisesRegex(CodexQuotaError, "usage limit"):

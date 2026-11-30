@@ -12,6 +12,7 @@ import secrets
 import shutil
 from statistics import median
 import sys
+import threading
 import time
 from tempfile import TemporaryDirectory
 
@@ -252,25 +253,38 @@ def failure_note(outcome):
 def score(tasks, metric="usd"):
     summary = {}
     for task, outcomes in tasks.items():
-        solved = [trial for trial in outcomes if trial["solved"]]
-        summary[task] = {"solved": len(solved), "trials": len(outcomes),
+        ran = [trial for trial in outcomes if not trial.get("skipped")]
+        solved = [trial for trial in ran if trial["solved"]]
+        summary[task] = {"solved": len(solved), "trials": len(ran),
                          metric: median(trial[metric] for trial in solved) if solved else None,
                          "seconds": median(trial["seconds"] for trial in solved) if solved else None,
-                         "failures": [failure_note(trial) for trial in outcomes if not trial["solved"]]}
+                         "failures": [failure_note(trial) for trial in ran if not trial["solved"]]}
+        if len(ran) < len(outcomes):
+            summary[task]["skipped"] = len(outcomes) - len(ran)
     trials = sum(task["trials"] for task in summary.values())
     solved = sum(task["solved"] for task in summary.values())
-    return {"solved": solved, "trials": trials, "solve_rate": solved / trials,
+    return {"solved": solved, "trials": trials, "solve_rate": solved / trials if trials else 0.0,
             metric: round(sum(task[metric] or 0 for task in summary.values()), 6),
             "seconds": round(sum(task["seconds"] or 0 for task in summary.values()), 1), "tasks": summary}
 
 
+def meets(summary, required):
+    """Whether a single body's score reaches every task's required number of solved trials."""
+    return all(summary["tasks"][task]["solved"] >= need for task, need in required.items())
+
+
 def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None = None, cases, spec: dict, memory: str,
-                    cpus: float, variants=None, resume=False, parallel=1) -> tuple[dict | None, dict]:
+                    cpus: float, variants=None, resume=False, parallel=1, required=None) -> tuple[dict | None, dict]:
     """Return (champion score, challenger score), or reject the match as incomparable.
 
     CASES are (task, trials, stage) with stage(work, variant) -> (turn, expected). With INCUMBENT None only the
     candidate is graded and the champion score is None. Up to PARALLEL pairs run at once; inside a pair both
-    bodies get the same fixture one after the other, alternating which goes first."""
+    bodies get the same fixture one after the other, alternating which goes first.
+
+    REQUIRED, for a single body only, maps tasks to the solved trials it needs. A trial is skipped once it cannot
+    change that verdict: some task can no longer reach its number, or its own task already has."""
+    if required and incumbent:
+        raise ValueError("required solves apply to grading a single body")
     genomes = {role: path for role, path in (("incumbent", incumbent), ("candidate", candidate)) if path}
     files = {role: genome_files(genome) for role, genome in genomes.items()}
     results = {role: {task: [None] * count for task, count, _ in cases} for role in genomes}
@@ -284,7 +298,9 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
         variants = [secrets.randbits(64) for _ in range(max(count for _, count, _ in cases))]
     settings = {**spec, "memory": memory, "cpus": cpus, "variants": list(variants),
                 "cases": [[task, count] for task, count, _ in cases],
-                "genomes": {role: path.name for role, path in genomes.items()}}
+                "genomes": {role: path.name for role, path in genomes.items()},
+                **({"required": required} if required else {})}
+    required = required or {}
     output.mkdir(parents=True, exist_ok=resume)
     settings_path = output / "settings.json"
     if settings_path.exists():
@@ -292,6 +308,22 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
             raise ValueError(f"grading settings changed: {output}")
     else:
         atomic_write_json(settings_path, settings)
+    counts = {task: count for task, count, _ in cases}
+    tally_lock, solved, failed = threading.Lock(), Counter(), Counter()
+    hopeless = threading.Event()
+
+    def tally(task, outcome):
+        with tally_lock:
+            if outcome["solved"]:
+                solved[task] += 1
+            elif task in required:
+                failed[task] += 1
+                if failed[task] > counts[task] - required[task]:
+                    hopeless.set()
+
+    def decided(task):
+        with tally_lock:
+            return hopeless.is_set() or solved[task] >= required.get(task, counts[task] + 1)
 
     def run_pair(index, task, trial, stage):
         directory = output / task / f"trial-{trial + 1:02d}"
@@ -308,8 +340,13 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
                 for role in order:
                     result = directory / previous / role / "outcome.json"
                     results[role][task][trial] = json.loads(result.read_text(encoding="utf-8"))
+                if required:
+                    tally(task, results["candidate"][task][trial])
                 return
             attempt = directory / f"retry-{time.time_ns()}"
+        if required and decided(task):
+            results["candidate"][task][trial] = {"solved": False, "skipped": True}
+            return
         atomic_write_json(pair, plan)
         for retry in range(PAIR_RETRIES + 1):
             try:
@@ -330,8 +367,12 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
                 time.sleep(RETRY_SECONDS * (retry + 1))
                 attempt = directory / f"retry-{time.time_ns()}"  # both sides again on the same input
         atomic_write_json(pair, {**plan, "complete": attempt.relative_to(directory).as_posix()})
+        if required:
+            tally(task, results["candidate"][task][trial])
 
-    jobs = [(task, trial, stage) for task, count, stage in cases for trial in range(count)]
+    # Spare trials of a task that needs fewer solves than it has trials wait until every first trial is queued.
+    jobs = sorted(((task, trial, stage) for task, count, stage in cases for trial in range(count)),
+                  key=lambda job: job[1] > 0 and required.get(job[0], counts[job[0]]) < counts[job[0]])
     pool = ThreadPoolExecutor(max_workers=parallel)
     futures = [pool.submit(run_pair, index, *job) for index, job in enumerate(jobs)]
     try:

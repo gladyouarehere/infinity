@@ -1,5 +1,6 @@
 import csv
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal, ROUND_HALF_EVEN
 import json
 from pathlib import Path
 import re
@@ -115,6 +116,89 @@ class TrackTests(unittest.TestCase):
                         if row[field].strip():
                             record[field] = row[field].strip()
             self.assertEqual(spec["expected"]["contacts.json"], {"contacts": [merged[e] for e in sorted(merged)]})
+
+    def test_ledger_answer_follows_its_rate_rounding_and_refund_rules(self):
+        halves = 0
+        for variant in range(60):
+            work, spec = self.make("fx-ledger", variant)
+            rates = {}
+            for row in csv.DictReader((work / "data/rates.csv").read_text().splitlines()):
+                rates.setdefault(row["currency"], []).append((row["date"], int(row["eur_micros_per_unit"])))
+            balances, rejected, payments, refunded = {}, [], {}, {}
+            for row in csv.DictReader((work / "data/transactions.csv").read_text().splitlines()):
+                amount, ref = int(row["amount_cents"]), row["ref"]
+                valid = [rate for rate in rates.get(row["currency"], []) if rate[0] <= row["date"]]
+                micros = 1000000 if row["currency"] == "EUR" else max(valid)[1] if valid else None
+                pay = payments.get(ref)
+                if micros is None or row["type"] == "refund" and not (
+                        pay and (pay["account"], pay["currency"]) == (row["account"], row["currency"])
+                        and refunded.get(ref, 0) + amount <= pay["amount"]):
+                    rejected.append(row["id"])
+                    continue
+                exact = Decimal(amount * micros) / 1000000
+                halves += exact % 1 == Decimal("0.5")
+                value = int(exact.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+                if row["type"] == "payment":
+                    payments[row["id"]] = {"account": row["account"], "currency": row["currency"], "amount": amount}
+                else:
+                    refunded[ref] = refunded.get(ref, 0) + amount
+                    value = -value
+                balances[row["account"]] = balances.get(row["account"], 0) + value
+            self.assertEqual(spec["expected"]["ledger.json"], {"balances_eur_cents": balances, "rejected": rejected})
+        self.assertGreater(halves, 10)  # the rounding rule is exercised, not only stated
+
+    def test_build_plan_follows_its_order_finish_and_blocking_rules(self):
+        cycles = 0
+        for variant in range(60):
+            work, spec = self.make("build-order", variant)
+            tasks = {task["name"]: task for task in json.loads((work / "data/tasks.json").read_text())}
+            state = {}
+
+            def runnable(name):
+                if name not in tasks or state.get(name) == "visiting":
+                    return False
+                if name not in state:
+                    state[name] = "visiting"
+                    state[name] = all(runnable(dep) for dep in tasks[name]["after"])
+                return state[name]
+
+            can = sorted(name for name in tasks if runnable(name))
+            order = []
+            while len(order) < len(can):
+                order.append(next(name for name in can if name not in order
+                                  and all(dep in order for dep in tasks[name]["after"])))
+            finish = {}
+            for name in order:
+                finish[name] = tasks[name]["minutes"] + max((finish[dep] for dep in tasks[name]["after"]), default=0)
+            blocked = sorted(set(tasks) - set(can))
+            cycles += any(all(dep in tasks for dep in tasks[name]["after"]) for name in blocked)
+            self.assertEqual(spec["expected"]["plan.json"], {"order": order, "finish_minutes": finish,
+                                                            "total_minutes": max(finish.values(), default=0),
+                                                            "blocked": blocked})
+        self.assertGreater(cycles, 10)
+
+    def test_shift_minutes_follow_the_stated_daylight_saving_rule(self):
+        def utc(text):
+            local = datetime.strptime(text, "%Y-%m-%d %H:%M")
+            switches = []
+            for month, hour in ((3, 2), (10, 3)):
+                day = date(local.year, month, 31)
+                switches.append(datetime.combine(day - timedelta(days=(day.weekday() + 1) % 7), time(hour)))
+            return local - timedelta(hours=2 if switches[0] <= local < switches[1] else 1)
+
+        shifted = 0
+        for variant in range(60):
+            work, spec = self.make("dst-shifts", variant)
+            expected = {}
+            for row in csv.DictReader((work / "data/shifts.csv").read_text().splitlines()):
+                minutes = int((utc(row["end"]) - utc(row["start"])).total_seconds()) // 60
+                wall = int((datetime.fromisoformat(row["end"]) - datetime.fromisoformat(row["start"])).total_seconds()) // 60
+                shifted += minutes != wall
+                year, week, _ = date.fromisoformat(row["start"][:10]).isocalendar()
+                totals = expected.setdefault(row["employee"], {})
+                totals[f"{year}-W{week:02d}"] = totals.get(f"{year}-W{week:02d}", 0) + minutes
+            self.assertEqual(spec["expected"]["hours.json"], expected)
+        self.assertGreater(shifted, 20)  # shifts really cross the switches
 
 
 if __name__ == "__main__":

@@ -321,36 +321,62 @@ def _provider_message(wire):
         raise _ProviderError from exc
 
 
-def _authenticate(wire):
-    deadline = time.monotonic() + STARTUP_SECONDS
+def _request(wire, id_, method, params, deadline):
+    """One startup-time request to the trusted sidecar; notifications in between are ignored."""
     reader = select.poll()
     reader.register(wire.source, select.POLLIN)
+    wire.write(_call(method, params, id_), deadline)
+    count = 0
+    while time.monotonic() < deadline:
+        if not wire.lines:
+            wait = max(1, int((deadline - time.monotonic()) * 1000))
+            if reader.poll(wait):
+                count += _provider_read(wire)
+                if count > MAX_OUTPUT_BYTES:
+                    break
+            continue
+        message = _provider_message(wire)
+        if "id" not in message:
+            continue
+        if message["id"] == id_ and "method" not in message and isinstance(message.get("result"), dict):
+            return message["result"]
+        break
+    raise _ProviderError
 
-    def rpc(id_, method, params):
-        wire.write(_call(method, params, id_), deadline)
-        count = 0
-        while time.monotonic() < deadline:
-            if not wire.lines:
-                wait = max(1, int((deadline - time.monotonic()) * 1000))
-                if reader.poll(wait):
-                    count += _provider_read(wire)
-                    if count > MAX_OUTPUT_BYTES:
-                        break
-                continue
-            message = _provider_message(wire)
-            if "id" not in message:
-                continue
-            if message["id"] == id_ and "method" not in message and isinstance(message.get("result"), dict):
-                return message["result"]
-            break
-        raise _ProviderError
 
-    rpc(1, "initialize", {"clientInfo": {"name": "infinity_lab", "version": "1"},
-                           "capabilities": {"experimentalApi": True}})
+def _authenticate(wire):
+    deadline = time.monotonic() + STARTUP_SECONDS
+    _request(wire, 1, "initialize", {"clientInfo": {"name": "infinity_lab", "version": "1"},
+                                     "capabilities": {"experimentalApi": True}}, deadline)
     wire.write(_call("initialized", {}), deadline)
-    result = rpc(2, "account/read", {"refreshToken": False})
+    result = _request(wire, 2, "account/read", {"refreshToken": False}, deadline)
     if _object(result.get("account")).get("type") != "chatgpt" or result.get("requiresOpenaiAuth") is not True:
         raise _ProviderError
+
+
+def exhausted_window(limits):
+    """(reset time, window minutes) of the longest-lived exhausted window, or None if ordinary work is allowed."""
+    if limits.get("ordinaryUsageAllowed") is True:
+        return None
+    windows = _object(limits.get("rateLimits"))
+    full = [w for w in (_object(windows.get("primary")), _object(windows.get("secondary")))
+            if type(w.get("usedPercent")) in (int, float) and w["usedPercent"] >= 100
+            and type(w.get("resetsAt")) is int and type(w.get("windowDurationMins")) is int]
+    if not full:
+        return None
+    window = max(full, key=lambda w: w["resetsAt"])
+    return window["resetsAt"], window["windowDurationMins"]
+
+
+def quota_reset(model, effort):
+    """Ask the official CLI when the subscription accepts work again; reading limits spends no usage."""
+    command = _command(_binary(), *_login(), model, effort)
+    with _sidecar(command) as (wire, _):
+        try:
+            limits = _request(wire, 3, "account/rateLimits/read", {}, time.monotonic() + STARTUP_SECONDS)
+        except (OSError, _ProviderError, _Stopped) as exc:
+            raise CodexRelayError("cannot read the Codex subscription limits") from exc
+    return exhausted_window(limits)
 
 
 @contextlib.contextmanager

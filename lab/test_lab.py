@@ -34,7 +34,7 @@ class SelectionTests(unittest.TestCase):
         self.lab.backups = Path(directory.name) / "backups"
         self.lab.args = SimpleNamespace(from_seed=False, from_genome=None, trials=3, grade_memory="256m",
                                         grade_cpus=1, parallel=1)
-        self.lab.track = None
+        self.lab.track, self.lab.bred = None, 0
         self.lab.measurement = SPEC
         self.lab.levels = ["5-reuse"]
         self.lab.env = {"OPENROUTER_API_KEY": "unused"}
@@ -378,17 +378,42 @@ class BackendTests(unittest.TestCase):
                     main()
                 self.assertEqual(lab.call_args.args[0].backend, backend)
 
-    def test_a_subscription_stop_is_reported_without_the_usage_block(self):
+    def test_a_short_exhausted_window_is_waited_out_and_the_run_resumes(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.Lab") as lab, patch("lab.serve"), \
+             patch("lab.stop_containers"), patch("lab.signal.signal"), patch("sys.stdout"), \
+             patch("sys.argv", ["lab.py", "--state-dir", temp, "run", "--track", "data"]):
+            lab.return_value.run.side_effect = [CodexQuotaError("You've hit your usage limit."), None]
+            main()
+        self.assertEqual(lab.return_value.run.call_count, 2)
+        lab.return_value.wait_for_subscription.assert_called_once()
+        self.assertEqual(lab.call_args.args[0].trials, 5)
+
+    def test_an_exhausted_weekly_window_is_reported_without_the_usage_block(self):
         with tempfile.TemporaryDirectory() as temp, patch("lab.Lab") as lab, patch("lab.serve"), \
              patch("lab.stop_containers"), patch("lab.signal.signal"), patch("sys.stdout"), \
              patch("sys.stderr", new_callable=io.StringIO) as stderr, \
              patch("sys.argv", ["lab.py", "--state-dir", temp, "run"]):
             lab.return_value.run.side_effect = CodexQuotaError("You've hit your usage limit.")
+            lab.return_value.wait_for_subscription.side_effect = CodexRelayError("weekly window resets Monday")
             with self.assertRaises(SystemExit) as stop:
                 main()
         self.assertEqual(stop.exception.code, 1)
-        self.assertIn("usage limit", stderr.getvalue())
+        self.assertIn("weekly window resets Monday", stderr.getvalue())
         self.assertNotIn("usage:", stderr.getvalue())
+
+    def test_waiting_sleeps_to_the_short_reset_and_continues_the_lineage(self):
+        lab = Lab.__new__(Lab)
+        lab.model, lab.effort, lab.organisms = "gpt-6.1-terra", "low", []
+        lab.args = SimpleNamespace(from_seed=True, from_genome="g9-a")
+        lab.stop_all, lab.publish = lambda: None, lambda: None
+        with patch("lab.time.time", return_value=1000), patch("lab.time.sleep") as sleep, \
+             patch("lab.quota_reset", return_value=(4600, 300)):
+            lab.wait_for_subscription(CodexQuotaError("usage limit"))
+        sleep.assert_called_once_with(3660)
+        self.assertEqual((lab.args.from_seed, lab.args.from_genome, lab.blocked_until), (False, None, None))
+        with patch("lab.quota_reset", return_value=(9000, 10080)), \
+             self.assertRaisesRegex(CodexRelayError, "7-day window resets"):
+            lab.wait_for_subscription(CodexQuotaError("usage limit"))
 
     def test_state_directory_refuses_to_adopt_unrelated_files(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -465,61 +490,103 @@ class BackendTests(unittest.TestCase):
 
 
 class TrackTests(unittest.TestCase):
-    def test_track_skips_mastered_levels_feeds_back_facts_and_stops_on_a_plateau(self):
+    def test_track_grades_children_alone_feeds_back_their_failures_and_stops_on_a_plateau(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         lab = Lab.__new__(Lab)
         lab.archive_dir = Path(directory.name) / "archive"
-        lab.args = SimpleNamespace(track="data", trials=3, patience=2, generations=0, exam=True,
+        lab.args = SimpleNamespace(track="data", trials=5, patience=2, generations=0, exam=True,
                                    from_seed=True, from_genome=None)
-        lab.track, lab.measurement = TRACKS["data"], track_spec("data", 3, backend="codex")
+        lab.track, lab.measurement = TRACKS["data"], track_spec("data", 5, backend="codex")
         lab.champion, lab.generation, lab.track_state, lab.level = {"id": "g1-a", "digest": "aa"}, 1, None, None
-        lab.publish = lambda: None
+        lab.bred, lab.publish = 0, lambda: None
 
-        def task(solved, failures=(), trials=3):
-            return {"solved": solved, "trials": trials, "seconds": 5.0, "total_tokens": 1600,
-                    "failures": list(failures)}
+        def task(solved, failures=(), trials=5, skipped=0):
+            stats = {"solved": solved, "trials": trials, "seconds": 5.0, "total_tokens": 1600,
+                     "failures": list(failures)}
+            return {**stats, "skipped": skipped} if skipped else stats
 
         checks = iter([
-            {"tasks": {"log-counts": task(3)}},
-            {"tasks": {"csv-totals": task(3), "log-counts": task(0, ["wrong counts"], trials=1)}},
+            {"tasks": {"log-counts": task(5)}},
+            {"tasks": {"csv-totals": task(5), "log-counts": task(0, ["wrong counts"] * 2, trials=2)}},
+        ])
+        generations = iter([
+            {"winner": None, "baseline": None, "tested": [
+                {"score": {"tasks": {"csv-totals": task(3, ["wrong or missing totals.json"], trials=4, skipped=1),
+                                     "log-counts": task(0, trials=0, skipped=2)}}},
+                {"score": {"tasks": {"csv-totals": task(1, ["ran out of time"], trials=2, skipped=3),
+                                     "log-counts": task(0, trials=0, skipped=2)}}}]},
+            {"winner": None, "baseline": None, "tested": []},
         ])
         exams, checks_used, plans, goals = [], [], [], []
 
-        def measure(incumbent, candidate, plan, variants=None, *, report=None):
+        def measure(incumbent, candidate, plan, variants=None, *, report=None, required=None):
             if report.startswith("check-"):
-                checks_used.append(plan)
+                checks_used.append((plan, required))
                 return None, next(checks)
-            exams.append((incumbent, candidate, plan))
-            tasks = {"tasks": {name: task(3) for name, _ in plan}}
+            exams.append((incumbent, candidate, plan, required))
+            tasks = {"tasks": {name: task(5) for name, _ in plan}}
             return tasks, tasks
 
         def measure_generation(plan=None, pending=None):
             plans.append(plan)
-            return {"winner": None, "baseline": {"tasks": {"csv-totals": task(2, ["ran out of time"]),
-                                                           "log-counts": task(1, trials=1)}}}
+            return next(generations)
 
         lab.measure, lab.measure_generation = measure, measure_generation
         lab.grow_generation = lambda parent: goals.append((parent, lab.goals[0]))
         lab.run_track(None)
 
-        self.assertEqual(checks_used, [[["log-counts", 3]], [["csv-totals", 3], ["log-counts", 1]]])
-        self.assertEqual(plans, [[["csv-totals", 3], ["log-counts", 1]]] * 2)
+        self.assertEqual(checks_used, [([["log-counts", 5]], {"log-counts": 5}),
+                                       ([["csv-totals", 5], ["log-counts", 2]], {"csv-totals": 5, "log-counts": 1})])
+        self.assertEqual(plans, [[["csv-totals", 5], ["log-counts", 2]]] * 2)
         first, second = (goal for _, goal in goals)
-        self.assertIn("level 2 of 8", first)
-        self.assertIn("one new input of each mastered level (log-counts)", first)
-        self.assertIn("3 of 3 solved, median 5 s and 1,600 tokens", first)
-        self.assertIn("Regressions on mastered levels: log-counts: 0 of 1 solved", first)
-        self.assertIn("log-counts: wrong counts", first)
-        self.assertIn("2 of 3 solved", second)
-        self.assertNotIn("Regressions on mastered levels", second)
+        self.assertIn("level 2 of 11", first)
+        self.assertIn("up to 2 new inputs of each mastered level (log-counts)", first)
+        self.assertIn("5 of 5 inputs solved, median 5 s and 1,600 tokens", first)
+        self.assertIn("Regressions on mastered levels: log-counts: 0 of 2 solved", first)
+        self.assertNotIn("Previous generation", first)
+        self.assertIn("Previous generation: 2 changed bodies grown from this body took the same check and none "
+                      "passed; the best solved 3 of the 5 inputs", second)
+        self.assertIn("csv-totals: wrong or missing totals.json; csv-totals: ran out of time", second)
         self.assertEqual([parent for parent, _ in goals], ["g1-a", "g1-a"])
-        self.assertEqual(exams, [(None, "g1-a", [[level.name, 3] for level in TRACKS["data"]])])
+        self.assertEqual(exams, [(None, "g1-a", [[level.name, 5] for level in TRACKS["data"]], None)])
         report = json.loads((lab.archive_dir.parent / "track-report.json").read_text())
         self.assertEqual((report["stopped"], report["mastered"]), ("no progress for 2 generations", ["log-counts"]))
         self.assertEqual(report["reference"], "g1-a")
-        self.assertEqual(report["exam"]["sessions"]["champion"]["solved"], 3)
+        self.assertEqual([event["event"] for event in report["history"]],
+                         ["mastered", "not yet", "no winner", "no distinct body", "stopped"])
         self.assertEqual(report["exam"]["sessions"]["champion"]["total_tokens"], 1600)
+
+    def test_track_generation_grades_children_alone_and_prefers_the_leaner_qualifier(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        lab = Lab.__new__(Lab)
+        lab.archive_dir = Path(directory.name) / "archive"
+        lab.backups, lab.backend, lab.publish = Path(directory.name) / "backups", "codex", lambda: None
+        lab.args = SimpleNamespace(track="data", trials=5, grade_memory="256m", grade_cpus=1, parallel=1)
+        lab.track, lab.measurement, lab.generation = TRACKS["data"], track_spec("data", 5, backend="codex"), 2
+        for gid, source in (("g1-a", "champion"), ("g2-a", "lucky"), ("g2-b", "lean"), ("g2-c", "broken")):
+            src = lab.archive_dir / gid / "src"
+            src.mkdir(parents=True)
+            (src / "load.lisp").write_text(source, encoding="utf-8")
+            lab.save_meta({"id": gid, "generation": 1 if gid == "g1-a" else 2, "digest": copy_genome(src)})
+        lab.save_champion(lab.archived_genome("g1-a"))
+
+        def result(level_solved, regression_solved, tokens, skipped=0):
+            return {"solved": level_solved + regression_solved, "trials": 5 + 2 - skipped, "total_tokens": tokens,
+                    "seconds": 9.0, "tasks": {"csv-totals": {"solved": level_solved, "trials": 5},
+                                              "log-counts": {"solved": regression_solved, "trials": 2 - skipped}}}
+
+        scores = {"g2-a": result(5, 2, 900), "g2-b": result(5, 1, 400, skipped=1), "g2-c": result(4, 1, 100)}
+        with patch("lab.compare_genomes", side_effect=lambda incumbent, candidate, *_, **__: (None, scores[candidate.name])) \
+                as compare:
+            outcome = lab.measure_generation([["csv-totals", 5], ["log-counts", 2]])
+        self.assertTrue(all(call.args[0] is None for call in compare.call_args_list))
+        self.assertEqual({call.kwargs["required"]["log-counts"] for call in compare.call_args_list}, {1})
+        self.assertEqual(outcome["winner"]["id"], "g2-b")
+        self.assertEqual([meta["id"] for meta in outcome["tested"]], ["g2-a", "g2-b", "g2-c"])
+        self.assertFalse(lab.archived_genome("g2-c")["qualified"])
+        self.assertEqual(json.loads((lab.archive_dir.parent / "champion.json").read_text())["id"], "g2-b")
 
 
 if __name__ == "__main__":

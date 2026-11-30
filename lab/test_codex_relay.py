@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from codex_relay import (CodexRelayError, SOCKET_NAME, _Invalid, _Wire, _call, _command, _decode,
-                         _encode, _login, _thread_params, codex_socket)
+                         _encode, _login, _thread_params, codex_socket, exhausted_window)
 
 MODEL = "gpt-6.1-terra"
 EFFORT = "low"
@@ -189,6 +189,17 @@ class CodexRelayTests(unittest.TestCase):
             auth.write_text('{"auth_mode":"apikey","OPENAI_API_KEY":"test"}')
             with self.assertRaises(CodexRelayError):
                 _login()
+
+    def test_waits_for_the_window_that_resets_last(self):
+        def limits(allowed, primary, secondary):
+            return {"ordinaryUsageAllowed": allowed, "rateLimits": {
+                "primary": {"usedPercent": primary, "windowDurationMins": 300, "resetsAt": 1000},
+                "secondary": {"usedPercent": secondary, "windowDurationMins": 10080, "resetsAt": 9000}}}
+
+        self.assertIsNone(exhausted_window(limits(True, 40, 40)))
+        self.assertEqual(exhausted_window(limits(False, 100, 40)), (1000, 300))
+        self.assertEqual(exhausted_window(limits(False, 100, 100)), (9000, 10080))
+        self.assertIsNone(exhausted_window({"ordinaryUsageAllowed": False}))
 
 
 if __name__ == "__main__":

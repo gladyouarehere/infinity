@@ -3,7 +3,7 @@ import secrets
 import time
 
 
-def measure_track(lab, incumbent, plan, label):
+def measure_track(lab, incumbent, plan, label, required=None):
     champion = lab.champion
     state = lab.track_state
     request = [label, incumbent, champion['id'], champion['digest'], plan]
@@ -16,7 +16,8 @@ def measure_track(lab, incumbent, plan, label):
         lab.save_track_state()
     elif pending['request'] != request:
         raise ValueError('resume the interrupted track measurement before changing its cases or champion')
-    result = lab.measure(incumbent, champion['id'], plan, pending['variants'], report=pending['report'])
+    result = lab.measure(incumbent, champion['id'], plan, pending['variants'], report=pending['report'],
+                         required=required)
     # The caller commits removal with the verdict, never before it.
     del state['pending_measurement']
     return result
