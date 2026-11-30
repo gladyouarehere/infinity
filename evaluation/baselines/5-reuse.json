@@ -6,20 +6,20 @@
   "reasoning": "max",
   "mode": "controlled",
   "pin_provider": "deepinfra",
-  "trials": 5,
-  "created": "20261129T230132Z",
+  "trials": 10,
+  "created": "20261129T235833Z",
   "tasks": {
     "reuse": {
-      "trials": 5,
-      "solved": 5,
+      "trials": 10,
+      "solved": 10,
       "statuses": {
-        "passed": 5
+        "passed": 10
       },
-      "median_model_calls": 12,
-      "median_tool_calls": 12,
-      "median_tool_errors": 1,
-      "median_seconds": 32.2432,
-      "median_usd": 0.00224619
+      "median_model_calls": 12.0,
+      "median_tool_calls": 14.0,
+      "median_tool_errors": 1.0,
+      "median_seconds": 34.2483,
+      "median_usd": 0.00201215
     }
   }
 }

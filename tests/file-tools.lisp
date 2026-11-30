@@ -305,10 +305,17 @@
         (check "Rejected native calls are counted as tool errors in benchmark traces"
                (equal '("error" "error")
                       (mapcar (lambda (event) (gethash "status" event)) events))))
-      (let ((result (dispatch-file-call "[[file]]{\"op\":\"write\",\"path\":\"bad-args.txt\",\"pattern\":\"x\"}")))
+      (let ((result (dispatch-file-call "[[file]]{\"op\":\"write\",\"path\":\"bad-args.txt\",\"colour\":\"x\"}")))
         (check "An invalid write names the accepted arguments without creating the file"
                (and (search "op, path, content" (gethash "error" result))
                     (not (probe-file "bad-args.txt")))))
+      (let ((result (dispatch-file-call
+                     "[[file]]{\"op\":\"write\",\"path\":\"sibling-args.txt\",\"content\":\"ok\",\"replace_all\":false,\"start_line\":1}")))
+        (check "Arguments of sibling file operations are ignored and reported instead of failing the call"
+               (and (eq :true (gethash "applied" result))
+                    (equal '("replace_all" "start_line")
+                           (sort (coerce (gethash "ignored_arguments" result) 'list) #'string<))
+                    (equal "ok" (uiop:read-file-string "sibling-args.txt")))))
       ;; *tool-call-limit* enforced across batched native tool calls.
       (let ((*request-provider* "openrouter")
             (*tool-call-limit* 2)

@@ -1,0 +1,38 @@
+{
+  "level": "6-repo",
+  "harness": "omp",
+  "omp_version": "omp/19.2.1",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "reasoning": "max",
+  "mode": "controlled",
+  "pin_provider": "deepinfra",
+  "trials": 10,
+  "created": "20261129T235833Z",
+  "tasks": {
+    "cart-discount": {
+      "trials": 10,
+      "solved": 9,
+      "statuses": {
+        "passed": 9,
+        "failed": 1
+      },
+      "median_model_calls": 5,
+      "median_tool_calls": 8,
+      "median_tool_errors": 0,
+      "median_seconds": 9.7485,
+      "median_usd": 0.00069345
+    },
+    "ledger-cents": {
+      "trials": 10,
+      "solved": 10,
+      "statuses": {
+        "passed": 10
+      },
+      "median_model_calls": 5.0,
+      "median_tool_calls": 8.0,
+      "median_tool_errors": 0.0,
+      "median_seconds": 11.4064,
+      "median_usd": 0.00077553
+    }
+  }
+}

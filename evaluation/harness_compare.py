@@ -88,7 +88,7 @@ def seed(work, source, workload):
         for relative, text in spec["files"].items():
             (work / relative).parent.mkdir(parents=True, exist_ok=True)
             (work / relative).write_text(text, encoding="utf-8")
-        output = spec.get("edit") or next(iter(spec["expected"]))
+        output = as_list(spec["edit"])[0] if "edit" in spec else next(iter(spec["expected"]))
         return [("single", spec["prompt"], output, None)], {"__task__": workload}
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
@@ -210,23 +210,29 @@ def output_matches(work, relative, want):
     return json.dumps(actual, sort_keys=True) == json.dumps(want, sort_keys=True)
 
 
+def as_list(value):
+    return [value] if isinstance(value, str) else list(value)
+
+
 def observe_task(work, path, spec):
     """Grade a single-turn task from tasks.py and keep its outputs beside the trace."""
     path.mkdir(exist_ok=True)
     files = spec["files"]
-    outputs = [spec["edit"]] if "edit" in spec else list(spec["expected"])
+    edits = as_list(spec["edit"]) if "edit" in spec else []
+    outputs = edits or list(spec["expected"])
     for relative in outputs:
         data = read_output(work, relative, 131072)
         if data is not None:
-            (path / Path(relative).name).write_bytes(data)
+            (path / relative.replace("/", "__")).write_bytes(data)
     stray = unexpected_changes(work, files, set(outputs))
     wrong = []
-    if "edit" in spec:
-        tests_unchanged = read_output(work, spec["tests"], 131072) == files[spec["tests"]].encode("utf-8")
-        runnable = tests_unchanged and read_output(work, spec["edit"], 131072) is not None
+    if edits:
+        tests = as_list(spec["tests"])
+        tests_unchanged = all(read_output(work, t, 131072) == files[t].encode("utf-8") for t in tests)
+        runnable = tests_unchanged and all(read_output(work, e, 131072) is not None for e in edits)
         checks = {
             "tests_unchanged": tests_unchanged,
-            "existing_tests_pass": runnable and run_python(work, ["-m", "unittest", spec["tests"]]),
+            "existing_tests_pass": runnable and run_python(work, ["-m", "unittest", *tests]),
             "hidden_tests_pass": runnable and run_python(work, ["-c", spec["hidden"]]),
             "only_expected_changes": not stray,
         }

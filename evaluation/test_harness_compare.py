@@ -261,6 +261,24 @@ class HarnessCompareTests(unittest.TestCase):
                 "search.internal\nretries = 5", "search.internal\nretries = 3"), encoding="utf-8")
             self.assertTrue(all(observe_turn(work2, out, turns[0], expected)["checks"].values()))
 
+    def test_repo_tasks_fail_as_seeded_and_pass_once_the_package_is_fixed(self):
+        fixes = {
+            "cart-discount": ("shop/pricing.py", "    return unit_cents - percent\n",
+                              "    return unit_cents * (100 - percent) // 100\n"),
+            "ledger-cents": ("ledger/parse.py", "int(float(amount) * 100)", "round(float(amount) * 100)"),
+        }
+        for task, (path, old, new) in fixes.items():
+            with tempfile.TemporaryDirectory() as root:
+                work, out = Path(root) / "work", Path(root) / "out"
+                work.mkdir()
+                out.mkdir()
+                turns, expected = seed(work, work, task)
+                self.assertFalse(observe_turn(work, out, turns[0], expected)["checks"]["existing_tests_pass"], task)
+                source = work / path
+                source.write_text(source.read_text().replace(old, new), encoding="utf-8")
+                checks = observe_turn(work, out, turns[0], expected)["checks"]
+                self.assertTrue(all(checks.values()), (task, checks))
+
     def test_compare_one_reports_budget_status_and_cost_overshoot(self):
         turn = ("single", "", "stats.json", "logs/app.log")
         stats = {"a": {"requests": 1, "errors": 0, "max_latency_ms": 5}}

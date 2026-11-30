@@ -6,32 +6,32 @@
   "reasoning": "max",
   "mode": "controlled",
   "pin_provider": "deepinfra",
-  "trials": 5,
-  "created": "20261129T230132Z",
+  "trials": 10,
+  "created": "20261129T235833Z",
   "tasks": {
     "set-retries": {
-      "trials": 5,
-      "solved": 5,
+      "trials": 10,
+      "solved": 10,
       "statuses": {
-        "passed": 5
+        "passed": 10
       },
-      "median_model_calls": 4,
-      "median_tool_calls": 3,
-      "median_tool_errors": 0,
-      "median_seconds": 4.9708,
-      "median_usd": 0.00030803
+      "median_model_calls": 4.0,
+      "median_tool_calls": 3.0,
+      "median_tool_errors": 0.0,
+      "median_seconds": 5.16675,
+      "median_usd": 0.00035516
     },
     "set-port": {
-      "trials": 5,
-      "solved": 5,
+      "trials": 10,
+      "solved": 10,
       "statuses": {
-        "passed": 5
+        "passed": 10
       },
-      "median_model_calls": 3,
-      "median_tool_calls": 2,
-      "median_tool_errors": 0,
-      "median_seconds": 3.6523,
-      "median_usd": 0.00022624
+      "median_model_calls": 3.0,
+      "median_tool_calls": 2.0,
+      "median_tool_errors": 0.0,
+      "median_seconds": 3.73835,
+      "median_usd": 0.00021699
     }
   }
 }

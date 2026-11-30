@@ -9,6 +9,10 @@
   (check "literal search" (equal '(2 5) (file-pattern-match "abc" "xxabcyy")))
   (check "search resumes at start" (equal '(5 8) (file-pattern-match "abc" "xxabcabc" 3)))
   (check "absent literal" (equal '(nil) (file-pattern-match "zzz" "xxabcyy")))
+  (check "(?i) makes literals and classes case-insensitive; the default stays case-sensitive"
+         (and (equal '(2 7) (file-pattern-match "(?i)error" "a ERROR b"))
+              (equal '(0 4) (file-pattern-match "(?i)^[a-c]+x" "ABcX"))
+              (equal '(nil) (file-pattern-match "error" "ERROR"))))
   (check "empty pattern matches empty string" (equal '(0 0) (file-pattern-match "" "abc")))
   (check "dot matches any non-newline" (equal '(2 5) (file-pattern-match "a.c" "zzabcyy")))
   (check "dot excludes newline" (equal '(nil) (file-pattern-match "a.c" (format nil "a~%c"))))

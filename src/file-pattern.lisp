@@ -2,7 +2,7 @@
 
 ;;; file-pattern: a small regular-expression compiler and matcher for file tools.
 ;;;
-;;; Syntax (case-sensitive):
+;;; Syntax (case-sensitive unless the pattern starts with (?i)):
 ;;;   c          ordinary character matches itself
 ;;;   \c         literal c; \n, \t and \r are newline, tab and return
 ;;;   .          any character except newline
@@ -189,8 +189,11 @@
       (coerce code 'simple-vector))))
 
 (defun compile-file-pattern (pattern)
-  "Return a matcher of (string start) yielding (values match-start match-end) or nil."
-  (let ((ast (file-pattern-parse pattern)))
+  "Return a matcher of (string start) yielding (values match-start match-end) or nil.
+A leading (?i) makes the whole pattern case-insensitive."
+  (let* ((fold (and (>= (length pattern) 4) (string= "(?i)" pattern :end2 4)))
+         (ast (file-pattern-parse (if fold (subseq pattern 4) pattern)))
+         (same (if fold #'char-equal #'char=)))
     (when (and (eq (first ast) :seq)
                (every (lambda (item) (eq (first item) :char)) (rest ast)))
       (let* ((items (rest ast))
@@ -201,7 +204,7 @@
             (check-type string string)
             (unless (and (integerp start) (<= 0 start) (<= start (length string)))
               (error "Invalid start index ~S for file pattern." start))
-            (let ((at (search literal string :start2 start)))
+            (let ((at (search literal string :start2 start :test same)))
               (when at (values at (+ at len))))))))
     (let* ((code (file-pattern-compile-ast ast))
            (code-len (length code)))
@@ -226,13 +229,16 @@
                                   (:bol (and (zerop pos) (match-at (1+ pc) pos)))
                                   (:eol (and (= pos size) (match-at (1+ pc) pos)))
                                   (:char (and (< pos size)
-                                              (char= (char string pos) (second inst))
+                                              (funcall same (char string pos) (second inst))
                                               (match-at (1+ pc) (1+ pos))))
                                   (:any (and (< pos size)
                                              (char/= (char string pos) #\Newline)
                                              (match-at (1+ pc) (1+ pos))))
                                   (:class (and (< pos size)
-                                               (funcall (second inst) (char string pos))
+                                               (let ((ch (char string pos)))
+                                                 (or (funcall (second inst) ch)
+                                                     (and fold (or (funcall (second inst) (char-upcase ch))
+                                                                   (funcall (second inst) (char-downcase ch))))))
                                                (match-at (1+ pc) (1+ pos))))
                                   (:jmp (match-at (second inst) pos))
                                   (:split (or (match-at (second inst) pos)

@@ -191,6 +191,38 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
   (with-temp-dir (dir)
     (let ((session (open-session dir)))
       (unwind-protect
+           (let* ((prompt (accept-prompt session "orch/model" "count" "low"))
+                  (before (gethash "calls" *usage-totals* 0))
+                  (result (run-model-step
+                           session prompt
+                           (lambda (request emit)
+                             (declare (ignore request))
+                             (funcall emit :usage
+                                      (jobj "usage" (jobj "prompt_tokens" 10 "completion_tokens" 2 "cost" 0.25d0
+                                                          "prompt_tokens_details" (jobj "cached_tokens" 4))
+                                            "id" "gen-1" "provider" "Up"))
+                             (funcall emit :text "done")
+                             (funcall emit :done nil))
+                           (constantly nil)))
+                  (usage-event (find "model.usage" (session-events session)
+                                     :key (lambda (event) (gethash "event" event)) :test #'equal))
+                  (totals (gethash "usage" result)))
+             (check "Each provider call journals model.usage with upstream, generation ID and tokens"
+                    (and usage-event
+                         (equal "Up" (gethash "upstream" usage-event))
+                         (equal "gen-1" (gethash "generation_id" usage-event))
+                         (equal "orch/model" (gethash "model" usage-event))
+                         (eql 10 (gethash "prompt_tokens" (gethash "usage" usage-event)))))
+             (check "The completed turn carries summed usage and the totals since boot grow"
+                    (and (equal "assistant.completed" (gethash "event" result))
+                         (eql 1 (gethash "calls" totals))
+                         (eql 4 (gethash "cached_tokens" totals))
+                         (= 0.25d0 (gethash "cost" totals))
+                         (= (1+ before) (gethash "calls" *usage-totals*)))))
+        (close-session session))))
+  (with-temp-dir (dir)
+    (let ((session (open-session dir)))
+      (unwind-protect
            (let* ((prompt (accept-prompt session "orch/model" "research task" "high" "sub/model" "low"))
                   ;; Child A ends with a nested directive: delegation must not cascade.
                   (sync (make-body-test-sync +delegation-limit+))

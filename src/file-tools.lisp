@@ -66,10 +66,23 @@
           ((and (integerp val) (>= val 1)) val)
           (t (error "Expected a positive integer for ~A" key)))))
 
+(defparameter +file-tool-keys+
+  '("op" "path" "pattern" "recursive" "replacement" "apply" "start_line" "end_line" "numbered"
+    "content" "lines" "expected_version" "overwrite" "old_text" "new_text" "replace_all")
+  "Every argument some file operation accepts.")
+(defvar *sibling-tool-keys* nil
+  "Arguments of the current tool's other operations; file-check-keys drops these instead of failing.")
+(defvar *ignored-tool-arguments* nil
+  "Sibling-operation arguments dropped from the current call, reported back as ignored_arguments.")
+
 (defun file-check-keys (args allowed)
-  (loop for k being the hash-keys of args
-        unless (member k allowed :test #'equal)
-          do (error "Unexpected argument: ~A. Allowed for this operation: ~{~A~^, ~}." k allowed)))
+  "Reject unknown arguments. Models fill unused fields of a shared tool schema, so arguments that
+belong to a sibling operation (*SIBLING-TOOL-KEYS*) are dropped and reported instead of costing a round."
+  (dolist (k (loop for k being the hash-keys of args collect k))
+    (unless (member k allowed :test #'equal)
+      (if (member k *sibling-tool-keys* :test #'equal)
+          (progn (remhash k args) (push k *ignored-tool-arguments*))
+          (error "Unexpected argument: ~A. Allowed for this operation: ~{~A~^, ~}." k allowed)))))
 
 (defun file-infer-op (args)
   "Op implied by a call that omits \"op\", or NIL when ambiguous.
@@ -95,6 +108,14 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
     result))
 
 (defun dispatch-file-call (text)
+  (let* ((*sibling-tool-keys* +file-tool-keys+)
+         (*ignored-tool-arguments* nil)
+         (result (dispatch-file-call-checked text)))
+    (when (and *ignored-tool-arguments* (hash-table-p result) (not (gethash "error" result)))
+      (setf (gethash "ignored_arguments" result) (coerce (reverse *ignored-tool-arguments*) 'vector)))
+    result))
+
+(defun dispatch-file-call-checked (text)
   (handler-case
       (let ((args (json-decode (subseq text (length +file-tool-prefix+)))))
         (unless (hash-table-p args) (error "Expected a JSON object"))
@@ -740,6 +761,7 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
                      (when done (error "Data after response completion"))
                      (ecase kind
                        (:done (setf done t))
+                       (:usage nil)
                        (:progress (when progress (funcall progress)))
                        (:reasoning-details
                         (when progress (funcall progress))

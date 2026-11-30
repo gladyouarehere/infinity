@@ -28,12 +28,13 @@ LEVELS = (
     {"name": "3-transform", "train": "log-stats", "holdout": "csv-totals"},
     {"name": "4-fix", "train": "code-fix", "holdout": "slug-fix"},
     {"name": "5-reuse", "train": "reuse", "holdout": None},
+    {"name": "6-repo", "train": "cart-discount", "holdout": "ledger-cents"},
 )
 BASELINES = HERE / "baselines"
 STATE = ROOT / ".evaluations" / "curriculum" / "state.json"
-TRIALS = 5
+TRIALS = 10  # enough to expose a task that fails one run in five
 PLATEAU = 3  # rejected candidates in a row before a level counts as exhausted
-COST_GAIN = 0.9  # with equal model calls, the median cost must drop by at least 10 %
+GAIN = 0.9  # with equal model calls, median cost or time must drop by at least 10 %
 DEFAULT_MODE, DEFAULT_PIN = "controlled", "deepinfra"
 METRICS = ("model_calls", "tool_calls", "tool_errors", "seconds", "usd")
 NEXT = {
@@ -93,24 +94,28 @@ def judge(candidate, reference, train):
         return "revert", f"{train}: no solved trial to compare"
     if calls(new) < calls(old):
         return "keep", f"{train}: median model calls {calls(old):g} -> {calls(new):g}"
-    costs = (new.get("median_usd"), old.get("median_usd"))
-    if calls(new) == calls(old) and None not in costs and costs[0] <= COST_GAIN * costs[1]:
-        return "keep", f"{train}: same calls, median cost {costs[1]:.5f} -> {costs[0]:.5f}"
+    for key, label in (("median_usd", "cost"), ("median_seconds", "time")):
+        pair = (new.get(key), old.get(key))
+        if calls(new) == calls(old) and None not in pair and pair[0] <= GAIN * pair[1]:
+            return "keep", f"{train}: same calls, median {label} {pair[1]:.5g} -> {pair[0]:.5g}"
     return "revert", f"{train}: no gain (median model calls {calls(old):g} -> {calls(new):g})"
 
 
-def at_parity(aggregates, omp):
-    """Every trial solved and no more median model calls than OMP on every task."""
+def parity_gaps(aggregates, omp):
+    """What keeps the level from beating OMP: an unsolved trial, or median calls, time or cost above OMP's."""
     if not omp:
-        return False
+        return ["no OMP baseline"]
+    gaps = []
     for task, agg in aggregates.items():
-        target = (omp.get(task) or {}).get("median_model_calls")
-        mine = agg.get("median_model_calls")
+        target = omp.get(task) or {}
         if not agg.get("trials") or agg.get("solved") != agg["trials"]:
-            return False
-        if mine is None or target is None or mine > target:
-            return False
-    return True
+            gaps.append(f"{task}: solved {agg.get('solved', 0)}/{agg.get('trials', 0)}")
+        for key, label in (("median_model_calls", "model calls"), ("median_seconds", "seconds"),
+                           ("median_usd", "cost")):
+            mine, theirs = agg.get(key), target.get(key)
+            if mine is None or theirs is None or mine > theirs:
+                gaps.append(f"{task}: {label} {mine} vs OMP {theirs}")
+    return gaps
 
 
 def git(*args):
@@ -206,8 +211,8 @@ def cmd_run(args):
     else:
         entry["reference"], entry["rejected"] = candidate, 0
     omp = (baseline or {}).get("tasks", {})
-    parity = at_parity(entry["reference"], omp)
-    promoted = parity or entry["rejected"] >= PLATEAU
+    gaps = parity_gaps(entry["reference"], omp)
+    promoted = not gaps or entry["rejected"] >= PLATEAU
     src = src_fingerprint()
     entry["history"].append({"at": stamp, "verdict": verdict, "reason": reason, "src": src,
                              "run": str(out), "tasks": candidate})
@@ -215,12 +220,12 @@ def cmd_run(args):
     if promoted:
         state["level"] += 1
         upcoming = LEVELS[state["level"]]["name"] if state["level"] < len(LEVELS) else "nothing (all levels done)"
-        why = "OMP parity" if parity else f"no gain in {PLATEAU} tries"
+        why = "at or below OMP on calls, time and cost" if not gaps else f"no gain in {PLATEAU} tries"
         advice += f" Level {level['name']} is finished ({why}); the next run uses {upcoming}."
     atomic_write_json(STATE, state)
     result = {
         "level": level["name"], "verdict": verdict, "reason": reason, "next": advice,
-        "promoted": promoted, "rejected_in_a_row": entry["rejected"],
+        "promoted": promoted, "rejected_in_a_row": entry["rejected"], "gaps_to_omp": gaps,
         "seconds": round(time.monotonic() - started, 1), "src": src, "run": str(out),
         "baseline": f"{mode} {pin}" if baseline else "missing: run `curriculum.py baseline` for OMP numbers",
         "tasks": {task: task_report("train" if task == level["train"] else "holdout", summaries[task],

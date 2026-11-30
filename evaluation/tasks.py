@@ -1,8 +1,8 @@
 """Fixtures for single-turn benchmark tasks; harness_compare.py seeds and grades them.
 
-A task either names `expected` files (exact text, or a dict compared as JSON) or names an
-`edit` file that must make the visible `tests` and a `hidden` check pass. Every other
-workspace file must stay unchanged and no new files may appear.
+A task either names `expected` files (exact text, or a dict compared as JSON) or names the
+`edit` file or files that may change so the visible `tests` and a `hidden` check pass. Every
+other workspace file must stay unchanged and no new files may appear.
 """
 
 EVENTS_LOG = """\
@@ -282,6 +282,156 @@ for empty in ("", "-- --"):
         raise AssertionError(f"{empty!r} should raise ValueError")
 '''
 
+SHOP_FILES = {
+    "shop/__init__.py": "",
+    "shop/catalog.py": '''"""Product catalog."""
+
+PRODUCTS = {
+    "pen": {"name": "Pen", "price_cents": 149},
+    "book": {"name": "Notebook", "price_cents": 450},
+    "bag": {"name": "Tote bag", "price_cents": 1200},
+}
+
+
+def price_of(sku):
+    """Return the unit price of SKU in cents."""
+    return PRODUCTS[sku]["price_cents"]
+''',
+    "shop/pricing.py": '''"""Discount rules."""
+
+# Percent off per SKU.
+DISCOUNTS = {"bag": 25}
+
+
+def discounted(sku, unit_cents):
+    """Return the unit price after the SKU's percentage discount, rounded down to whole cents."""
+    percent = DISCOUNTS.get(sku, 0)
+    return unit_cents - percent
+''',
+    "shop/cart.py": '''"""Shopping cart."""
+from shop.catalog import price_of
+from shop.pricing import discounted
+
+
+class Cart:
+    def __init__(self):
+        self.lines = {}
+
+    def add(self, sku, qty=1):
+        if qty <= 0:
+            raise ValueError("qty must be positive")
+        self.lines[sku] = self.lines.get(sku, 0) + qty
+
+    def total_cents(self):
+        return sum(discounted(sku, price_of(sku)) * qty for sku, qty in self.lines.items())
+''',
+    "shop/receipt.py": '''"""Plain-text receipts."""
+from shop.catalog import PRODUCTS
+
+
+def format_receipt(cart):
+    lines = [f"{PRODUCTS[sku]['name']} x{qty}" for sku, qty in sorted(cart.lines.items())]
+    lines.append(f"Total: {cart.total_cents() / 100:.2f}")
+    return "\\n".join(lines)
+''',
+    "tests/test_cart.py": '''import unittest
+
+from shop.cart import Cart
+
+
+class CartTests(unittest.TestCase):
+    def test_plain_items(self):
+        cart = Cart()
+        cart.add("pen", 2)
+        cart.add("book")
+        self.assertEqual(cart.total_cents(), 748)
+
+    def test_percentage_discount(self):
+        cart = Cart()
+        cart.add("bag", 2)
+        self.assertEqual(cart.total_cents(), 1800)
+
+
+if __name__ == "__main__":
+    unittest.main()
+''',
+}
+
+SHOP_HIDDEN_CHECK = '''
+from shop.cart import Cart
+from shop.pricing import DISCOUNTS, discounted
+
+DISCOUNTS["pen"] = 7
+assert discounted("pen", 149) == 138, discounted("pen", 149)
+assert discounted("book", 450) == 450, discounted("book", 450)
+cart = Cart()
+cart.add("pen", 3)
+cart.add("bag")
+assert cart.total_cents() == 3 * 138 + 900, cart.total_cents()
+'''
+
+LEDGER_FILES = {
+    "ledger/__init__.py": "",
+    "ledger/parse.py": '''"""Parse ledger lines: DATE ACCOUNT AMOUNT, the amount in euros with an optional sign."""
+
+
+def parse_line(line):
+    """Return (date, account, cents) for one line such as '2026-11-02 rent -850.00'."""
+    date, account, amount = line.split()
+    return date, account, int(float(amount) * 100)
+''',
+    "ledger/report.py": '''"""Account balances."""
+from ledger.parse import parse_line
+
+
+def balances(text):
+    """Sum cents per account over the non-empty lines of TEXT."""
+    totals = {}
+    for line in text.splitlines():
+        if line.strip():
+            _, account, cents = parse_line(line)
+            totals[account] = totals.get(account, 0) + cents
+    return totals
+''',
+    "ledger/cli.py": '''"""Command-line entry point."""
+import sys
+
+from ledger.report import balances
+
+
+def main(path):
+    with open(path, encoding="utf-8") as stream:
+        for account, cents in sorted(balances(stream.read()).items()):
+            print(f"{account} {cents / 100:.2f}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+''',
+    "tests/test_report.py": '''import unittest
+
+from ledger.report import balances
+
+
+class BalanceTests(unittest.TestCase):
+    def test_sums_per_account(self):
+        text = "2026-11-01 food 19.99\\n2026-11-02 food 0.01\\n2026-11-03 rent -850.00\\n"
+        self.assertEqual(balances(text), {"food": 2000, "rent": -85000})
+
+
+if __name__ == "__main__":
+    unittest.main()
+''',
+}
+
+LEDGER_HIDDEN_CHECK = '''
+from ledger.parse import parse_line
+
+for text, cents in (("0.29", 29), ("-0.29", -29), ("1234.56", 123456), ("7", 700)):
+    got = parse_line("2026-11-04 misc " + text)[2]
+    assert got == cents, (text, got)
+'''
+
 TASKS = {
     "count-errors": {
         "prompt": "Count the lines in data/events.log whose level (the second column) is ERROR "
@@ -338,5 +488,23 @@ TASKS = {
         "edit": "slugify.py",
         "tests": "test_slugify.py",
         "hidden": SLUGIFY_HIDDEN_CHECK,
+    },
+    "cart-discount": {
+        "prompt": "The cart total in the shop package is wrong when a product has a discount, and the "
+                  "tests in tests/ fail. Find and fix the bug without changing the tests or adding "
+                  "dependencies, then run the tests once.",
+        "files": SHOP_FILES,
+        "edit": [path for path in SHOP_FILES if path.startswith("shop/")],
+        "tests": "tests/test_cart.py",
+        "hidden": SHOP_HIDDEN_CHECK,
+    },
+    "ledger-cents": {
+        "prompt": "Account balances from the ledger package are off by a cent for some amounts, and the "
+                  "tests in tests/ fail. Find and fix the bug without changing the tests or adding "
+                  "dependencies, then run the tests once.",
+        "files": LEDGER_FILES,
+        "edit": [path for path in LEDGER_FILES if path.startswith("ledger/")],
+        "tests": "tests/test_report.py",
+        "hidden": LEDGER_HIDDEN_CHECK,
     },
 }

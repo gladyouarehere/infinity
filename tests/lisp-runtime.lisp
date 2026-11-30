@@ -15,6 +15,10 @@
                 (search "SBCL" (gethash "lisp_implementation" st))
                 (vectorp (gethash "commands" st))
                 (plusp (length (gethash "commands" st))))))
+  (check "lisp status reports provider usage totals since boot"
+         (hash-table-p (gethash "usage" (lisp-test-call (jobj "op" "status")))))
+  (check "an eval timeout above the limit is clamped instead of failing the call"
+         (eq :true (gethash "ok" (lisp-test-call (jobj "op" "eval" "code" "(+ 1 2)" "timeout" 100000)))))
   (let ((sym (lisp-test-call (jobj "op" "inspect" "symbol" "file-read-tool")))
         (missing (lisp-test-call (jobj "op" "inspect" "symbol" "definitely-no-such-symbol-xyz")))
         (apr (lisp-test-call (jobj "op" "inspect" "apropos" "file-read-tool")))

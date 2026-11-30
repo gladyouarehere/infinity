@@ -297,7 +297,10 @@
                       (equal "call_b" (gethash "id" (aref calls 2)))
                       (equal "function" (gethash "type" (aref calls 2)))
                       (equal "call_d" (gethash "id" (aref calls 3)))
-                      (find :progress events :key #'first))))
+                      (find :progress events :key #'first)))
+          (check "OpenRouter usage chunks are emitted as :usage for per-call accounting"
+                 (eql 42 (gethash "total_tokens"
+                                  (gethash "usage" (second (find :usage events :key #'first)))))))
         (let* ((write-start "{\"path\":\"out.txt\",\"content\":\"a\\")
                (write-end "\"b\\nnext\"}")
                (eval-start "{\"code\":\"(print ")

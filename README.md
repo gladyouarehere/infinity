@@ -67,7 +67,7 @@ Agents call workspace file operations by returning one `[[file]]` prefix followe
 [[file]]{"op":"edit","path":"src/example.lisp","pattern":"foo","replacement":"bar"}
 ```
 
-`list` matches basenames; `read` returns up to 1,000 lines or 64 KB of UTF-8 per call (400 lines when `end_line` is omitted) with a stable content `version` token; `grep` returns one entry per matching line, with the column and text of its first match; `write` creates new files (including parent directories) or replaces existing ones when given `expected_version` or `"overwrite":true`; `replace_text` performs exact single- or multi-line literal replacement (returning a unified diff and new `version`); `replace_lines` replaces, inserts (`end_line = start_line - 1`), or deletes (`content: ""`) a 1-based inclusive range; `delete` removes a regular workspace file; `edit` previews and applies line-wise regex substitutions.
+`list` matches basenames; `read` returns up to 1,000 lines or 64 KB of UTF-8 per call (400 lines when `end_line` is omitted) with a stable content `version` token; `grep` returns one entry per matching line, with the column and text of its first match, and a pattern starting with `(?i)` matches case-insensitively; `write` creates new files (including parent directories) or replaces existing ones when given `expected_version` or `"overwrite":true`; `replace_text` performs exact single- or multi-line literal replacement (returning a unified diff and new `version`); `replace_lines` replaces, inserts (`end_line = start_line - 1`), or deletes (`content: ""`) a 1-based inclusive range; `delete` removes a regular workspace file; `edit` previews and applies line-wise regex substitutions. An argument that belongs to another file operation, such as `start_line` on `grep`, is dropped and listed in `ignored_arguments` instead of failing the call; unknown arguments still fail.
 
 Saves are serialized per file and written via atomic temp-file rename while preserving file permissions and line endings. A successful edit of a `.lisp` or `.asd` file whose parentheses or strings don't balance still saves, and its result carries `lisp_balance` with the line of the unclosed form or stray `)`. Paths must stay relative to the running workspace with no hidden entries or symlinks.
 
@@ -94,7 +94,7 @@ The orchestrator uses `[[lisp]]` to inspect and evaluate code in the running SBC
 [[lisp]]{"op":"rollback","revision":"r1"}
 ```
 
-`activate` validates in a fresh SBCL child before loading selected paths in the running process. An activation records a numbered revision and diffs under `.infinity/revisions/`. `rollback` restores saved Lisp files and removes extensions absent from the target revision. `history` is also available in Lisp as `(session-command-history)`. Files under `src/extensions/*.lisp` load on cold boot. See the [bootstrap guide](BOOTSTRAP.md) for the live provider runs, the limits of activation and rollback, and the cross-restart history issue.
+`activate` validates in a fresh SBCL child before loading selected paths in the running process. An activation records a numbered revision and diffs under `.infinity/revisions/`. `rollback` restores saved Lisp files and removes extensions absent from the target revision. `history` is also available in Lisp as `(session-command-history)`. `status` also reports provider usage summed since boot. A `timeout` above an operation's limit is clamped to that limit. Files under `src/extensions/*.lisp` load on cold boot. See the [bootstrap guide](BOOTSTRAP.md) for the live provider runs, the limits of activation and rollback, and the cross-restart history issue.
 
 ### Agent-driven development of another SBCL process
 
@@ -196,7 +196,7 @@ On each clean revision run `python3 evaluation/run.py .evaluations/BRANCH` with 
 
 The web and Lisp-first benchmark runner gives each agent turn a 600-second deadline. On timeout it stops the child process group and records the failure instead of waiting for more output.
 
-Run `python3 evaluation/harness_compare.py log-stats` for a bounded paired comparison with the installed `omp` CLI. Both harnesses receive the same prompt and fixture and request DeepSeek V4.1 Flash 1017 on OpenRouter at `max`. Use `reuse` to measure creating a persistent helper, using it on different data, and using it after a restart. Reuse phases are skipped if the build fails; restart also requires the original helper to remain unchanged. The single-turn tasks in `evaluation/tasks.py` (`count-errors`, `sum-amounts`, `set-retries`, `set-port`, `csv-totals`, `code-fix`, `slug-fix`) require exact output files or passing visible and hidden tests, and fail on any other workspace change. The runner grades output independently and keeps raw traces, token usage, reported costs, a per-call log and tool errors under `.evaluations/`. `--source` can point Infinity at a different source snapshot. Run only with synthetic inputs: the model has local tools and the workspaces are not OS sandboxes.
+Run `python3 evaluation/harness_compare.py log-stats` for a bounded paired comparison with the installed `omp` CLI. Both harnesses receive the same prompt and fixture and request DeepSeek V4.1 Flash 1017 on OpenRouter at `max`. Prompts name the result, never the language: each harness picks its own tools, and OMP solves the tasks with shell, Python and its own edit tools. Use `reuse` to measure creating a persistent helper, using it on different data, and using it after a restart. Reuse phases are skipped if the build fails; restart also requires the original helper to remain unchanged. The single-turn tasks in `evaluation/tasks.py` (`count-errors`, `sum-amounts`, `set-retries`, `set-port`, `csv-totals`, `code-fix`, `slug-fix`, `cart-discount`, `ledger-cents`) require exact output files or passing visible and hidden tests, and fail on any other workspace change. The runner grades output independently and keeps raw traces, token usage, reported costs, a per-call log and tool errors under `.evaluations/`. `--source` can point Infinity at a different source snapshot. Run only with synthetic inputs: the model has local tools and the workspaces are not OS sandboxes.
 
 `--mode controlled --pin-provider <slug>` pins both harnesses to one OpenRouter upstream (OMP over Chat Completions) and checks every call's upstream. Infinity's stream reports it; OMP's calls are looked up by generation ID, retrying for up to 30 s while OpenRouter's statistics lag. A solved turn whose upstream could not be observed is `unverified`, and one served elsewhere is `routing_mismatch`; neither counts as a failed task. `--trials N` alternates harness order, and with `--infinity-only` the trials run concurrently. `--max-cost` caps observed spend per process for both harnesses (default $0.05) and `--max-total-seconds` bounds the whole run. Each summary includes per-harness medians over solved trials.
 
@@ -217,12 +217,23 @@ For the local rule control, run the main revision with `python3 evaluation/run.p
 | `3-transform` | `log-stats` | `csv-totals` | Parse and aggregate into JSON |
 | `4-fix` | `code-fix` | `slug-fix` | Fix a function against visible and hidden tests |
 | `5-reuse` | `reuse` | none | Build a persistent helper, reuse it warm and after a restart |
+| `6-repo` | `cart-discount` | `ledger-cents` | Find and fix a bug across a small multi-file package |
 
-`python3 evaluation/curriculum.py baseline` runs OMP five times per task, pinned to DeepInfra over Chat Completions, and stores the medians in `evaluation/baselines/<level>.json`. It runs once; later runs measure only Infinity.
+`python3 evaluation/curriculum.py baseline` runs OMP ten times per task, pinned to DeepInfra over Chat Completions, and stores the medians in `evaluation/baselines/<level>.json`. It runs once; later runs measure only Infinity.
 
-`python3 evaluation/curriculum.py run` boots fresh Infinity processes from the working tree's `src/` and runs five concurrent trials of the current level's tasks. The first run on a level sets the reference. A later run is kept when no task loses solve rate, holdout tasks need no more median model calls, and the train task solves more trials, needs fewer median model calls, or needs the same calls at least 10 % cheaper. Anything else is reverted. Model calls are the primary metric because they drive time and cost and do not depend on provider cache warmth. A level is finished when every trial is solved with no more median model calls than OMP on each task, or after three rejected candidates in a row.
+`python3 evaluation/curriculum.py run` boots fresh Infinity processes from the working tree's `src/` and runs ten concurrent trials of the current level's tasks, enough to expose a task that fails one run in five. The first run on a level sets the reference. A later run is kept when no task loses solve rate, holdout tasks need no more median model calls, and the train task solves more trials, needs fewer median model calls, or needs the same calls at least 10 % cheaper or faster. Anything else is reverted. Model calls are the primary metric because they drive time and cost and do not depend on provider cache warmth. A level is finished when every trial is solved and the median model calls, time and cost are each at or below OMP's on every task, or after three rejected candidates in a row. `gaps_to_omp` in the report lists what still stands in the way.
 
 Each run prints medians beside the reference and OMP, the call log of the median solved trial and up to two failures per task, and saves them as `.evaluations/curriculum/<run>/report.json`. `status` lists all levels. State lives in `.evaluations/curriculum/state.json`; delete it to start over. `run` records the commit of its first run and records nothing while `evaluation/` differs from it. This makes grader edits visible, not impossible: Infinity's process and Lisp tools can write anywhere.
+
+Run the loop in its own worktree, so the improver gets a fresh session and commits to its own branch:
+
+```sh
+git worktree add ../infinity-self-improve -b "self-improve-$(date +%Y%m%d-%H%M)"
+cp .env ../infinity-self-improve/.env
+cd ../infinity-self-improve && INFINITY_PORT=8091 sbcl --script boot.lisp --headless
+```
+
+The direct boot has no file watcher, so the improver keeps one SBCL process throughout. Its own spend is journaled as `model.usage` events in `.infinity/journal.jsonl` of the worktree.
 
 To start the loop, send Infinity:
 

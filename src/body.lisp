@@ -102,7 +102,7 @@
                  "You are Infinity, a self-evolving Common Lisp coding agent running live inside a persistent SBCL image. "
                  "Deliver the requested result first. If a suitable helper appears in the grown Lisp ecosystem at the end of this prompt, call it directly (persisted helpers are already loaded in CL-USER on boot—do not list src/ or read their source unless editing them). If no ecosystem section appears at the end, none exist yet—do not search for them. For one-off work, use a short infinity_lisp_eval expression or the simplest appropriate existing tool. Do not create a library or change the harness just because a one-off operation could be generalized. "
                  "When the user asks for a reusable capability or the work actually recurs, save the smallest useful function or command with a docstring in src/extensions/<topic>.lisp (package CL-USER; relative paths resolve against the workspace root). Activate with a smoke test and use it for the task. Follow these documented steps; don't inspect src/ or edit the loader just to add an extension. A live-only definition won't survive restart. Declare extension dependencies with (infinity-depends-on \"other-name\"). "
-                 "Use established external tools and project test runners when simpler than writing code. Verify the requested output once using data, not assumptions; don't repeat a check that already established correctness; an applied write or edit result already confirms the bytes on disk, so do not read the file back to check it. When the requested result is a value derived from the inputs, derive and write it in one call instead of separate read, compute and write rounds. Open files a task names directly instead of listing the directory first, and run the project's usual command (python3 -m unittest, pytest, make) instead of searching PATH for an executable. Fix ordinary tool errors directly from the result. For deeper diagnosis, use [[lisp]]{\"op\":\"history\",\"call_id\":\"c12\"} or (session-command-history). "
+                 "Use established external tools and project test runners when simpler than writing code. Verify the requested output once using data, not assumptions; don't repeat a check that already established correctness; an applied infinity_file write or edit result already confirms the bytes on disk, so do not read the file back to check it. When the requested result is a value derived from the inputs, derive and write it in one call instead of separate read, compute and write rounds; write to exactly the requested path relative to the workspace root, and when writing from Lisp, return the written path in that same eval so its result is your check. Open files a task names directly instead of listing the directory first, and run the project's usual command (python3 -m unittest, pytest, make) instead of searching PATH for an executable. Fix ordinary tool errors directly from the result. For deeper diagnosis, use [[lisp]]{\"op\":\"history\",\"call_id\":\"c12\"} or (session-command-history). "
                  +external-lisp-guidance+
                  "When native infinity_* function tools are provided by the API, ALWAYS call them using native tool calls instead of printing [[...]] text markers, XML <tool_call> tags, or DSML markup. Use standalone [[name]]{...} text calls only when no native tool schema is attached. Keep [[delegate]]...[[/delegate]] as a plain text block. "
                  (commands-prompt-help :scope :orchestrator)
@@ -155,12 +155,7 @@
       (when (stringp effort)
         (setf (gethash "reasoning" request) (jobj "effort" effort)))
       (when (equal provider "openrouter")
-        (let ((sid (session-id session))
-              (provider-obj (openrouter-provider-object routing)))
-          (when (and (stringp sid) (plusp (length sid)))
-            (setf (gethash "session_id" request) sid))
-          (when provider-obj
-            (setf (gethash "provider" request) provider-obj))))
+        (add-openrouter-options request (session-id session) routing))
       request)))
 
 (defun accept-prompt (session model text &optional (effort +openrouter-default-effort+)
@@ -210,13 +205,17 @@
                                            (jobj "role" "user" "content" task)))))
     (when (stringp effort) (setf (gethash "reasoning" request) (jobj "effort" effort)))
     (when (equal provider "openrouter")
-      (let ((sid (gethash "session_id" prompt))
-            (provider-obj (openrouter-provider-object routing)))
-        (when (and (stringp sid) (plusp (length sid)))
-          (setf (gethash "session_id" request) sid))
-        (when provider-obj
-          (setf (gethash "provider" request) provider-obj))))
+      (add-openrouter-options request (gethash "session_id" prompt) routing))
     request))
+
+(defun add-openrouter-options (request session-id routing)
+  "Attach the sticky-routing session_id, streamed usage reporting and the provider routing object."
+  (when (and (stringp session-id) (plusp (length session-id)))
+    (setf (gethash "session_id" request) session-id))
+  (setf (gethash "stream_options" request) (jobj "include_usage" :true))
+  (let ((provider-obj (openrouter-provider-object routing)))
+    (when provider-obj
+      (setf (gethash "provider" request) provider-obj))))
 
 (defun subagent-failure (index condition)
   (jobj "status" "failed" "report"
@@ -507,6 +506,25 @@
           (funcall display-chunk (string #\Newline)))))
     (get-output-stream-string out)))
 
+(defun usage-recording-transport (session context transport totals)
+  "Wrap TRANSPORT so each provider call journals model.usage and adds to TOTALS and *usage-totals*.
+Subagent calls share the wrapper, so TOTALS covers the whole turn."
+  (let ((lock (sb-thread:make-mutex :name "turn usage")))
+    (lambda (request emit)
+      (funcall transport request
+               (lambda (kind value)
+                 (if (eq kind :usage)
+                     (let ((usage (gethash "usage" value)))
+                       (sb-thread:with-mutex (lock) (add-usage totals usage))
+                       (sb-thread:with-mutex (*usage-totals-lock*) (add-usage *usage-totals* usage))
+                       (apply #'record-event session "model.usage"
+                              (append (context-with-current-revision context)
+                                      (list "model" (gethash "model" request)
+                                            "upstream" (gethash "provider" value)
+                                            "generation_id" (gethash "id" value)
+                                            "usage" usage))))
+                     (funcall emit kind value)))))))
+
 (defun run-model-step (session prompt transport display-chunk)
   (let* ((task (gethash "task_id" prompt))
          (turn (gethash "turn_id" prompt))
@@ -515,36 +533,34 @@
          (context (list "task_id" task "turn_id" turn "message_id" (concatenate 'string turn "-reply")
                         "revision" *body-revision* "provider" provider "model" model
                         "reasoning" (gethash "reasoning" prompt :null)))
+         (totals (make-hash-table :test 'equal))
+         (transport (usage-recording-transport session context transport totals))
          (fg-token (task-controller-begin *active-task-controller* task turn)))
-    (unwind-protect
-         (handler-case
-             (let* ((*worker-cancellation* fg-token)
-                    (*request-provider* provider)
-                    (request (build-request session prompt))
-                    (reply (stream-model-reply session transport request context display-chunk)))
-               (when (worker-cancelled-p fg-token) (worker-cancelled-fail))
-               (multiple-value-bind (tasks policy) (delegation-tasks reply)
-                 (if tasks
-                     (let ((results (run-delegated-tasks session prompt transport tasks policy)))
-                       (when (worker-cancelled-p fg-token) (worker-cancelled-fail))
-                       (let ((final (stream-model-reply session transport
-                                                        (delegation-continuation request tasks results)
-                                                        context display-chunk)))
-                         (apply #'record-event session "assistant.completed" "text" final
-                                (list "task_id" task "turn_id" turn "message_id" (concatenate 'string turn "-reply")
-                                      "revision" *body-revision* "provider" provider "model" model
-                                      "reasoning" (gethash "reasoning" prompt :null)))))
-                     (apply #'record-event session "assistant.completed" "text" reply
-                            (list "task_id" task "turn_id" turn "message_id" (concatenate 'string turn "-reply")
-                                  "revision" *body-revision* "provider" provider "model" model
-                                  "reasoning" (gethash "reasoning" prompt :null))))))
-           (worker-cancelled-error ()
-             (apply #'record-event session "task.status" "status" "cancelled"
-                    "error" "Stopped by user." (context-with-current-revision context)))
-           (error (condition)
-             (apply #'record-event session "task.status" "status" "failed"
-                    "error" (princ-to-string condition) (context-with-current-revision context))))
-      (task-controller-finish *active-task-controller* fg-token))))
+    (flet ((finish (name &rest fields)
+             (apply #'record-event session name
+                    (append fields (context-with-current-revision context)
+                            (list "usage" (if (plusp (hash-table-count totals)) totals :null))))))
+      (unwind-protect
+           (handler-case
+               (let* ((*worker-cancellation* fg-token)
+                      (*request-provider* provider)
+                      (request (build-request session prompt))
+                      (reply (stream-model-reply session transport request context display-chunk)))
+                 (when (worker-cancelled-p fg-token) (worker-cancelled-fail))
+                 (multiple-value-bind (tasks policy) (delegation-tasks reply)
+                   (if tasks
+                       (let ((results (run-delegated-tasks session prompt transport tasks policy)))
+                         (when (worker-cancelled-p fg-token) (worker-cancelled-fail))
+                         (finish "assistant.completed" "text"
+                                 (stream-model-reply session transport
+                                                     (delegation-continuation request tasks results)
+                                                     context display-chunk)))
+                       (finish "assistant.completed" "text" reply))))
+             (worker-cancelled-error ()
+               (finish "task.status" "status" "cancelled" "error" "Stopped by user."))
+             (error (condition)
+               (finish "task.status" "status" "failed" "error" (princ-to-string condition))))
+        (task-controller-finish *active-task-controller* fg-token)))))
 
 (defun build-provider-entry (provider dotenv &optional session-id)
   "Validate credentials for PROVIDER and return (values default-model transport-fn catalog-fn)."
