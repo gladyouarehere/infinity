@@ -19,6 +19,34 @@ The body is the archived `src/` tree, not the model weights, the running process
 - **Keep old abilities.** A win on the current task cannot buy a failure on a previous one. Maintain a compact check for every retained skill rather than rerunning each historical growth session. Use direct checks when they really exercise the behavior, and fresh agent turns when finding and using a capability is part of the test. If one workflow depends on state from an earlier step, test that sequence in a single session as a separate case.
 - **Parallelize correctness, not away the timing controls.** Independent checks can run in bounded parallelism from the same frozen snapshot. For latency, pair each challenger run with a champion run on the same fixture; alternate their order and control load, provider routing and other settings. Use repeated trials and record individual results. Do not promote on one fast run, missing provider evidence, or a broken grader.
 
+## Tracks: autonomous runs
+
+A track is one category of work, such as data processing, split into ordered levels. Each level adds a requirement rather than more volume or waiting: a task may still finish in seconds while asking for more. Short trials mean more generations per hour, so tracks contain no tasks that idle on slow I/O. Long-running workloads belong in a separate benchmark, not in the learning loop. Every level is a generator that writes fresh, small inputs for each trial and states the exact expected result, so holdouts never run out and nothing can be memorized.
+
+The first track, `data`, has eight levels:
+
+| Level | New requirement |
+|---|---|
+| `log-counts` | Count log levels and users with errors |
+| `csv-totals` | Aggregate a CSV with quoted fields and any column order |
+| `csv-dirty` | Skip blank lines, normalize region names, reject invalid rows and report their line numbers |
+| `join-orders` | Join two CSV files and report rows without a match |
+| `nested-orders` | Aggregate nested JSON with discounts rounded down to whole cents |
+| `sessions` | Order JSON Lines events in time and split them into sessions at gaps of more than 30 minutes |
+| `validate-users` | Check records against stated rules and report each broken rule |
+| `merge-contacts` | Merge two sources by a normalized key with an override order |
+
+`./lab.sh --track data --generations 20` runs the loop without supervision:
+
+1. **Check the champion.** On reaching a level, the champion alone gets fresh inputs of it. If it solves every trial, the level is mastered and the lab moves on without growing anything.
+2. **Write the goal from the measurement.** Otherwise the lab writes the growth goal itself: the level and an example task in the workspace, what the next check contains and its time limit, and the champion's last result with one factual line per unsolved trial, such as "ran out of time" or "wrong or missing totals.json". The goal never contains expected outputs or says how to change the body.
+3. **Grow and grade.** Organisms grow from the champion. Each distinct challenger then faces the champion on fresh inputs: `--trials` inputs of the current level and one of each mastered level as the regression check. A challenger qualifies only by solving every one of them, so a promotion also masters the level. Without a winner, the champion's own results become the next goal's facts.
+4. **Stop.** The run ends when the track is complete, after `--patience` generations without a promotion or new mastery (default 5), or at the `--generations` limit. It then runs a final exam on fresh inputs of every level for both the original seed and the final champion. `.lab/track-report.json` records the exam and the history: checks, promotions and masteries per generation.
+
+Each trial must finish within 60 seconds. A slower body fails the trial; it does not stall the run. Grading runs `--parallel` pairs at once (default 4), each container capped by `--grade-memory` and `--grade-cpus` (default 1 GB and one CPU). On a 16-core laptop with 32 GB, eight sandboxes waiting on the model leave headroom for growth containers. Inside a pair, both bodies still get the same input, one after the other, alternating which goes first.
+
+Progress lives in `.lab/track.json`, so running the same command again continues the lineage, including an interrupted grading. `--from-seed` or `--from-genome ID` starts a new lineage at level one. A restored body is not verified in advance, because the first level check measures it anyway. A plateaued lineage resumes only with a larger `--patience`.
+
 ## Failure and repair
 
 A failed candidate never replaces the champion. Keep its draft and give Infinity the observed regression and access to the last good body for comparison. It chooses how to keep the gain and recover the lost behavior. The repaired source is a new candidate and must pass the same gate. This is regression repair, not retraining or replaying the evolutionary history.
@@ -38,8 +66,9 @@ To repair a nonwinner without promoting it, run `./lab.sh --levels 5-reuse --pop
 
 ## Implementation status
 
-- The lab uses one saved champion, initially the frozen seed. Each generation's distinct challengers face that champion on the same configured tasks. All candidate trials must pass. A challenger must solve more trials, cut cost by at least 10%, or cut time by at least 10% at no higher cost. An efficiency promotion also needs that gain on a majority of paired trials of at least one task, with at least two winning pairs. If several challengers qualify, the one with the most solved trials, then the lowest median cost, then the shortest median time on the shared inputs wins. The champion and paired reports survive lab restarts.
+- The lab uses one saved champion, initially the frozen seed. Each generation's distinct challengers face that champion on the same cases. All candidate trials must pass. A challenger must solve more trials, cut cost by at least 10%, or cut time by at least 10% at no higher cost. An efficiency promotion also needs that gain on a majority of paired trials of at least one task, with at least two winning pairs. If several challengers qualify, the one with the most solved trials, then the lowest median cost, then the shortest median time on the shared inputs wins. The champion and paired reports survive lab restarts.
 - Growth still uses the normal workspace and a Claude subscription login inside its container. Only `src/` is inherited, but it is not yet the only writable project tree. Grading uses the separate networkless OpenRouter sandbox; it does not mount the subscription or archive. See [launch and credential notes](README.md#evolution-lab).
-- The scorer runs paired cases sequentially and tests configured skills, not a curriculum that accumulates them automatically. Log reuse and the optional CSV holdout generate fresh variants; CSV varies column order and includes quoted commas, escaped quotes, and CRLF. Widening the CSV gate retains the incumbent as the comparison body, not proof that it passes the wider gate. Reports retain bounded tool-call excerpts for diagnosis, not as trusted promotion evidence. Parallel correctness screening is still separate work.
+- In track mode, mastering a level requires only correctness; efficiency counts through the time limit and when ranking several qualifying challengers. The regression check uses one fresh input per mastered level. Independent re-implementations in `lab/test_tracks.py` check the generators of the most rule-heavy levels.
+- The manual suite mode (`--levels`, `--csv-holdout`, `--repair`, goals from `lab/goals.txt`) remains for one-off experiments. It shares the same parallel grader. Its log reuse and optional CSV holdout generate fresh variants; CSV varies column order and includes quoted commas, escaped quotes and CRLF. A lineage verified before parallel grading used 3 GB and two CPUs per grading container and continues only with `--grade-memory 3g --grade-cpus 2`. Reports retain bounded tool-call excerpts for diagnosis, not as trusted promotion evidence.
 
 Update this document when changing the experimental design or promotion rule. Put run-specific traces and numbers in the experiment report, not here.

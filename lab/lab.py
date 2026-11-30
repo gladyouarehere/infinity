@@ -4,7 +4,8 @@
 Only src/ is inherited. Journals and other workspace files start fresh. This program
 dispatches goals, watches progress and runs isolated, paired grading trials.
 
-    python3 lab/lab.py run [--population 2] [--minutes 30]    # dashboard on http://127.0.0.1:8199/
+    python3 lab/lab.py run --track data --generations 20       # autonomous: climb a track, then a final exam
+    python3 lab/lab.py run [--population 2] [--minutes 30]    # manual suite mode; dashboard on http://127.0.0.1:8199/
     python3 lab/lab.py status                                 # the dashboard's JSON
     python3 lab/lab.py stop                                   # remove leftover lab containers
 """
@@ -31,7 +32,8 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
-from measurement import compare_genomes, csv_fixture, measurement_spec, seed_growth_goal
+from measurement import compare_genomes, csv_fixture, measurement_spec, seed_growth_goal, suite_cases
+from tracks import TRACKS, track_spec, track_stages
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
 
 LAB = ROOT / ".lab"
@@ -278,13 +280,20 @@ def claude_binary():
 class Lab:
     def __init__(self, args):
         self.args = args
-        self.goals = [line.strip() for line in Path(args.goals).read_text(encoding="utf-8").splitlines()
-                      if line.strip() and not line.lstrip().startswith("#")]
-        if not self.goals:
-            raise ValueError("the lab needs at least one goal")
-        self.goals[0] = f"{INHERITANCE_FACT}\n\n{self.goals[0]}"
+        self.track = TRACKS[args.track] if args.track else None
         self.levels = [name for name in args.levels.split(",") if name] if args.levels else []
-        self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout)
+        if self.track:
+            self.goals = []  # each generation's goal is written from the last measurement
+            self.measurement = track_spec(args.track, args.trials)
+        else:
+            self.goals = [line.strip() for line in Path(args.goals).read_text(encoding="utf-8").splitlines()
+                          if line.strip() and not line.lstrip().startswith("#")]
+            if not self.goals:
+                raise ValueError("the lab needs at least one goal")
+            self.goals[0] = f"{INHERITANCE_FACT}\n\n{self.goals[0]}"
+            self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout)
+        self.track_state = None
+        self.level = None
         self.archive_dir = LAB / "archive"
         self.backups = BACKUPS
         self.champion = None
@@ -334,10 +343,10 @@ class Lab:
             score = meta.get("score") if meta.get("measurement") == self.measurement else None
             already_verified = (meta.get("restore_measurement") == self.measurement
                                 or score and 0 < score["trials"] == score["solved"])
-            if meta["digest"] != seed["digest"] and not already_verified:
+            if meta["digest"] != seed["digest"] and not already_verified and not self.track:
                 self.phase = f"verifying archived genome {meta['id']}"
                 self.publish()
-                _, candidate = self.measure("seed", meta["id"])
+                _, candidate = self.measure("seed", meta["id"], self.case_plan())
                 if not candidate["trials"] or candidate["solved"] != candidate["trials"]:
                     raise ValueError(f"archived genome {meta['id']} did not pass the current grading suite")
                 meta["restore_measurement"] = self.measurement
@@ -361,22 +370,34 @@ class Lab:
         else:
             self.champion = meta
 
-    def measure(self, incumbent, candidate, variants=None, *, report=None):
+    def case_plan(self, level=None):
+        """[task, trials] to grade: the whole suite, or in a track LEVEL plus one trial of each mastered level."""
+        if self.track:
+            return [[level.name, self.args.trials]] + [[name, 1] for name in self.track_state["mastered"]]
+        return [[task, count] for task, count, _ in
+                suite_cases(self.levels, self.args.trials, self.measurement.get("csv_holdout", False))]
+
+    def measure(self, incumbent, candidate, plan, variants=None, *, report=None):
         if not self.env.get("OPENROUTER_API_KEY"):
             raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
+        stages = (track_stages(self.args.track) if self.track else {task: stage for task, _, stage in suite_cases(
+            self.levels, self.args.trials, self.measurement.get("csv_holdout", False))})
         out = self.archive_dir.parent / "measure" / (report or f"{candidate}-{time.time_ns()}")
         return compare_genomes(
-            self.archive_dir / incumbent, self.archive_dir / candidate, out,
-            key=self.env["OPENROUTER_API_KEY"], levels=self.levels, trials=self.args.trials,
-            memory=self.args.memory, cpus=self.args.cpus, variants=variants,
-            csv_holdout=self.measurement.get("csv_holdout", False), resume=report is not None)
+            self.archive_dir / incumbent if incumbent else None, self.archive_dir / candidate, out,
+            key=self.env["OPENROUTER_API_KEY"], cases=[(task, count, stages[task]) for task, count in plan],
+            spec=self.measurement, memory=self.args.grade_memory, cpus=self.args.grade_cpus, variants=variants,
+            resume=report is not None, parallel=self.args.parallel)
 
-    def measure_generation(self, pending=None):
+    def measure_generation(self, plan=None, pending=None):
+        """Grade this generation's distinct bodies against the champion. Return the winner, if any, and the
+        champion's own score from the first comparison, if anything was compared."""
         if pending is None:
+            plan = plan or self.case_plan()
             pending = {
                 "generation": self.generation, "run": time.time_ns(), "measurement": self.measurement,
-                "incumbent": self.champion["id"], "incumbent_digest": self.champion["digest"],
-                "variants": [secrets.randbits(64) for _ in range(self.args.trials)],
+                "incumbent": self.champion["id"], "incumbent_digest": self.champion["digest"], "cases": plan,
+                "variants": [secrets.randbits(64) for _ in range(max(count for _, count in plan))],
                 "bodies": {m["id"]: m["digest"] for m in self.archive()
                            if m["generation"] == self.generation and m.get("digest")},
             }
@@ -386,14 +407,14 @@ class Lab:
         champion = self.champion
         if champion["id"] == pending.get("winner") and champion["digest"] == pending["bodies"][champion["id"]]:
             self.pending_grade.unlink()
-            return
+            return {"winner": champion, "baseline": None}
         if (champion["id"], champion["digest"]) != (incumbent, pending["incumbent_digest"]):
             raise ValueError("saved champion changed during pending grading")
         cohort = [self.archived_genome(name) for name in sorted(pending["bodies"])]
         if any(meta["digest"] != pending["bodies"][meta["id"]] for meta in cohort):
             raise ValueError("archived body changed during pending grading")
         seen = {champion["digest"]: incumbent}
-        eligible = []
+        eligible, champion_score = [], None
         for meta in cohort:
             digest = meta["digest"]
             if digest in seen:
@@ -406,23 +427,145 @@ class Lab:
             self.phase = f"measuring {meta['id']} against {incumbent}"
             self.publish()
             try:
-                baseline, candidate = self.measure(incumbent, meta["id"], pending["variants"], report=report)
+                baseline, candidate = self.measure(incumbent, meta["id"], pending["cases"], pending["variants"],
+                                                   report=report)
             except (Exception, KeyboardInterrupt) as error:
                 meta.update(qualified=None, measure_error=excerpt(str(error) or "interrupted", 500))
                 self.save_meta(meta)
                 self.phase = f"grading paused: {meta['id']}"
                 self.publish()
                 raise
+            champion_score = champion_score or baseline
             meta.update(score=candidate, baseline=baseline, qualified=improves(candidate, baseline))
             meta.pop("measure_error", None)
             self.save_meta(meta)
             if meta["qualified"]:
                 eligible.append(meta)
-        if eligible:
-            winner = min(eligible, key=rank_key)
+        winner = min(eligible, key=rank_key) if eligible else None
+        if winner:
             atomic_write_json(self.pending_grade, {**pending, "winner": winner["id"]})
             self.save_champion(winner)
         self.pending_grade.unlink()
+        return {"winner": winner, "baseline": champion_score}
+
+    # tracks
+    @property
+    def track_path(self):
+        return self.archive_dir.parent / "track.json"
+
+    def load_track_state(self):
+        if self.args.from_seed or self.args.from_genome or not self.track_path.exists():
+            self.track_state = {"track": self.args.track, "level": 0, "mastered": [], "report": None, "stall": 0,
+                                "history": []}
+            self.save_track_state()
+        else:
+            self.track_state = json.loads(self.track_path.read_text(encoding="utf-8"))
+            if self.track_state["track"] != self.args.track:
+                raise ValueError("the saved lineage follows another track; use --from-genome or --from-seed")
+
+    def save_track_state(self):
+        atomic_write_json(self.track_path, self.track_state)
+
+    def note(self, level, score, source):
+        """Record the champion's result on LEVEL; advance when every trial of it was solved."""
+        state, task = self.track_state, score["tasks"][level.name]
+        state["report"] = {
+            "level": level.name, "champion": self.champion["id"], "solved": task["solved"], "trials": task["trials"],
+            "seconds": task["seconds"], "usd": task["usd"],
+            "failures": [f"{name}: {note}" for name, stats in score["tasks"].items() for note in stats["failures"]][:6],
+        }
+        mastered = task["solved"] == task["trials"]
+        state["history"].append({"generation": self.generation, "champion": self.champion["id"], "level": level.name,
+                                 "solved": task["solved"], "trials": task["trials"], "source": source,
+                                 "event": "mastered" if mastered else "not yet"})
+        if mastered:
+            state["mastered"].append(level.name)
+            state.update(level=state["level"] + 1, report=None, stall=0)
+        self.save_track_state()
+
+    def track_goal(self, level, example):
+        """Facts about the task, the next check and the last result. Never how to reach it."""
+        state, report = self.track_state, self.track_state["report"]
+        mastered = ", ".join(state["mastered"]) or "none yet"
+        lines = [
+            f'Lab track "{self.args.track}", level {state["level"] + 1} of {len(self.track)}: {level.title}.',
+            f"Example task with its inputs in this workspace: {example}",
+            f"Next check: fresh instances of your saved body get {self.args.trials} new inputs of this kind and one "
+            f"new input of each mastered level ({mastered}). Each must finish within {self.measurement['timeout']} "
+            "seconds with the exact result and no other changes.",
+            f"Last check of the current body on this level: {report['solved']} of {report['trials']} solved"
+            + (f", median {report['seconds']:.0f} s and ${report['usd']:.5f} per solved input." if report["solved"]
+               else "."),
+        ]
+        if report["failures"]:
+            lines.append("Unsolved: " + "; ".join(report["failures"]) + ".")
+        lines.append("Leave behind a body that passes the next check with as little time and model budget as possible.")
+        return "\n".join(lines)
+
+    def run_track(self, pending):
+        self.load_track_state()
+        state, bred = self.track_state, 0
+        if pending is not None:
+            level = next(level for level in self.track if level.name == pending["cases"][0][0])
+            self.after_generation(level, self.measure_generation(pending=pending))
+            bred = 1
+        while (state["level"] < len(self.track) and state["stall"] < self.args.patience
+               and (not self.args.generations or bred < self.args.generations)):
+            level = self.level = self.track[state["level"]]
+            if not state["report"] or state["report"]["level"] != level.name:
+                self.phase = f"checking {self.champion['id']} on {level.name}"
+                self.publish()
+                _, score = self.measure(None, self.champion["id"], [[level.name, self.args.trials]],
+                                        report=f"check-{self.champion['id']}-{level.name}-{time.time_ns()}")
+                self.note(level, score, "check")
+                continue
+            self.ensure_claude()
+            self.generation += 1
+            with tempfile.TemporaryDirectory() as temp:
+                example = level.make(Path(temp), "growth")["prompt"]
+            self.goals = [f"{INHERITANCE_FACT}\n\n{self.track_goal(level, example)}"]
+            self.grow_generation(self.champion["id"])
+            self.after_generation(level, self.measure_generation(self.case_plan(level)))
+            bred += 1
+        reason = ("track complete" if state["level"] >= len(self.track) else
+                  f"no progress for {state['stall']} generations" if state["stall"] >= self.args.patience else
+                  "generation limit of this run")
+        state["history"].append({"generation": self.generation, "event": "stopped", "reason": reason})
+        self.save_track_state()
+        if self.args.exam:
+            self.final_exam(reason)
+
+    def after_generation(self, level, result):
+        state = self.track_state
+        if result["winner"]:
+            state["stall"] = 0
+            state["history"].append({"generation": self.generation, "event": "promoted",
+                                     "champion": result["winner"]["id"], "level": level.name})
+            self.note(level, result["winner"]["score"], "promotion")
+        elif result["baseline"]:
+            state["stall"] += 1
+            self.note(level, result["baseline"], "champion in comparison")
+        else:
+            state["stall"] += 1
+            state["history"].append({"generation": self.generation, "event": "no distinct body", "level": level.name})
+            self.save_track_state()
+
+    def final_exam(self, reason):
+        """Seed and final champion on fresh inputs of every level of the track."""
+        self.phase = "final exam"
+        self.publish()
+        plan = [[level.name, self.args.trials] for level in self.track]
+        champion = self.champion["id"]
+        incumbent = "seed" if champion != "seed" else None
+        seed_score, champion_score = self.measure(incumbent, champion, plan, report=f"exam-{champion}-{time.time_ns()}")
+        seed_score = seed_score or champion_score
+        atomic_write_json(self.archive_dir.parent / "track-report.json", {
+            "track": self.args.track, "champion": champion, "generation": self.generation, "stopped": reason,
+            "mastered": self.track_state["mastered"], "history": self.track_state["history"],
+            "exam": {level.name: {body: {key: score["tasks"][level.name][key] for key in ("solved", "trials", "seconds", "usd")}
+                                  for body, score in (("seed", seed_score), ("champion", champion_score))}
+                     for level in self.track},
+        })
 
     # organisms
     def post(self, organism, text):
@@ -435,6 +578,23 @@ class Lab:
         except (urllib.error.URLError, OSError):
             return False  # still booting or reviving; the next tick tries again
 
+    def ensure_claude(self):
+        if self.claude_bin is None:
+            if not (Path.home() / ".claude" / ".credentials.json").is_file():
+                raise ValueError("log in with the Claude CLI before starting lab growth")
+            self.claude_bin = claude_binary()
+
+    def grow_generation(self, parent):
+        self.organisms = []
+        for i in range(self.args.population):
+            self.spawn(i, parent)
+        self.grow()
+        self.phase = "retiring"
+        self.publish()
+        for organism in self.organisms:
+            self.retire(organism)
+            self.archive_organism(organism)
+
     def spawn(self, index, parent):
         oid = f"g{self.generation}-{chr(97 + index)}"
         orgdir = LAB / "organisms" / oid
@@ -442,9 +602,12 @@ class Lab:
             orgdir.rename(orgdir.with_name(f"{oid}-interrupted-{int(time.time())}"))
         shutil.copytree(LAB / "base", orgdir / "workspace", ignore=lambda d, names: ["src"] if Path(d) == LAB / "base" else [])
         copy_genome(self.archive_dir / parent / "src", orgdir / "workspace" / "src")
-        seed_growth_goal(orgdir / "workspace", self.generation)
-        if self.measurement.get("csv_holdout"):
-            csv_fixture(orgdir / "workspace", f"growth-{self.generation}")
+        if self.track:
+            self.level.make(orgdir / "workspace", f"growth-{self.generation}")
+        else:
+            seed_growth_goal(orgdir / "workspace", self.generation)
+            if self.measurement.get("csv_holdout"):
+                csv_fixture(orgdir / "workspace", f"growth-{self.generation}")
         credentials = Path.home() / ".claude" / ".credentials.json"
         organism = Organism(oid, parent, self.generation, FIRST_PORT + index, orgdir)
         self.organisms.append(organism)
@@ -571,7 +734,11 @@ class Lab:
             "blocked_until": self.blocked_until,
             "settings": {"population": self.args.population, "provider": "claude",
                          "model": self.args.model, "effort": self.args.effort, "trials": self.args.trials,
-                         "levels": self.levels or "all"},
+                         "levels": self.args.track if self.track else (self.levels or "all")},
+            "track": self.track_state and {
+                "track": self.args.track, "level": self.track_state["level"], "levels": len(self.track),
+                "current": self.level.name if self.level else None, "mastered": self.track_state["mastered"],
+                "stall": self.track_state["stall"]},
             "goals": self.goals,
             "organisms": [o.snapshot(self.goals, now, self.grown_seconds) for o in self.organisms],
             "archive": sorted(self.archive(), key=lambda m: (m["generation"], m["id"]), reverse=True),
@@ -589,7 +756,7 @@ class Lab:
                "--build-arg", f"UID={os.getuid()}", "--build-arg", f"GID={os.getgid()}",
                str(HERE), check=True, timeout=1800)
         self.measurement["image"] = docker("image", "inspect", "--format", "{{.Id}}", IMAGE, check=True).stdout.strip()
-        self.measurement["sandbox_limits"] = {"memory": self.args.memory, "cpus": self.args.cpus}
+        self.measurement["sandbox_limits"] = {"memory": self.args.grade_memory, "cpus": self.args.grade_cpus}
         if (LAB / "base").exists():
             shutil.rmtree(LAB / "base")
         snapshot_base(LAB / "base")
@@ -613,31 +780,22 @@ class Lab:
         generations = [meta["generation"] for meta in self.archive()]
         generations.extend(read_record(path, checked_id(path.stem))["generation"] for path in self.backups.glob("*.json"))
         self.generation = max(generations)
-        bred = 0
-        if pending is not None:
-            latest = self.generation
-            self.measure_generation(pending)
-            self.generation = latest
-            bred = 1
-        while not self.args.generations or bred < self.args.generations:
-            if self.claude_bin is None:
-                if not (Path.home() / ".claude" / ".credentials.json").is_file():
-                    raise ValueError("log in with the Claude CLI before starting lab growth")
-                self.claude_bin = claude_binary()
-            draft = self.archived_genome(self.args.repair) if self.args.repair else None
-            self.generation += 1
-            parent = (draft or self.champion)["id"]
-            self.organisms = []
-            for i in range(self.args.population):
-                self.spawn(i, parent)
-            self.grow()
-            self.phase = "retiring"
-            self.publish()
-            for organism in self.organisms:
-                self.retire(organism)
-                self.archive_organism(organism)
-            self.measure_generation()
-            bred += 1
+        if self.track:
+            self.run_track(pending)
+        else:
+            bred = 0
+            if pending is not None:
+                latest = self.generation
+                self.measure_generation(pending=pending)
+                self.generation = latest
+                bred = 1
+            while not self.args.generations or bred < self.args.generations:
+                self.ensure_claude()
+                draft = self.archived_genome(self.args.repair) if self.args.repair else None
+                self.generation += 1
+                self.grow_generation((draft or self.champion)["id"])
+                self.measure_generation()
+                bred += 1
         self.phase = "finished"
         self.publish()
 
@@ -694,15 +852,22 @@ def main():
     source.add_argument("--from-genome", metavar="ID", help="start from a verified archived genome (local or Git backup)")
     run.add_argument("--repair", metavar="ID", help="grow one generation from a draft without replacing the champion")
     run.add_argument("--csv-holdout", action="store_true", help="also grade fresh CSV totals; keep all configured levels")
+    run.add_argument("--track", choices=sorted(TRACKS), help="autonomous mode: climb this track's levels")
+    run.add_argument("--patience", type=int, default=5, help="track mode: stop after this many generations without progress")
+    run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
+                     help="track mode: end with a seed-vs-champion exam on every level")
     run.add_argument("--model", default="sonnet", help="Claude model of the organisms (sonnet is Sonnet 5.5)")
     run.add_argument("--effort", default="low")
-    run.add_argument("--trials", type=int, default=3, help="measurement trials per curriculum task")
+    run.add_argument("--trials", type=int, default=3, help="measurement trials per task (track: per current level)")
     run.add_argument("--levels", default="", help="comma-separated curriculum levels to measure; default all")
     run.add_argument("--goals", default=str(HERE / "goals.txt"))
     run.add_argument("--hang-minutes", type=float, default=10)
     run.add_argument("--turn-usd", type=float, default=10, help="spend brake per turn; API price equivalent on a subscription")
     run.add_argument("--memory", default="3g")
     run.add_argument("--cpus", type=float, default=2)
+    run.add_argument("--grade-memory", default="1g", help="memory limit of each grading container")
+    run.add_argument("--grade-cpus", type=float, default=1, help="CPU limit of each grading container")
+    run.add_argument("--parallel", type=int, default=4, help="graded pairs running at once")
     run.add_argument("--port", type=int, default=8199, help="dashboard port")
     commands.add_parser("status", help="print the dashboard's JSON")
     commands.add_parser("stop", help="remove leftover lab containers")
@@ -712,12 +877,16 @@ def main():
     if args.command == "status":
         print(STATE.read_text(encoding="utf-8") if STATE.exists() else "{}")
         return
-    if args.command == "run" and not (1 <= args.population <= 26 and args.trials > 0
-                                      and args.generations >= 0 and 0 < args.minutes < float("inf")
-                                      and 0 < args.hang_minutes < float("inf") and 0 < args.cpus < float("inf")):
-        parser.error("invalid lab limits: population 1–26, positive trials/minutes/hang time/CPUs and nonnegative generations")
+    if args.command == "run" and not (1 <= args.population <= 26 and args.trials > 0 and args.parallel > 0
+                                      and args.patience > 0 and args.generations >= 0
+                                      and 0 < args.minutes < float("inf") and 0 < args.hang_minutes < float("inf")
+                                      and 0 < args.cpus < float("inf") and 0 < args.grade_cpus < float("inf")):
+        parser.error("invalid lab limits: population 1–26, positive trials/parallel/patience/minutes/hang time/CPUs "
+                     "and nonnegative generations")
     if args.command == "run" and args.repair and args.generations != 1:
         parser.error("--repair needs exactly one generation")
+    if args.command == "run" and args.track and (args.repair or args.levels or args.csv_holdout):
+        parser.error("--track chooses its own tasks; do not combine it with --repair, --levels or --csv-holdout")
 
     LAB.mkdir(mode=0o700, exist_ok=True)
     with (LAB / "run.lock").open("a") as run_lock:

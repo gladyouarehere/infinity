@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from genome import copy_genome, export_genome, import_genome
 from lab import Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, quota_block
+from tracks import TRACKS, track_spec
 
 
 SPEC = {"levels": ["5-reuse"], "trials": 3}
@@ -26,7 +27,9 @@ class SelectionTests(unittest.TestCase):
         self.lab = Lab.__new__(Lab)
         self.lab.archive_dir = Path(directory.name) / "archive"
         self.lab.backups = Path(directory.name) / "backups"
-        self.lab.args = SimpleNamespace(from_seed=False, from_genome=None, trials=3, memory="256m", cpus=1)
+        self.lab.args = SimpleNamespace(from_seed=False, from_genome=None, trials=3, grade_memory="256m",
+                                        grade_cpus=1, parallel=1)
+        self.lab.track = None
         self.lab.measurement = SPEC
         self.lab.levels = ["5-reuse"]
         self.lab.env = {"OPENROUTER_API_KEY": "unused"}
@@ -107,7 +110,9 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(lab.generation, 1)
         self.assertEqual(lab.phase, "finished")
         self.assertFalse(lab.pending_grade.exists())
-        self.assertEqual(first.call_args_list, resumed.call_args_list)
+        self.assertEqual([call.args for call in first.call_args_list], [call.args for call in resumed.call_args_list])
+        self.assertEqual([call.kwargs["variants"] for call in first.call_args_list],
+                         [call.kwargs["variants"] for call in resumed.call_args_list])
         self.assertEqual(resumed.call_args.kwargs["variants"], pending["variants"])
         final = json.loads((lab.archive_dir / "g1-b/meta.json").read_text())
         self.assertFalse(final["qualified"])
@@ -129,7 +134,7 @@ class SelectionTests(unittest.TestCase):
                 lab.measure_generation()
         lab.load_champion(self.seed)
         with patch("lab.compare_genomes", side_effect=AssertionError("grading already finished")):
-            lab.measure_generation(json.loads(lab.pending_grade.read_text()))
+            lab.measure_generation(pending=json.loads(lab.pending_grade.read_text()))
         self.assertEqual(lab.champion["id"], winner["id"])
         self.assertFalse(lab.pending_grade.exists())
 
@@ -343,6 +348,55 @@ class OrganismTests(unittest.TestCase):
         self.assertEqual(dispatched, [(1600, "first goal")])
         self.assertEqual(lab.grown_seconds, 0)
         self.assertEqual(other.status, "working")
+
+
+class TrackTests(unittest.TestCase):
+    def test_track_skips_mastered_levels_feeds_back_facts_and_stops_on_a_plateau(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        lab = Lab.__new__(Lab)
+        lab.archive_dir = Path(directory.name) / "archive"
+        lab.args = SimpleNamespace(track="data", trials=3, patience=2, generations=0, exam=True,
+                                   from_seed=True, from_genome=None)
+        lab.track, lab.measurement = TRACKS["data"], track_spec("data", 3)
+        lab.champion, lab.generation, lab.track_state, lab.level = {"id": "g1-a", "digest": "aa"}, 1, None, None
+        lab.publish = lab.ensure_claude = lambda: None
+
+        def task(solved, failures=()):
+            return {"solved": solved, "trials": 3, "seconds": 5.0, "usd": .001, "failures": list(failures)}
+
+        checks = iter([{"tasks": {"log-counts": task(3)}},
+                       {"tasks": {"csv-totals": task(1, ["ran out of time", "wrong or missing totals.json"])}}])
+        exams, plans, goals = [], [], []
+
+        def measure(incumbent, candidate, plan, variants=None, *, report=None):
+            if report.startswith("check-"):
+                return None, next(checks)
+            exams.append((incumbent, candidate, plan))
+            tasks = {"tasks": {name: task(3) for name, _ in plan}}
+            return tasks, tasks
+
+        def measure_generation(plan=None, pending=None):
+            plans.append(plan)
+            return {"winner": None, "baseline": {"tasks": {"csv-totals": task(2, ["ran out of time"]),
+                                                           "log-counts": task(1)}}}
+
+        lab.measure, lab.measure_generation = measure, measure_generation
+        lab.grow_generation = lambda parent: goals.append((parent, lab.goals[0]))
+        lab.run_track(None)
+
+        self.assertEqual(plans, [[["csv-totals", 3], ["log-counts", 1]]] * 2)
+        first, second = (goal for _, goal in goals)
+        self.assertIn("level 2 of 8", first)
+        self.assertIn("one new input of each mastered level (log-counts)", first)
+        self.assertIn("1 of 3 solved", first)
+        self.assertIn("csv-totals: ran out of time; csv-totals: wrong or missing totals.json", first)
+        self.assertIn("2 of 3 solved", second)
+        self.assertEqual([parent for parent, _ in goals], ["g1-a", "g1-a"])
+        self.assertEqual(exams, [("seed", "g1-a", [[level.name, 3] for level in TRACKS["data"]])])
+        report = json.loads((lab.archive_dir.parent / "track-report.json").read_text())
+        self.assertEqual((report["stopped"], report["mastered"]), ("no progress for 2 generations", ["log-counts"]))
+        self.assertEqual(report["exam"]["sessions"]["champion"]["solved"], 3)
 
 
 if __name__ == "__main__":

@@ -99,6 +99,9 @@ function render() {
   document.getElementById("summary").replaceChildren(
     `Generation ${state.generation} · ${state.phase}${blocked} · grown ${seconds(state.grown_seconds)} of ${state.minutes} min · ` +
     `champion: ${state.champion || "–"} · ` +
+    (state.track ? `track ${state.track.track}: level ${Math.min(state.track.level + 1, state.track.levels)} of ` +
+      `${state.track.levels} (${state.track.current || "done"}), mastered ${state.track.mastered.length}, ` +
+      `${state.track.stall} generations without progress · ` : "") +
     `${s.population} organisms on ${s.provider} ${s.model} (${s.effort}) · measured with ${s.trials} trials per task · ` +
     `updated ${new Date(state.updated * 1000).toLocaleTimeString()}`);
   const windows = {};

@@ -3,6 +3,7 @@ import csv
 import json
 from pathlib import Path
 import shutil
+import threading
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -29,8 +30,9 @@ class MeasurementTests(unittest.TestCase):
 
     def compare(self, level, trials, *, variants=None, csv_holdout=False, resume=False):
         return measurement.compare_genomes(*self.genomes, self.root / "report", key="unused",
-                                           levels=[level], trials=trials, memory="256m", cpus=1,
-                                           variants=variants, csv_holdout=csv_holdout, resume=resume)
+                                           cases=measurement.suite_cases([level], trials, csv_holdout),
+                                           spec=measurement.measurement_spec([level], trials, csv_holdout=csv_holdout),
+                                           memory="256m", cpus=1, variants=variants, resume=resume)
 
     def test_reuse_matches_fresh_held_out_variants_and_scores_trusted_relay_metrics(self):
         calls = []
@@ -73,12 +75,29 @@ class MeasurementTests(unittest.TestCase):
         self.assertNotEqual(calls[0][1], calls[2][1])
         self.assertTrue(all(calls[0][2] == call[2] for call in calls))
         self.assertEqual((baseline["solve_rate"], baseline["usd"], baseline["seconds"]), (1, .01, 3))
-        self.assertEqual(candidate["tasks"]["reuse"], {"solved": 2, "trials": 2, "usd": .02, "seconds": 3})
+        self.assertEqual(candidate["tasks"]["reuse"], {"solved": 2, "trials": 2, "usd": .02, "seconds": 3,
+                                                       "failures": []})
         record = json.loads((self.root / "report/reuse/trial-01/candidate/outcome.json").read_text())
         self.assertEqual(record["trace"]["model_calls"], 1)
         self.assertIn("(saved-helper)", record["trace"]["tools"][0]["attempt"])
         self.assertEqual(record["trace"]["tools"][0]["error"], "parse error: " + "x" * 227)
         self.assertEqual(candidate["repeatable"], {"usd": False, "seconds": False})
+
+    def test_single_body_check_runs_trials_in_parallel_and_keeps_each_trial_in_place(self):
+        both_running = threading.Barrier(2)
+
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            both_running.wait(timeout=5)  # breaks unless the two trials run at the same time
+            return {"ok": True, "solved": "trial-01" in str(directory), "seconds": 1, "usd": .01}
+
+        with patch.object(measurement, "run_trial", side_effect=run_trial):
+            incumbent, candidate = measurement.compare_genomes(
+                None, self.genomes[1], self.root / "report", key="unused",
+                cases=measurement.suite_cases(["5-reuse"], 2), spec=measurement.measurement_spec(["5-reuse"], 2),
+                memory="256m", cpus=1, parallel=2)
+        self.assertIsNone(incumbent)
+        self.assertEqual(candidate["tasks"]["reuse"]["solved"], 1)
+        self.assertEqual(candidate["tasks"]["reuse"]["failures"], ["failed the check"])
 
     def test_csv_holdout_is_fresh_matched_and_cannot_displace_log_checks(self):
         inputs = []

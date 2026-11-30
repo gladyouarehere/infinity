@@ -226,11 +226,12 @@ Improve yourself with the curriculum until a run reports "done". Each run is `py
 
 ## Evolution lab
 
-Read [Evolution lab strategy](EVOLUTION-LAB.md) for what survives, how we measure improvement, and how we protect earlier abilities. `lab/lab.py` grows Infinity organisms in Docker and tests their distinct bodies against the current champion. Try one generation with the cold-child reuse check:
+Read [Evolution lab strategy](EVOLUTION-LAB.md) for what survives, how we measure improvement, and how we protect earlier abilities. `lab/lab.py` grows Infinity organisms in Docker and tests their distinct bodies against the current champion. The autonomous [track mode](EVOLUTION-LAB.md#tracks-autonomous-runs) climbs a category of increasingly demanding tasks and writes each generation's goal from the last measurement:
 
 ```sh
-./lab.sh --population 1 --levels 5-reuse  # one generation; dashboard at http://127.0.0.1:8199/
-./lab.sh --levels 5-reuse --generations 0 # resume the same lineage until stopped
+./lab.sh --track data --population 2 --generations 20 --model claude-haiku-5-5  # autonomous run, then a final exam
+./lab.sh --population 1 --levels 5-reuse  # manual suite mode: one generation; dashboard at http://127.0.0.1:8199/
+./lab.sh --levels 5-reuse --generations 0 # manual suite mode: resume the same lineage until stopped
 python3 lab/lab.py status                            # the dashboard's data as JSON
 python3 lab/lab.py stop                              # remove leftover lab containers
 ```
