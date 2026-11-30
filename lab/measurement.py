@@ -36,6 +36,12 @@ LOG_GOAL = (
     "lines_total, level_counts (INFO, WARN, ERROR), and error_users (only users with errors, counted by user)."
 )
 LEVEL_NAMES = ("INFO", "WARN", "ERROR")
+PAIR_RETRIES = 3  # provider outages are usually brief; a lasting one still pauses grading
+RETRY_SECONDS = 60
+
+
+class Incomparable(RuntimeError):
+    """A trial without trusted metrics, such as a provider or relay failure before the deadline."""
 
 
 def log_fixture(variant, rows=None):
@@ -211,7 +217,7 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
     atomic_write_json(directory / "outcome.json", outcome)
     if not metrics_valid:
         reason = "provider/relay failure" if measured["provider_error"] else "missing or invalid trusted metrics"
-        raise RuntimeError(f"Incomparable measurement ({reason}): {directory}")
+        raise Incomparable(f"Incomparable measurement ({reason}): {directory}")
     return outcome
 
 
@@ -292,17 +298,25 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str, cases
                 return
             attempt = directory / f"retry-{time.time_ns()}"
         atomic_write_json(pair, plan)
-        with TemporaryDirectory(prefix="infinity-fixture-") as temporary:
-            fixture = Path(temporary)
-            turn, expected = stage(fixture, variants[trial])
-            hidden = fixture / ".infinity"
-            hidden.mkdir()
-            (hidden / "prompt").write_text(turn[1], encoding="utf-8")
-            atomic_write_json(hidden / "agent-config.json", config)
-            for role in order:
-                results[role][task][trial] = run_trial_with_limits(genomes[role], files[role], fixture,
-                                                                   attempt / role, turn, expected)
-            atomic_write_json(pair, {**plan, "complete": attempt.relative_to(directory).as_posix()})
+        for retry in range(PAIR_RETRIES + 1):
+            try:
+                with TemporaryDirectory(prefix="infinity-fixture-") as temporary:
+                    fixture = Path(temporary)
+                    turn, expected = stage(fixture, variants[trial])
+                    hidden = fixture / ".infinity"
+                    hidden.mkdir()
+                    (hidden / "prompt").write_text(turn[1], encoding="utf-8")
+                    atomic_write_json(hidden / "agent-config.json", config)
+                    for role in order:
+                        results[role][task][trial] = run_trial_with_limits(genomes[role], files[role], fixture,
+                                                                           attempt / role, turn, expected)
+                break
+            except Incomparable:
+                if retry == PAIR_RETRIES:
+                    raise
+                time.sleep(RETRY_SECONDS * (retry + 1))
+                attempt = directory / f"retry-{time.time_ns()}"  # both sides again on the same input
+        atomic_write_json(pair, {**plan, "complete": attempt.relative_to(directory).as_posix()})
 
     jobs = [(task, trial, stage) for task, count, stage in cases for trial in range(count)]
     pool = ThreadPoolExecutor(max_workers=parallel)

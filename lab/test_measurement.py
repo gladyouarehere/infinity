@@ -153,6 +153,24 @@ class MeasurementTests(unittest.TestCase):
         partial = self.root / "report/reuse/trial-02/incumbent/outcome.json"
         self.assertTrue(json.loads(partial.read_text())["provider_error"])
 
+    def test_brief_provider_failure_repeats_both_sides_of_the_pair_without_pausing(self):
+        calls = []
+
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            calls.append((genome, (fixture / turn[3]).read_bytes(), directory))
+            if len(calls) == 2:
+                raise measurement.Incomparable("provider/relay failure")
+            return {"solved": True, "seconds": 10, "usd": .01}
+
+        with patch.object(measurement, "run_trial", side_effect=run_trial), \
+             patch.object(measurement.time, "sleep") as sleep:
+            _, candidate = self.compare("5-reuse", 1, variants=[130])
+        sleep.assert_called_once_with(measurement.RETRY_SECONDS)
+        self.assertEqual([genome for genome, _, _ in calls], [*self.genomes, *self.genomes])
+        self.assertEqual(len({fixture for _, fixture, _ in calls}), 1)
+        self.assertIn("retry-", calls[2][2].as_posix())
+        self.assertEqual(candidate["solved"], 1)
+
     def test_code_checks_use_readonly_sandbox_runner_on_detached_work(self):
         check_args = []
 
@@ -175,12 +193,14 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(candidate["solved"], 2)
         self.assertEqual([args[0] for args in check_args], ["-m", "-c"] * 4)
 
-    def test_missing_provider_cost_invalidates_match(self):
+    def test_lasting_missing_provider_cost_pauses_after_bounded_retries(self):
         with patch.object(measurement.sandbox, "run_candidate", return_value={
             "ok": False, "provider_error": False, "usd": None, "seconds": 3,
-        }):
+        }), patch.object(measurement.time, "sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "missing or invalid trusted metrics"):
                 self.compare("5-reuse", 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list],
+                         [measurement.RETRY_SECONDS * n for n in range(1, measurement.PAIR_RETRIES + 1)])
         self.assertFalse((self.root / "report/summary.json").exists())
 
     def test_body_timeout_counts_as_unsolved_instead_of_pausing_grading(self):

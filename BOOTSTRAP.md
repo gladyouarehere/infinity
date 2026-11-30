@@ -227,3 +227,46 @@ The runner completed all three pairs against `1d3309f` (the source digest matche
 At 158 lines, Infinity's failed eval explicitly opened the log under Claude's isolated CLI directory. A later eval found the file in the Infinity workspace. That is a trace lead, not a demonstrated bug in Lisp's working directory handling. The new samples show another slow pair at 158 lines, but Infinity won the 148-line pair. Keep individual timings in the feedback report; don't infer a size threshold from one run per input.
 
 Local evidence: `.evaluations/haiku-paired-_194s1w2/summary.json`. The improvement turn and held-out verdict have not run. Establish a Claude subscription credential boundary for the growth and grading containers first; don't put the host's reusable login in a grown body's environment or grade that body on the host.
+
+### First autonomous track pilot
+
+`lab/lab.py run --track data --from-genome g7-a --population 2 --generations 20 --model claude-haiku-5-5 --effort low --minutes 4` grew two Haiku organisms per generation and graded on DeepSeek V4.1 Flash with up to four parallel pairs, 1 GB and one CPU per grading container. The track finished all eight levels after four bred generations in 25 minutes. The patience and generation limits never triggered.
+
+| Generation | Champion | Level | Champion result | Event |
+|---:|---|---|---:|---|
+| 7 | g7-a | `log-counts` | 3/3 | mastered on check |
+| 7 | g7-a | `csv-totals` | 3/3 | mastered on check |
+| 7 | g7-a | `csv-dirty` | 2/3 | growth |
+| 8 | g8-a | `csv-dirty` | 3/3 | promoted: median 31 s → 10 s against g7-a |
+| 8 | g8-a | `join-orders`, `nested-orders` | 3/3 each | mastered on check |
+| 8 | g8-a | `sessions` | 2/3 | growth |
+| 9 | g9-a | `sessions` | 3/3 | promoted: 3/3 in 4 s against g8-a's 0/3 |
+| 9 | g9-a | `validate-users` | 3/3 | mastered on check |
+| 9 | g9-a | `merge-contacts` | 1/3 | growth |
+| 10 | g9-a | `merge-contacts` | 1/3 | no promotion: both challengers solved 3/3 but failed one or two regression inputs |
+| 11 | g9-a | `merge-contacts` | 3/3 | mastered from the champion's own score; g11-a failed two regression inputs, g11-b was unchanged |
+
+Final exam on fresh inputs (3 per level):
+
+| Level | Seed | Seed median | g9-a | g9-a median |
+|---|---:|---:|---:|---:|
+| `log-counts` | 3/3 | 15 s | 3/3 | 11 s |
+| `csv-totals` | 2/3 | 28 s | 3/3 | 9 s |
+| `csv-dirty` | 3/3 | 29 s | 3/3 | 6 s |
+| `join-orders` | 3/3 | 20 s | 2/3 | 18 s |
+| `nested-orders` | 3/3 | 26 s | 3/3 | 21 s |
+| `sessions` | 3/3 | 26 s | 3/3 | 5 s |
+| `validate-users` | 3/3 | 26 s | 2/3 | 25 s |
+| `merge-contacts` | 3/3 | 19 s | 1/3 | 27 s |
+| Total | 23/24 | | 20/24 | |
+
+The run cost $0.04 in API-price equivalent for growth on the subscription and $0.18 in OpenRouter grading, including an exam that a provider outage interrupted. Since then, grading retries a pair after such an outage instead of pausing.
+
+What it shows:
+
+- **The track is too easy for a curve.** The seed solves 23 of 24 exam inputs, and six of eight levels passed on a champion check without growth. Reaching the last level says little about capability beyond the grading model.
+- **The gains are speed, not correctness.** The champion has dedicated extensions for CSV and sessions and is three to six times faster there. It lost correctness elsewhere: two timeouts and two `merge-contacts` inputs whose output was right but which also added a source file during the graded task.
+- **Three of three is weak evidence of mastery.** `merge-contacts` scored 1/3, 1/3, 3/3 and then 1/3 in the exam.
+- **An absolute regression gate grows stricter with every level.** In generations 10 and 11, every distinct challenger solved the current level and failed one or two of seven single-input regression checks; the champion failed one too.
+
+Local evidence: `.lab/track-report.json`, `.lab/measure/exam-g9-a-*`. g8-a and g9-a are in [`lab/genomes/`](lab/genomes/).
