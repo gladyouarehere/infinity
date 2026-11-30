@@ -552,7 +552,7 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, key: str, model: 
                     usd, provider_error = relay.metrics()
     except OSError as exc:
         raise SandboxError("cannot prepare grading sandbox") from exc
-    return {"ok": ok, "seconds": seconds, "usd": usd, "provider_error": provider_error}
+    return {"ok": ok, "seconds": seconds, "usd": usd, "provider_error": provider_error, "timed_out": code is None}
 
 
 def run_check(work: Path, args: list[str], *, memory: str, cpus: float) -> bool:

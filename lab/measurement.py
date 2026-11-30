@@ -117,8 +117,12 @@ def trial_trace(work):
         elif kind == "tool" and len(tools) < 32:
             attempt = event.get("attempt")
             status = event.get("status")
-            tools.append({"attempt": attempt[:512] if isinstance(attempt, str) else None,
-                          "status": status if status in ("completed", "error") else None})
+            tool = {"attempt": attempt[:512] if isinstance(attempt, str) else None,
+                    "status": status if status in ("completed", "error") else None}
+            result = event.get("result")
+            if status == "error" and isinstance(result, dict) and isinstance(result.get("error"), str):
+                tool["error"] = result["error"][:240]
+            tools.append(tool)
     return {"model_calls": models, "tools": tools} if models or tools else None
 
 
@@ -176,15 +180,19 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
                                      run_tests=run_tests, inherited_files=files)
             else:
                 grade = observe_turn(work, directory, turn, expected)
+        timed_out = measured.get("timed_out", False)
         outcome = {**grade, "ok": measured["ok"], "provider_error": measured["provider_error"],
                    "seconds": measured["seconds"] if valid_metric(measured["seconds"]) else None,
                    "usd": measured["usd"] if valid_metric(measured["usd"]) else None,
+                   "timed_out": timed_out,
                    "trace": trace,
                    "solved": bool(grade["checks"]) and all(grade["checks"].values())}
     atomic_write_json(directory / "outcome.json", outcome)
     if not metrics_valid:
         reason = "provider/relay failure" if measured["provider_error"] else "missing or invalid trusted metrics"
-        raise RuntimeError(f"Incomparable measurement ({reason}): {'/'.join(directory.parts[-3:])}")
+        if timed_out:
+            reason = f"trial timed out after {TIMEOUT}s without trusted accounting"
+        raise RuntimeError(f"Incomparable measurement ({reason}): {directory}")
     return outcome
 
 

@@ -56,7 +56,8 @@ class MeasurementTests(unittest.TestCase):
             shutil.copytree(staged, work)
             (work / ".infinity/events").write_text(
                 '{"cost":0,"seconds":0}\n{"kind":"model"}\n' +
-                json.dumps({"kind": "tool", "attempt": '[[lisp]]{"code":"(saved-helper)"}', "status": "completed"}) + "\n",
+                json.dumps({"kind": "tool", "attempt": '[[lisp]]{"code":"(saved-helper)"}', "status": "error",
+                            "result": {"error": "parse error: " + "x" * 300}}) + "\n",
                 encoding="utf-8")
             (work / "held-out-stats.json").write_text(json.dumps(result), encoding="utf-8")
             return {"ok": True, "provider_error": False, "usd": .01 if role == "g2-incumbent" else .02, "seconds": 3}
@@ -76,6 +77,7 @@ class MeasurementTests(unittest.TestCase):
         record = json.loads((self.root / "report/reuse/trial-01/candidate/outcome.json").read_text())
         self.assertEqual(record["trace"]["model_calls"], 1)
         self.assertIn("(saved-helper)", record["trace"]["tools"][0]["attempt"])
+        self.assertEqual(record["trace"]["tools"][0]["error"], "parse error: " + "x" * 227)
         self.assertEqual(candidate["repeatable"], {"usd": False, "seconds": False})
 
     def test_csv_holdout_is_fresh_matched_and_cannot_displace_log_checks(self):
@@ -160,6 +162,16 @@ class MeasurementTests(unittest.TestCase):
         }):
             with self.assertRaisesRegex(RuntimeError, "missing or invalid trusted metrics"):
                 self.compare("5-reuse", 1)
+        self.assertFalse((self.root / "report/summary.json").exists())
+
+    def test_incomplete_accounting_reports_a_trial_timeout(self):
+        with patch.object(measurement.sandbox, "run_candidate", return_value={
+            "ok": False, "provider_error": False, "usd": None, "seconds": 120, "timed_out": True,
+        }):
+            with self.assertRaisesRegex(RuntimeError, "trial timed out.*reuse/trial-01/incumbent"):
+                self.compare("5-reuse", 1)
+        outcome = json.loads((self.root / "report/reuse/trial-01/incumbent/outcome.json").read_text())
+        self.assertTrue(outcome["timed_out"])
         self.assertFalse((self.root / "report/summary.json").exists())
 
 

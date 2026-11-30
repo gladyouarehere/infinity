@@ -217,11 +217,13 @@ class DockerSmokeTests(unittest.TestCase):
     def test_crash_before_model_is_zero_cost(self):
         result = self.candidate("(sb-ext:exit :code 9)")
         self.assertEqual((result["ok"], result["usd"], result["provider_error"]), (False, 0.0, False))
+        self.assertFalse(result["timed_out"])
         self.assertFalse(self.output.exists())
 
     def test_timed_out_candidate_is_removed(self):
         result = self.candidate("(sleep 60)", timeout=1)
         self.assertEqual((result["ok"], result["usd"], result["provider_error"]), (False, 0.0, False))
+        self.assertTrue(result["timed_out"])
         self.assertFalse(self.output.exists())
 
 
