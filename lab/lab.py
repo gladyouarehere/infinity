@@ -289,6 +289,7 @@ class Lab:
         self.archive_dir = LAB / "archive"
         self.backups = BACKUPS
         self.champion = None
+        self.claude_bin = None
         self.organisms = []
         self.generation = 0
         self.phase = "starting"
@@ -308,6 +309,10 @@ class Lab:
 
     def save_meta(self, meta):
         atomic_write_json(self.archive_dir / meta["id"] / "meta.json", meta)
+
+    @property
+    def pending_grade(self):
+        return self.archive_dir.parent / "pending-grade.json"
 
     def archived_genome(self, name):
         name = checked_id(name)
@@ -344,60 +349,81 @@ class Lab:
             self.save_champion(seed)
             return
         saved = json.loads(path.read_text(encoding="utf-8"))
-        add_csv = (self.measurement.get("csv_holdout")
-                   and saved["measurement"] == {key: value for key, value in self.measurement.items()
-                                                if key != "csv_holdout"})
-        if saved["measurement"] != self.measurement and not add_csv:
+        old_csv = {key: value for key, value in self.measurement.items() if key != "csv_format"}
+        no_csv = {key: value for key, value in old_csv.items() if key != "csv_holdout"}
+        widen_csv = self.measurement.get("csv_holdout") and saved["measurement"] in (old_csv, no_csv)
+        if saved["measurement"] != self.measurement and not widen_csv:
             raise ValueError("champion was verified under different grading settings; use the same settings, --from-genome, or --from-seed")
         meta = self.archived_genome(saved["id"])
         if meta["digest"] != saved["digest"]:
             raise ValueError(f"archived champion does not match its saved digest: {saved['id']}")
-        if add_csv:
+        if widen_csv and saved["measurement"] != self.measurement:
             self.save_champion(meta)
         else:
             self.champion = meta
 
-    def measure(self, incumbent, candidate, variants=None):
+    def measure(self, incumbent, candidate, variants=None, *, report=None):
         if not self.env.get("OPENROUTER_API_KEY"):
             raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
-        out = self.archive_dir.parent / "measure" / f"{candidate}-{time.time_ns()}"
+        out = self.archive_dir.parent / "measure" / (report or f"{candidate}-{time.time_ns()}")
         return compare_genomes(
             self.archive_dir / incumbent, self.archive_dir / candidate, out,
             key=self.env["OPENROUTER_API_KEY"], levels=self.levels, trials=self.args.trials,
             memory=self.args.memory, cpus=self.args.cpus, variants=variants,
-            csv_holdout=self.measurement.get("csv_holdout", False))
+            csv_holdout=self.measurement.get("csv_holdout", False), resume=report is not None)
 
-    def measure_generation(self):
-        incumbent = self.champion["id"]
-        seen = {self.champion["digest"]: incumbent}
+    def measure_generation(self, pending=None):
+        if pending is None:
+            pending = {
+                "generation": self.generation, "run": time.time_ns(), "measurement": self.measurement,
+                "incumbent": self.champion["id"], "incumbent_digest": self.champion["digest"],
+                "variants": [secrets.randbits(64) for _ in range(self.args.trials)],
+                "bodies": {m["id"]: m["digest"] for m in self.archive()
+                           if m["generation"] == self.generation and m.get("digest")},
+            }
+            atomic_write_json(self.pending_grade, pending)
+        self.generation = pending["generation"]
+        incumbent = pending["incumbent"]
+        champion = self.champion
+        if champion["id"] == pending.get("winner") and champion["digest"] == pending["bodies"][champion["id"]]:
+            self.pending_grade.unlink()
+            return
+        if (champion["id"], champion["digest"]) != (incumbent, pending["incumbent_digest"]):
+            raise ValueError("saved champion changed during pending grading")
+        cohort = [self.archived_genome(name) for name in sorted(pending["bodies"])]
+        if any(meta["digest"] != pending["bodies"][meta["id"]] for meta in cohort):
+            raise ValueError("archived body changed during pending grading")
+        seen = {champion["digest"]: incumbent}
         eligible = []
-        variants = [secrets.randbits(64) for _ in range(self.args.trials)]
-        for meta in self.archive():
-            if meta["generation"] != self.generation or not meta.get("digest"):
-                continue
+        for meta in cohort:
             digest = meta["digest"]
             if digest in seen:
                 meta["duplicate_of"] = seen[digest]
                 self.save_meta(meta)
                 continue
             seen[digest] = meta["id"]
-            meta.update(baseline_id=incumbent, measurement=self.measurement)
+            report = f"{meta['id']}-{pending['run']}"
+            meta.update(baseline_id=incumbent, measurement=self.measurement, report=report)
             self.phase = f"measuring {meta['id']} against {incumbent}"
             self.publish()
             try:
-                baseline, candidate = self.measure(incumbent, meta["id"], variants)
-            except Exception as error:
-                meta.update(qualified=False, measure_error=excerpt(str(error), 500))
+                baseline, candidate = self.measure(incumbent, meta["id"], pending["variants"], report=report)
+            except (Exception, KeyboardInterrupt) as error:
+                meta.update(qualified=None, measure_error=excerpt(str(error) or "interrupted", 500))
                 self.save_meta(meta)
-                self.phase = f"measurement failed: {meta['id']}"
+                self.phase = f"grading paused: {meta['id']}"
                 self.publish()
                 raise
             meta.update(score=candidate, baseline=baseline, qualified=improves(candidate, baseline))
+            meta.pop("measure_error", None)
             self.save_meta(meta)
             if meta["qualified"]:
                 eligible.append(meta)
         if eligible:
-            self.save_champion(min(eligible, key=rank_key))
+            winner = min(eligible, key=rank_key)
+            atomic_write_json(self.pending_grade, {**pending, "winner": winner["id"]})
+            self.save_champion(winner)
+        self.pending_grade.unlink()
 
     # organisms
     def post(self, organism, text):
@@ -556,10 +582,7 @@ class Lab:
             atomic_write_json(STATE, snapshot)
 
     def run(self):
-        if not (Path.home() / ".claude" / ".credentials.json").is_file():
-            raise ValueError("log in with the Claude CLI before starting the lab")
         self.archive_dir.mkdir(exist_ok=True)
-        self.claude_bin = claude_binary()
         self.phase = "building the organism image"
         self.publish()
         # Attestation timestamps change the OCI index ID even when the runtime image is identical.
@@ -582,13 +605,27 @@ class Lab:
                 target.rename(self.archive_dir / "seed")
         seed = self.archived_genome("seed")
         self.measurement["seed"] = seed["digest"]
+        pending = None
+        if self.pending_grade.exists():
+            pending = json.loads(self.pending_grade.read_text(encoding="utf-8"))
+            if (pending["measurement"] != self.measurement or self.args.from_seed or self.args.from_genome):
+                raise ValueError("resume pending grading with the original grading settings and without changing the champion")
         self.load_champion(seed)
-        draft = self.archived_genome(self.args.repair) if self.args.repair else None
         generations = [meta["generation"] for meta in self.archive()]
         generations.extend(read_record(path, checked_id(path.stem))["generation"] for path in self.backups.glob("*.json"))
         self.generation = max(generations)
         bred = 0
+        if pending is not None:
+            latest = self.generation
+            self.measure_generation(pending)
+            self.generation = latest
+            bred = 1
         while not self.args.generations or bred < self.args.generations:
+            if self.claude_bin is None:
+                if not (Path.home() / ".claude" / ".credentials.json").is_file():
+                    raise ValueError("log in with the Claude CLI before starting lab growth")
+                self.claude_bin = claude_binary()
+            draft = self.archived_genome(self.args.repair) if self.args.repair else None
             self.generation += 1
             parent = (draft or self.champion)["id"]
             self.organisms = []

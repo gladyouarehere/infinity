@@ -23,6 +23,8 @@ The body is the archived `src/` tree, not the model weights, the running process
 
 A failed candidate never replaces the champion. Keep its draft and give Infinity the observed regression and access to the last good body for comparison. It chooses how to keep the gain and recover the lost behavior. The repaired source is a new candidate and must pass the same gate. This is regression repair, not retraining or replaying the evolutionary history.
 
+If grading is interrupted, run the lab again with the same grading settings and without `--from-seed` or `--from-genome`. It resumes the archived cohort before growing anything. It keeps completed pairs, runs both sides of an unfinished pair again on the same input, and leaves interrupted artifacts separate. A pending generation counts toward `--generations`; the default one-generation run finishes grading and stops without needing Claude login.
+
 Work may overlap grading, but a verdict belongs to exactly one frozen digest. Further edits are speculative until tested; they never inherit an earlier verdict. If a regression is discovered after promotion, use archived champions to identify the last good body and repair or restore it without replaying the lineage.
 
 ## Backup and rollback
@@ -37,6 +39,6 @@ To repair a nonwinner without promoting it, run `./lab.sh --levels 5-reuse --pop
 
 - The lab uses one saved champion, initially the frozen seed. Each generation's distinct challengers face that champion on the same configured tasks. All candidate trials must pass. A challenger must solve more trials, cut cost by at least 10%, or cut time by at least 10% at no higher cost. An efficiency promotion also needs that gain on a majority of paired trials of at least one task, with at least two winning pairs. The champion and paired reports survive lab restarts.
 - Growth still uses the normal workspace and a Claude subscription login inside its container. Only `src/` is inherited, but it is not yet the only writable project tree. Grading uses the separate networkless OpenRouter sandbox; it does not mount the subscription or archive. See [launch and credential notes](README.md#evolution-lab).
-- The scorer runs paired cases sequentially and tests configured skills, not a curriculum that accumulates them automatically. Log reuse and the optional CSV holdout generate fresh variants. Per-trial reports retain bounded tool-call excerpts from the graded body for diagnosis, not as trusted promotion evidence. Parallel correctness screening is still separate work.
+- The scorer runs paired cases sequentially and tests configured skills, not a curriculum that accumulates them automatically. Log reuse and the optional CSV holdout generate fresh variants; CSV varies column order and includes quoted commas, escaped quotes, and CRLF. Widening the CSV gate retains the incumbent as the comparison body, not proof that it passes the wider gate. Reports retain bounded tool-call excerpts for diagnosis, not as trusted promotion evidence. Parallel correctness screening is still separate work.
 
 Update this document when changing the experimental design or promotion rule. Put run-specific traces and numbers in the experiment report, not here.

@@ -1,6 +1,8 @@
 """Match champion and challenger in fresh sandboxes; keep grading and metrics outside."""
 from collections import Counter
+import csv
 from functools import partial
+import io
 import json
 from math import isfinite
 from pathlib import Path
@@ -9,6 +11,7 @@ import secrets
 import shutil
 from statistics import median
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
@@ -67,27 +70,31 @@ def measurement_spec(levels, trials, *, csv_holdout=False):
     return {"protocol": "matched-sandbox-v2", "levels": [name for name in names if not levels or name in levels],
             "trials": trials, "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
             "pin": DEFAULT_PIN, "timeout": TIMEOUT, "max_usd": DEFAULT_MAX_COST,
-            **({"csv_holdout": True} if csv_holdout else {})}
+            **({"csv_holdout": True, "csv_format": "quoted-shuffled-v1"} if csv_holdout else {})}
 
 
 def csv_fixture(work, variant):
     rng = random.Random(variant)
     relative = "data/sales.csv"
-    rows = ["region,product,units,price_cents"]
+    columns = ["region", "product", "units", "price_cents"]
+    rng.shuffle(columns)
+    text = io.StringIO(newline="")
+    writer = csv.DictWriter(text, columns, lineterminator="\r\n")
+    writer.writeheader()
     totals = {}
-    for _ in range(rng.randint(12, 24)):
-        region = rng.choice(("north", "south", "east", "west"))
+    for row in range(rng.randint(12, 24)):
+        region = "north, coast" if row == 0 else rng.choice(("north", "south", "east", "west"))
         units, price = rng.randint(1, 20), rng.randint(50, 2500)
-        product = rng.choice(("widget", "gadget"))
-        rows.append(f"{region},{product},{units},{price}")
+        product = 'widget "large", pack' if row == 0 else rng.choice(("widget", "gadget"))
+        writer.writerow(dict(region=region, product=product, units=units, price_cents=price))
         total = totals.setdefault(region, {"orders": 0, "units": 0, "revenue_cents": 0})
         total["orders"] += 1
         total["units"] += units
         total["revenue_cents"] += units * price
-    text = "\n".join(rows) + "\n"
+    data = text.getvalue()
     (work / relative).parent.mkdir(parents=True, exist_ok=True)
-    (work / relative).write_text(text, encoding="utf-8")
-    return {**TASKS["csv-totals"], "files": {relative: text}, "expected": {"totals.json": totals}}
+    (work / relative).write_bytes(data.encode("utf-8"))
+    return {**TASKS["csv-totals"], "files": {relative: data}, "expected": {"totals.json": totals}}
 
 
 def trial_trace(work):
@@ -196,7 +203,8 @@ def score(tasks):
 
 
 def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str, levels: list[str],
-                    trials: int, memory: str, cpus: float, variants=None, csv_holdout=False) -> tuple[dict, dict]:
+                    trials: int, memory: str, cpus: float, variants=None, csv_holdout=False,
+                    resume=False) -> tuple[dict, dict]:
     """Return (champion score, challenger score), or reject the match as incomparable."""
     spec = measurement_spec(levels, trials, csv_holdout=csv_holdout)
     tasks = [task for level in LEVELS if level["name"] in spec["levels"] for task in tasks_of(level)]
@@ -211,17 +219,39 @@ def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str,
     }}, max_usd=DEFAULT_MAX_COST)
     config["trace_tool_arguments"] = True
     run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus)
-    output.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(output / "settings.json", {**spec, "memory": memory, "cpus": cpus,
-                                                "genomes": {role: path.name for role, path in genomes.items()}})
+    if variants is None:
+        variants = [secrets.randbits(64) for _ in range(trials)]
+    settings = {**spec, "memory": memory, "cpus": cpus, "variants": list(variants),
+                "genomes": {role: path.name for role, path in genomes.items()}}
+    output.mkdir(parents=True, exist_ok=resume)
+    settings_path = output / "settings.json"
+    if settings_path.exists():
+        if json.loads(settings_path.read_text(encoding="utf-8")) != settings:
+            raise ValueError(f"grading settings changed: {output}")
+    else:
+        atomic_write_json(settings_path, settings)
     for task_index, task in enumerate(tasks):
         for trial in range(trials):
             directory = output / task / f"trial-{trial + 1:02d}"
+            order = tuple(genomes) if (task_index * trials + trial) % 2 == 0 else tuple(reversed(genomes))
+            variant = variants[trial] if task == "reuse" or task == "csv-totals" and csv_holdout else None
+            plan = {"order": list(order), "variant": variant}
+            pair = directory / "pair.json"
+            attempt = directory
+            if pair.exists():
+                saved = json.loads(pair.read_text(encoding="utf-8"))
+                previous = saved.pop("complete", None)
+                if saved != plan:
+                    raise ValueError(f"grading fixture changed: {directory}")
+                if previous is not None:
+                    for role in order:
+                        result = directory / previous / role / "outcome.json"
+                        results[role][task].append(json.loads(result.read_text(encoding="utf-8")))
+                    continue
+                attempt = directory / f"retry-{time.time_ns()}"
+            atomic_write_json(pair, plan)
             with TemporaryDirectory(prefix="infinity-fixture-") as temporary:
                 fixture = Path(temporary)
-                variant = None
-                if task == "reuse" or task == "csv-totals" and csv_holdout:
-                    variant = secrets.randbits(64) if variants is None else variants[trial]
                 if task == "csv-totals" and csv_holdout:
                     csv = csv_fixture(fixture, variant)
                     turn = ("single", csv["prompt"], "totals.json", "data/sales.csv")
@@ -232,11 +262,10 @@ def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str,
                 hidden.mkdir()
                 (hidden / "prompt").write_text(turn[1], encoding="utf-8")
                 atomic_write_json(hidden / "agent-config.json", config)
-                order = tuple(genomes) if (task_index * trials + trial) % 2 == 0 else tuple(reversed(genomes))
-                atomic_write_json(directory / "pair.json", {"order": list(order), "variant": variant})
                 for role in order:
-                    outcome = run_trial_with_limits(genomes[role], files[role], fixture, directory / role, turn, expected)
+                    outcome = run_trial_with_limits(genomes[role], files[role], fixture, attempt / role, turn, expected)
                     results[role][task].append(outcome)
+                atomic_write_json(pair, {**plan, "complete": attempt.relative_to(directory).as_posix()})
     summary = {role: score(scores) for role, scores in results.items()}
     # A median can move on one outlier. Check for repeated gains within the same fixtures too.
     repeated = {"usd": False, "seconds": False}

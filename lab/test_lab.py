@@ -69,15 +69,60 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different grading settings"):
             lab.load_champion(self.seed)
 
-    def test_interrupted_comparison_keeps_the_saved_champion(self):
-        self.archive("g1-a", 1, "would qualify")
+    def test_restart_grades_the_archived_cohort_before_growing_again(self):
+        lab = self.lab
+        winner = self.archive("g1-a", 1, "would qualify")
         self.archive("g1-b", 1, "provider error")
-        self.lab.generation = 1
-        with patch("lab.compare_genomes", side_effect=[(score(3, .04), score(3, .02)), RuntimeError("provider failed")]):
+        lab.generation = 1
+        lab.measurement = {**SPEC, "seed": self.seed["digest"], "image": "test-image",
+                           "sandbox_limits": {"memory": "256m", "cpus": 1}}
+        lab.save_champion(self.seed)
+        with patch("lab.compare_genomes", side_effect=[(score(3, .04), score(3, .02)),
+                                                      RuntimeError("provider failed")]) as first:
             with self.assertRaisesRegex(RuntimeError, "provider failed"):
-                self.lab.measure_generation()
-        self.lab.load_champion(self.seed)
-        self.assertEqual(self.lab.champion["id"], "seed")
+                lab.measure_generation()
+        self.assertEqual(lab.champion["id"], "seed")
+        pending = json.loads(lab.pending_grade.read_text())
+        failed = json.loads((lab.archive_dir / "g1-b/meta.json").read_text())
+        self.assertIsNone(failed["qualified"])
+        lab.champion = None
+        lab.measurement = SPEC.copy()
+        lab.args.generations = 1
+        with patch("lab.LAB", lab.archive_dir.parent), patch("lab.snapshot_base"), \
+             patch("lab.docker", return_value=SimpleNamespace(stdout="test-image")), \
+             patch("lab.claude_binary", side_effect=AssertionError("resume must not start growth")), \
+             patch("lab.compare_genomes", side_effect=[(score(3, .04), score(3, .02)),
+                                                      (score(3, .04), score(3, .039))]) as resumed:
+            lab.run()
+        self.assertEqual(lab.champion["id"], winner["id"])
+        self.assertEqual(lab.generation, 1)
+        self.assertEqual(lab.phase, "finished")
+        self.assertFalse(lab.pending_grade.exists())
+        self.assertEqual(first.call_args_list, resumed.call_args_list)
+        self.assertEqual(resumed.call_args.kwargs["variants"], pending["variants"])
+        final = json.loads((lab.archive_dir / "g1-b/meta.json").read_text())
+        self.assertFalse(final["qualified"])
+        self.assertNotIn("measure_error", final)
+
+    def test_restart_after_promotion_does_not_grade_again_or_roll_back_the_winner(self):
+        lab = self.lab
+        winner = self.archive("g1-a", 1, "winner")
+        lab.generation = 1
+        save_champion = lab.save_champion
+
+        def publish_then_stop(meta):
+            save_champion(meta)
+            raise KeyboardInterrupt
+
+        with patch.object(lab, "save_champion", side_effect=publish_then_stop), \
+             patch("lab.compare_genomes", return_value=(score(3, .04), score(3, .02))):
+            with self.assertRaises(KeyboardInterrupt):
+                lab.measure_generation()
+        lab.load_champion(self.seed)
+        with patch("lab.compare_genomes", side_effect=AssertionError("grading already finished")):
+            lab.measure_generation(json.loads(lab.pending_grade.read_text()))
+        self.assertEqual(lab.champion["id"], winner["id"])
+        self.assertFalse(lab.pending_grade.exists())
 
     def test_adding_csv_keeps_the_incumbent_without_resetting_the_lineage(self):
         winner = self.archive("g1-a", 1, "log champion")
@@ -88,6 +133,11 @@ class SelectionTests(unittest.TestCase):
         saved = json.loads((self.lab.archive_dir.parent / "champion.json").read_text())
         self.assertEqual(saved["id"], "g1-a")
         self.assertTrue(saved["measurement"]["csv_holdout"])
+        self.lab.measurement = {**SPEC, "csv_holdout": True, "csv_format": "quoted-shuffled-v1"}
+        self.lab.load_champion(self.seed)
+        saved = json.loads((self.lab.archive_dir.parent / "champion.json").read_text())
+        self.assertEqual(saved["id"], "g1-a")
+        self.assertEqual(saved["measurement"]["csv_format"], "quoted-shuffled-v1")
 
     def test_efficiency_does_not_excuse_a_correctness_regression(self):
         self.assertFalse(improves(score(2, .01), score(3, .04)))

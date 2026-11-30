@@ -27,10 +27,10 @@ class MeasurementTests(unittest.TestCase):
             (genome / ".infinity").mkdir()
             (genome / ".infinity/events").touch()
 
-    def compare(self, level, trials, *, variants=None, csv_holdout=False):
+    def compare(self, level, trials, *, variants=None, csv_holdout=False, resume=False):
         return measurement.compare_genomes(*self.genomes, self.root / "report", key="unused",
                                            levels=[level], trials=trials, memory="256m", cpus=1,
-                                           variants=variants, csv_holdout=csv_holdout)
+                                           variants=variants, csv_holdout=csv_holdout, resume=resume)
 
     def test_reuse_matches_fresh_held_out_variants_and_scores_trusted_relay_metrics(self):
         calls = []
@@ -84,6 +84,9 @@ class MeasurementTests(unittest.TestCase):
         def run_trial(genome, files, fixture, directory, turn, expected, **settings):
             if turn[3] == "data/sales.csv":
                 text = (fixture / turn[3]).read_text()
+                self.assertIn(b"\r\n", (fixture / turn[3]).read_bytes())
+                self.assertIn('"north, coast"', text)
+                self.assertIn('"widget ""large"", pack"', text)
                 inputs.append(text)
                 totals = {}
                 for row in csv.DictReader(text.splitlines()):
@@ -100,7 +103,34 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(set(candidate["tasks"]), {"reuse", "csv-totals"})
         self.assertEqual(inputs, [inputs[0], inputs[0], inputs[2], inputs[2]])
         self.assertNotEqual(inputs[0], inputs[2])
+        self.assertNotEqual(inputs[0].splitlines()[0], inputs[2].splitlines()[0])
         self.assertEqual(candidate["repeatable"], {"usd": True, "seconds": False})
+
+    def test_resume_reuses_complete_pairs_and_repeats_both_sides_of_a_partial_pair(self):
+        calls = []
+
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            calls.append((genome, (fixture / turn[3]).read_bytes()))
+            outcome = {"solved": True, "seconds": 10, "usd": .01 if genome == self.genomes[1] else .02}
+            if len(calls) == 4:
+                outcome.update(solved=False, usd=None, provider_error=True)
+            measurement.atomic_write_json(directory / "outcome.json", outcome)
+            if outcome.get("provider_error"):
+                raise RuntimeError("provider failed")
+            return outcome
+
+        with patch.object(measurement, "run_trial", side_effect=run_trial):
+            with self.assertRaisesRegex(RuntimeError, "provider failed"):
+                self.compare("5-reuse", 2, variants=[130, 131])
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                self.compare("5-reuse", 2, variants=[130, 132], resume=True)
+            _, candidate = self.compare("5-reuse", 2, variants=[130, 131], resume=True)
+        self.assertEqual([role for role, _ in calls], [*self.genomes, *self.genomes[::-1], *self.genomes[::-1]])
+        self.assertEqual(calls[2:4], calls[4:])
+        self.assertEqual(candidate["solved"], 2)
+        self.assertTrue(candidate["repeatable"]["usd"])
+        partial = self.root / "report/reuse/trial-02/incumbent/outcome.json"
+        self.assertTrue(json.loads(partial.read_text())["provider_error"])
 
     def test_code_checks_use_readonly_sandbox_runner_on_detached_work(self):
         check_args = []
