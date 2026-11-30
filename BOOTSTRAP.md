@@ -203,10 +203,27 @@ Local evidence: `.evaluations/haiku-anthropic-ihyz7vk3/summary.json`; pilot inpu
 
 ### Start here
 
-1. **Make the matched run produce a reusable report.** Work in the lab/evaluation layer. Reuse `LOG_GOAL` and external exact-JSON grading from [`lab/measurement.py`](lab/measurement.py) and the event handling in [`evaluation/harness_compare.py`](evaluation/harness_compare.py). The existing `harness_compare.py` CLI is OpenRouter-based; the ad hoc Anthropic runner was not checked in. Use `omp --model=anthropic/claude-haiku-5-5 --thinking=low` with OAuth, and Infinity's `claude` transport with the exact same model ID and requested effort. Verify the resolved model on both sides and stop on auth, quota or routing failure without falling back. Start with a few fresh variants near the 158-line case, paired and sequential. The lab's current `log_fixture()` only makes 12–35 lines; use larger variants of the same schema, not a different problem. Keep process-start-to-exit timing comparable and collect startup, model and tool timings where observable. Report per trial: input size, correctness, runtime, calls, tool errors and measured usage if available. Keep reports on the host; send only results and relevant trace excerpts to Infinity.
+1. **Done: make the matched run produce a reusable report.** [`lab/anthropic_compare.py`](lab/anthropic_compare.py) uses the lab's log goal and external exact-JSON grader with the shared harness event readers. It verifies the resolved Haiku model on both sides and stops on authentication, quota or routing failure without falling back.
+
+   Run `python3 lab/anthropic_compare.py 1d3309f` for the trusted seed comparison. The runner snapshots only committed `src/`, alternates three fresh paired log inputs, and requires a current OMP Anthropic OAuth login and a first-party Claude Code subscription login. It writes per-trial correctness, timings, calls, errors and usage to `.evaluations/haiku-paired-*/summary.json`, even if it stops early. Usage is API-price equivalent, not billed subscription spend; missing metrics stay null. OMP tool durations are measured between received RPC events. Infinity transport timings can include MCP tool execution. This host runner is for trusted revisions only, not lab-grown bodies.
+
 2. **Give Infinity one analysis-and-improvement turn.** Send the report as the next normal lab goal, not as a change to the system prompt or a new built-in tool. Label what is measured, what is suspected, and which run is being compared. Report slow trials rather than only the median. For example:
 
    > Your benchmark report shows your results alongside Oh My Pi's on the same task. Investigate any verified slowdown. Make your results no less correct and reduce the time needed on new inputs. The next measurement starts from your saved body in a fresh workspace with no conversation history.
 
 3. **Test the saved body and return the verdict.** Use unseen variants and identical conditions for OMP, the fresh candidate and the last accepted Infinity body. Keep the candidate only with no correctness regression and a repeatable gain over the incumbent; a single fast run is not enough. If there is no reliable gain or the candidate changes nothing, keep the incumbent. Return the measured comparison and keep/reject reason either way. Keep the grader, expected outputs and held-out inputs outside the growth workspace; never run grown code on the host to make Anthropic auth convenient. The manual pilot ran the known seed; an Anthropic run of a grown body needs its own container and an explicit credential boundary. The networkless OpenRouter scorer does not currently provide that Anthropic path. Preserve the subscription-only constraint and do not silently substitute OpenRouter.
 4. **Stop after one complete cycle.** Record the baseline, report delivered, candidate digest, held-out comparison and keep/reject reason. Only automate further cycles once that feedback path actually works. Do not increase population or reward source changes for their own sake.
+
+### First checked-in runner result
+
+The runner completed all three pairs against `1d3309f` (the source digest matched the frozen lab seed). Both harnesses solved all three with verified `claude-haiku-5-5` on Anthropic subscriptions. Both requested `low`; effective reasoning budgets were not measured.
+
+| Input lines | OMP cold seconds | Infinity cold seconds | Tool calls OMP / Infinity | Model replies OMP / Infinity |
+|---:|---:|---:|---:|---:|
+| 148 | 14.595 | 11.061 | 4 / 2 | 5 / 3 |
+| 158 | 7.616 | 16.286 | 2 / 5 | 3 / 6 |
+| 168 | 7.655 | 13.773 | 2 / 3 | 3 / 4 |
+
+At 158 lines, Infinity's failed eval explicitly opened the log under Claude's isolated CLI directory. A later eval found the file in the Infinity workspace. That is a trace lead, not a demonstrated bug in Lisp's working directory handling. The new samples show another slow pair at 158 lines, but Infinity won the 148-line pair. Keep individual timings in the feedback report; don't infer a size threshold from one run per input.
+
+Local evidence: `.evaluations/haiku-paired-_194s1w2/summary.json`. The improvement turn and held-out verdict have not run. Establish a Claude subscription credential boundary for the growth and grading containers first; don't put the host's reusable login in a grown body's environment or grade that body on the host.

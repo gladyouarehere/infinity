@@ -32,13 +32,14 @@ LOG_GOAL = (
 LEVEL_NAMES = ("INFO", "WARN", "ERROR")
 
 
-def log_fixture(variant):
+def log_fixture(variant, rows=None):
     rng = random.Random(variant)
     levels, errors, lines = Counter(), Counter(), []
-    for row in range(rng.randint(12, 35)):
+    for row in range(rng.randint(12, 35) if rows is None else rows):
         level = rng.choice(LEVEL_NAMES)
         user = rng.choice(("alice", "marco", "li", "amina", "noor"))
-        lines.append(f"2026-11-19T14:00:{row:02d}Z {level} user={user} event=request")
+        minute, second = divmod(row, 60)
+        lines.append(f"2026-11-19T14:{minute:02d}:{second:02d}Z {level} user={user} event=request")
         levels[level] += 1
         if level == "ERROR":
             errors[user] += 1

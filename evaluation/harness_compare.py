@@ -557,11 +557,12 @@ def reuse_evidence(events, turn, fingerprints, omp):
 
 
 def invoke_infinity(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX_COST,
-                    pin_provider=None, source=None, progress_cb=None, total_deadline=None):
+                    pin_provider=None, source=None, progress_cb=None, total_deadline=None,
+                    provider="openrouter", model=MODEL, reasoning=REASONING, env=None):
     hidden = work / ".infinity"
     hidden.mkdir(exist_ok=True)
     (hidden / "prompt").write_text(turns[0][1], encoding="utf-8")
-    orch = {"provider": "openrouter", "model": MODEL, "reasoning": REASONING}
+    orch = {"provider": provider, "model": model, "reasoning": reasoning}
     if pin_provider:
         orch["routing"] = {"only": [pin_provider], "allow_fallbacks": False}
     config = build_agent_config({"orchestrator": orch}, max_usd=max_cost)
@@ -581,11 +582,16 @@ def invoke_infinity(work, directory, turns, timeout, observe, *, max_cost=DEFAUL
     budget_reached = False
     command = ["sh", "-c", 'out=$1; err=$2; shift 2; exec "$@" > "$out" 2> "$err"',
                "trace", str(stdout), str(stderr), "sbcl", "--script", str(HERE / "bench-agent.lisp")]
-    env = {**os.environ, "INFINITY_PROVIDER": "openrouter"}
+    env = {**(os.environ if env is None else env), "INFINITY_PROVIDER": provider}
     if source and not (work / "src/load.lisp").is_file():
         env["INFINITY_SOURCE_ROOT"] = str(source)
+
+    def run():
+        code, _, _ = run_child(command, cwd=work, timeout=timeout, env=env)
+        return code, time.monotonic() - started
+
     with ThreadPoolExecutor(max_workers=1) as executor:
-        child = executor.submit(run_child, command, cwd=work, timeout=timeout, env=env)
+        child = executor.submit(run)
         while not child.done():
             events = read_events(trace)
             if len(events) > seen_events:
@@ -620,10 +626,9 @@ def invoke_infinity(work, directory, turns, timeout, observe, *, max_cost=DEFAUL
                     boundary = True
             time.sleep(0.05)
         try:
-            code, _, _ = child.result()
+            code, elapsed = child.result()
         except (TimeoutError, OSError) as exc:
-            error = str(exc)
-    elapsed = time.monotonic() - started
+            error, elapsed = str(exc), time.monotonic() - started
     if trace.is_file():
         shutil.copy2(trace, directory / "raw.jsonl")
     all_events = read_events(trace)
@@ -652,10 +657,13 @@ def invoke_infinity(work, directory, turns, timeout, observe, *, max_cost=DEFAUL
 
 
 def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX_COST,
-               mode="everyday", pin_provider=None, progress_cb=None, total_deadline=None):
-    model_arg = f"openrouter/{MODEL}@{pin_provider}" if (mode == "controlled" and pin_provider) else f"openrouter/{MODEL}"
+               mode="everyday", pin_provider=None, progress_cb=None, total_deadline=None,
+               provider="openrouter", model=MODEL, reasoning=REASONING, env=None):
+    model_arg = f"{provider}/{model}"
+    if mode == "controlled" and pin_provider:
+        model_arg += f"@{pin_provider}"
     command = ["omp", "--mode", "rpc", "--no-ui", "--no-session", "--no-prewalk", "--offline",
-               "--auto-approve", "--model", model_arg, "--thinking", REASONING,
+               "--auto-approve", "--model", model_arg, "--thinking", reasoning,
                "--max-time", str(timeout), "--max-cost", str(max_cost)]
     started = time.monotonic()
     startup_seconds = None
@@ -664,10 +672,11 @@ def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX
     with (directory / "raw.jsonl").open("wb") as trace, (directory / "stderr").open("wb") as err:
         try:
             with selectors.DefaultSelector() as selector:
-                env = {**os.environ, "OPENROUTER_API_KEY": load_openrouter_key()}
+                child_env = ({**os.environ, "OPENROUTER_API_KEY": load_openrouter_key()}
+                             if env is None else env.copy())
                 if mode == "controlled":
-                    env["PI_OPENROUTER_RESPONSES"] = "0"
-                proc = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.PIPE,
+                    child_env["PI_OPENROUTER_RESPONSES"] = "0"
+                proc = subprocess.Popen(command, cwd=work, env=child_env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=err, start_new_session=True)
                 pid = proc.pid
                 deadline = started + timeout
@@ -708,23 +717,22 @@ def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX
                             if not event.get("success"):
                                 raise RuntimeError(event.get("error") or "OMP get_state failed")
                             info = event.get("data") or {}
-                            model = info.get("model") or {}
-                            compat = model.get("compat") or {}
+                            selected = info.get("model") or {}
+                            compat = selected.get("compat") or {}
                             state = {
                                 "thinking": info.get("thinkingLevel"),
-                                "model": model.get("id"),
-                                "provider": model.get("provider"),
+                                "model": selected.get("id"),
+                                "provider": selected.get("provider"),
                                 "openrouter_routing": compat.get("openRouterRouting"),
-                                "openrouter_api": "chat-completions" if mode == "controlled" else "responses",
+                                "openrouter_api": (("chat-completions" if mode == "controlled" else "responses")
+                                                   if provider == "openrouter" else None),
                             }
                             startup_seconds = time.monotonic() - started
                             if progress_cb:
                                 progress_cb("ready", f"boot {startup_seconds:.2f}s", total_deadline)
                             break
-                    if (state.get("thinking"), state.get("model"), state.get("provider")) != (
-                        REASONING, MODEL, "openrouter"
-                    ):
-                        raise RuntimeError("OMP did not confirm the requested model/provider and max effort")
+                    if (state.get("thinking"), state.get("model"), state.get("provider")) != (reasoning, model, provider):
+                        raise RuntimeError(f"OMP did not confirm {provider}/{model} at {reasoning} effort")
                     if mode == "controlled" and pin_provider and state.get("openrouter_routing") != {"only": [pin_provider]}:
                         raise RuntimeError(
                             f"OMP did not confirm openRouterRouting allowlist for {pin_provider!r}: "
@@ -738,6 +746,8 @@ def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX
                         turn_started = time.monotonic()
                         send("prompt", name, message=prompt)
                         while (event := next_event()) is not None:
+                            if provider == "anthropic" and event.get("type") in ("tool_execution_start", "tool_execution_end"):
+                                event["at_ms"] = (time.monotonic() - turn_started) * 1000
                             events.append(event)
                             if event.get("type") == "response" and event.get("id") == name:
                                 if not event.get("success"):
@@ -747,6 +757,11 @@ def invoke_omp(work, directory, turns, timeout, observe, *, max_cost=DEFAULT_MAX
                             if event.get("type") == "message_end":
                                 m = event.get("message") or {}
                                 response = m.get("responseId")
+                                if m.get("role") == "assistant" and provider == "anthropic":
+                                    if m.get("stopReason") in ("error", "aborted"):
+                                        raise RuntimeError(m.get("errorMessage") or "Anthropic request failed")
+                                    if (m.get("provider"), m.get("model")) != (provider, model):
+                                        raise RuntimeError("OMP response did not match the requested Anthropic model")
                                 if m.get("role") == "assistant" and response not in charged:
                                     spent = usage_fields(m.get("usage") or {}, True)["usd"]
                                     if spent is not None:
