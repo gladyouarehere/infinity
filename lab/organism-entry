@@ -1,0 +1,4 @@
+#!/bin/sh
+# Infinity listens on 127.0.0.1 only; port 9000 forwards to it for the lab and your browser.
+socat TCP-LISTEN:9000,fork,reuseaddr TCP:127.0.0.1:"$INFINITY_PORT" &
+exec ./start.sh --headless

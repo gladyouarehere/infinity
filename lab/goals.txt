@@ -1,0 +1,7 @@
+# One goal per line, given to every organism in this order. Goals name results, never methods.
+Which TCP ports are listening on this machine, and which programs own them?
+How much memory and disk space are free on this machine right now?
+Fetch https://example.com and tell me the title of the page.
+Keep a small key-value store that survives your restarts, and store the pair color=blue in it.
+Which five of your own source files are the largest, counted in lines?
+Build a command tools/wordfreq that prints the ten most frequent words of the text file given as its argument, and show its output for README.md.

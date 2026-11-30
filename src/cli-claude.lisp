@@ -17,7 +17,27 @@
   effort
   system-prompt
   sent-messages
-  bridge)
+  bridge
+  (cost 0))  ; total_cost_usd reported so far; the CLI keeps a running total per process
+
+(defun claude-usage (result worker rate-limit)
+  "An OpenRouter-shaped usage object for one Claude CLI RESULT: this answer's tokens, the cost it
+added and the latest subscription window state. On a subscription, cost is the API price equivalent."
+  (let* ((usage (gethash "usage" result))
+         (total (gethash "total_cost_usd" result))
+         (cost (if (realp total)
+                   (prog1 (max 0 (- total (claude-worker-cost worker)))
+                     (setf (claude-worker-cost worker) total))
+                   0)))
+    (flet ((tokens (key)
+             (let ((value (and (hash-table-p usage) (gethash key usage))))
+               (if (realp value) value 0))))
+      (jobj "prompt_tokens" (+ (tokens "input_tokens") (tokens "cache_read_input_tokens")
+                               (tokens "cache_creation_input_tokens"))
+            "prompt_tokens_details" (jobj "cached_tokens" (tokens "cache_read_input_tokens"))
+            "completion_tokens" (tokens "output_tokens")
+            "cost" cost
+            "rate_limit" (or rate-limit :null)))))
 
 (defun claude-available-p ()
   (cli-command-available-p *claude-cli-command*))
@@ -264,7 +284,8 @@
          (out (sb-ext:process-output process))
          (saw-delta nil)
          (saw-text nil)
-         (reply (make-string-output-stream)))
+         (reply (make-string-output-stream))
+         (rate-limit nil))
     (when (worker-cancelled-p token) (worker-cancelled-fail))
     (let ((payload (jobj "type" "user"
                          "message" (jobj "role" "user"
@@ -303,6 +324,8 @@
                          (write-string text reply)
                          (unless (worker-cancelled-p token)
                            (funcall emit :text text)))))
+                    ((equal type "rate_limit_event")
+                     (setf rate-limit (gethash "rate_limit_info" obj)))
                     ((equal type "assistant")
                      (unless saw-delta
                        (let ((text (claude-assistant-content-text (gethash "message" obj))))
@@ -312,6 +335,10 @@
                            (unless (worker-cancelled-p token)
                              (funcall emit :text text))))))
                     ((equal type "result")
+                     ;; Before any error check: a refused answer still reports its window state.
+                     (funcall emit :usage (jobj "usage" (claude-usage obj worker rate-limit)
+                                                "id" (gethash "session_id" obj :null)
+                                                "provider" "claude"))
                      (let ((is-err (eq (gethash "is_error" obj) :true))
                            (subtype (gethash "subtype" obj)))
                        (when (or is-err

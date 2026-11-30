@@ -53,13 +53,6 @@
          :badge "Local · Native Lisp"
          :description "Measures median and p95 latency for Infinity's native Lisp list, grep, and edit operations."
          :defaults (lambda () (jobj)))
-   (list :id "git-tools"
-         :name "Git Tools Latency"
-         :category "local"
-         :uses-agents nil
-         :badge "Local · Git"
-         :description "Measures median and p95 latency across 18 native Git read and write tool operations."
-         :defaults (lambda () (jobj)))
    (list :id "editor-probe"
          :name "Self-Edit Probe"
          :category "local"

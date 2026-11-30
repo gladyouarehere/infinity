@@ -139,7 +139,7 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
                          (equal "ready report" (gethash "report" (aref records 0)))
                          (equal "cancelled" (gethash "status" (aref records 1)))
                          (equal "deadline" (gethash "reason" (aref records 1)))
-                         (search "file or Git changes" (gethash "report" (aref records 1)))
+                         (search "file changes" (gethash "report" (aref records 1)))
                          worker (sb-thread:thread-alive-p worker)))
              (sb-thread:signal-semaphore release)
              (sb-thread:join-thread worker :timeout 3)
@@ -312,7 +312,7 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
              (record-event session "command.finished" "task_id" "foreground" "turn_id" turn "call_id" "c1"
                            "command" "file" "status" "ok" "result" "{}")
              (record-event session "command.started" "task_id" "foreground" "turn_id" turn "call_id" "c2"
-                           "command" "process" "op" "run" "arguments" "{\"program\":\"kill\"}")
+                           "command" "lisp" "op" "eval" "arguments" "{\"code\":\"(sleep 99)\"}")
              (ensure-directories-exist death)
              (flet ((put (name text)
                       (with-open-file (out (merge-pathnames name death) :direction :output :if-exists :supersede)
@@ -327,14 +327,14 @@ BLOCK-TASK parks a child until its token is cancelled; FAIL-TASK fails only that
                (check "A death is journaled with its cause and the call that never finished"
                       (and died
                            (equal "signal 9 (SIGKILL)" (gethash "cause" died))
-                           (search "c2 process:run" (gethash "last_call" died))
+                           (search "c2 lisp:eval" (gethash "last_call" died))
                            (not (probe-file (merge-pathnames "status" death)))))
                (check "The revival prompt carries the goal, the calls made for it and the last words"
                       (and (hash-table-p revival)
                            (search "Your process died at 2026-11-30T12:00:00Z (signal 9 (SIGKILL))" (gethash "text" revival))
                            (search "count the ports" (gethash "text" revival))
                            (search "c1 file:read" (gethash "text" revival))
-                           (search "This call never finished: c2 process:run" (gethash "text" revival))
+                           (search "This call never finished: c2 lisp:eval" (gethash "text" revival))
                            (search "last words" (gethash "text" revival))))))
         (close-session session))))
   (with-temp-dir (dir)

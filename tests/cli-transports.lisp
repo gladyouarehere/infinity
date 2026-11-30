@@ -523,8 +523,11 @@ for raw in sys.stdin:
         time.sleep(5)
         continue
     out = f'λ:{pid}:{sys_prompt}:{text}'
+    total = round(globals().get('total', 0.0) + 0.001, 6)
     emit({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}})
-    emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': out})
+    emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'allowed', 'unifiedWindows': {'five_hour': {'utilization': 0.5}}}})
+    emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': out, 'total_cost_usd': total,
+          'usage': {'input_tokens': 10, 'cache_read_input_tokens': 100, 'cache_creation_input_tokens': 5, 'output_tokens': 7}})
 " log-path))))
     (let ((*claude-cli-command* (list script)))
       (unwind-protect
@@ -539,7 +542,7 @@ for raw in sys.stdin:
                            (equal "Opus 5" (gethash "name" (aref models 2)))
                            (find "none" (gethash "efforts" (aref models 2)) :test #'equal))))
              (flet ((call-claude (model effort msgs &optional on-text)
-                      (let ((chunks '()) (done nil))
+                      (let ((chunks '()) (done nil) (usages '()))
                         (claude-transport
                          (jobj "model" model
                                "reasoning" (if effort (jobj "effort" effort) :null)
@@ -547,14 +550,15 @@ for raw in sys.stdin:
                          (lambda (k v)
                            (case k
                              (:text (push v chunks) (when on-text (funcall on-text)))
+                             (:usage (push v usages))
                              (:done (setf done t)))))
-                        (values (apply #'concatenate 'string (nreverse chunks)) done)))
+                        (values (apply #'concatenate 'string (nreverse chunks)) done (nreverse usages))))
                     (msg (role text) (jobj "role" role "content" text)))
                ;; Round 1 + Round 2 continuation reuses ONE warm Claude process — even with a foreground cancellation token!
                (let ((*worker-cancellation* (make-worker-cancellation)))
-                 (multiple-value-bind (r1 d1)
+                 (multiple-value-bind (r1 d1 u1)
                      (call-claude "sonnet" "high" (list (msg "system" "SP1") (msg "user" "round1")))
-                   (multiple-value-bind (r2 d2)
+                   (multiple-value-bind (r2 d2 u2)
                        (call-claude "sonnet" "high"
                                     (list (msg "system" "SP1") (msg "user" "round1")
                                           (msg "assistant" r1) (msg "user" "round2")))
@@ -569,7 +573,16 @@ for raw in sys.stdin:
                                      (equal p1 p2)
                                      (not (equal p1 p3))
                                      (search "SP1:round2" r2)
-                                     (search "SP2:round3" r3))))))))
+                                     (search "SP2:round3" r3)))
+                         (check "Claude journals each answer's tokens, the cost it added and the subscription window"
+                                (let ((u (gethash "usage" (first u2))))
+                                  (and (= 1 (length u1) (length u2))
+                                       (equal "claude" (gethash "provider" (first u2)))
+                                       (= 115 (gethash "prompt_tokens" u))
+                                       (= 100 (gethash "cached_tokens" (gethash "prompt_tokens_details" u)))
+                                       (= 7 (gethash "completion_tokens" u))
+                                       (< (abs (- 0.001 (gethash "cost" u))) 1d-9)
+                                       (= 0.5 (gethash "utilization" (gethash "five_hour" (gethash "unifiedWindows" (gethash "rate_limit" u)))))))))))))
                ;; Subagent cancellation kills its isolated Claude child quickly without disturbing foreground.
                (let* ((tok (make-worker-cancellation))
                       (err nil)

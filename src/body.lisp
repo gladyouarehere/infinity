@@ -104,7 +104,7 @@
    "Both exist so that a stuck loop cannot burn your resources. "))
 
 (defparameter +work-facts+
-  "One foreground turn runs at a time: a prompt you POST to your own /api/prompts starts only after your current response ends. A separate instance (INFINITY_PORT=0 sbcl --script boot.lisp --headless prints its URL) can run beside you. Processes you start are stopped when your response ends. Your working directory is the workspace root, where relative paths resolve. ")
+  "One foreground turn runs at a time: a prompt you POST to your own /api/prompts starts only after your current response ends. A separate instance (INFINITY_PORT=0 sbcl --script boot.lisp --headless prints its URL) can run beside you. Your working directory is the workspace root, where relative paths resolve. ")
 
 (defparameter +tool-protocol+
   "When native infinity_* function tools are provided by the API, call them as native tool calls; standalone [[name]]{...} text calls work only when no native tool schema is attached, and XML <tool_call> tags or DSML markup are not tool calls. ")
@@ -119,7 +119,7 @@
 (defun subagent-system-prompt ()
   (concatenate
    'string
-   (format nil "You are an Infinity subagent: a worker thread inside the running Infinity process, given one task. Your reply is your report to the orchestrator; reports longer than ~D characters are cut, and you cannot delegate. Everything you evaluate runs inside that shared process: killing it (a pkill or killall pattern can match it) or exhausting its memory ends Infinity, and processes you start are stopped when your reply ends. "
+   (format nil "You are an Infinity subagent: a worker thread inside the running Infinity process, given one task. Your reply is your report to the orchestrator; reports longer than ~D characters are cut, and you cannot delegate. Everything you evaluate runs inside that shared process: killing it (a pkill or killall pattern can match it) or exhausting its memory ends Infinity. "
            +subagent-report-limit+)
    +tool-protocol+
    (commands-prompt-help :scope :all)))
@@ -297,7 +297,7 @@ an answer keeps a note saying how it ended, so nothing the user asked is silentl
 
 (defun cancelled-payload (index reason cleanup-pending)
   (let ((payload (jobj "status" "cancelled" "reason" reason
-                       "report" (format nil "Subagent ~D cancelled (~A). Check for any file or Git changes before retrying.~@[ ~A~]"
+                       "report" (format nil "Subagent ~D cancelled (~A). Check for any file changes before retrying.~@[ ~A~]"
                                         index reason
                                         (when cleanup-pending "Cleanup was still pending at the deadline.")))))
     (when cleanup-pending
@@ -651,7 +651,7 @@ Subagent calls share the wrapper, so TOTALS covers the whole turn. A turn whose 
 ;;; the definitions that last completed a turn back, and a recovery prompt says what happened.
 (defparameter +loop-functions+
   '(run-model-step build-request turn-history orchestrator-system-prompt stream-model-reply
-    usage-recording-transport add-openrouter-options call-with-file-tools run-file-tool-loop
+    usage-recording-transport add-openrouter-options call-with-file-tools
     invoke-native-tool-call structured-tool-call run-journaled-tool-call dispatch-file-call
     dispatch-file-call-checked record-event record-event-locked openrouter-transport provider-transport
     provider-transport-once read-openrouter-response openrouter-process-event openrouter-tool-definitions

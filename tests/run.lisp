@@ -21,7 +21,7 @@
       (load (merge-pathnames "../src/load.lisp" *tests-directory*))
       (load (merge-pathnames "../src/decision.lisp" *tests-directory*))
       (let ((suites '("file-pattern" "file-walk" "file-search" "file-edit" "file-ops" "file-tools"
-                      "git-tools" "executable-tools" "process-tools" "lisp-runtime" "ecosystem"
+                      "lisp-runtime" "ecosystem"
                       "decision" "json" "journal" "provider" "cli-transports" "body" "http"
                       "benchmark" "web" "live-dev" "headless" "desktop-client")))
         (dolist (name suites)

@@ -4057,7 +4057,7 @@
       table.className = 'bench-table';
       const thead = document.createElement('thead');
       const hr = document.createElement('tr');
-      const isLatency = run.suite === 'file-tools' || run.suite === 'git-tools';
+      const isLatency = run.suite === 'file-tools';
       const cols = isLatency
         ? [['Operation', ''], ['Median ms', 'num'], ['p95 ms', 'num']]
         : run.uses_agents

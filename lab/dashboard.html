@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Infinity lab</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 1.5rem; color: #1d1d1f; background: #fafafa; }
+  h1 { font-size: 1.3rem; margin: 0 0 .3rem; }
+  h2 { font-size: 1.05rem; margin: 1.6rem 0 .5rem; }
+  .muted { color: #6e6e73; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid #e5e5ea; vertical-align: top; }
+  th { font-weight: 600; color: #6e6e73; font-size: .85rem; }
+  tr.organism { cursor: pointer; }
+  tr.organism:hover { background: #f2f2f7; }
+  .status { font-weight: 600; }
+  .working { color: #0a7d2c; } .idle, .done { color: #6e6e73; } .quota { color: #b25000; }
+  .dead, .hung { color: #c41e3a; } .starting { color: #0058b0; }
+  .calls { font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
+  .error { color: #c41e3a; }
+  .bar { display: inline-block; width: 120px; height: 8px; background: #e5e5ea; border-radius: 4px; vertical-align: middle; }
+  .bar span { display: block; height: 100%; background: #0058b0; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Infinity lab</h1>
+<div id="summary" class="muted">Waiting for the lab…</div>
+<div id="windows"></div>
+<h2>Organisms</h2>
+<table>
+  <thead><tr><th>Organism</th><th>Status</th><th>Goal</th><th>This turn</th><th>Total</th><th>Usage</th><th>Container</th><th></th></tr></thead>
+  <tbody id="organisms"></tbody>
+</table>
+<h2>Archive <span class="muted">(ranked: solve rate, then cost, then time; the top genomes parent the next generation)</span></h2>
+<table>
+  <thead><tr><th>Genome</th><th>Parent</th><th>Gen.</th><th>Solved</th><th>Cost</th><th>Time</th><th>Life</th></tr></thead>
+  <tbody id="archive"></tbody>
+</table>
+<script>
+// Everything shown here was written by the organisms themselves: set text, never HTML.
+const open = new Set();
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "class") node.className = value;
+    else if (key === "onclick") node.onclick = value;
+    else node.setAttribute(key, value);
+  }
+  for (const child of children) {
+    if (child === null || child === undefined) continue;
+    node.append(child instanceof Node ? child : String(child));
+  }
+  return node;
+}
+
+function money(value) { return value === null || value === undefined ? "–" : "$" + Number(value).toFixed(4); }
+function seconds(value) {
+  if (value === null || value === undefined) return "–";
+  return value < 120 ? Math.round(value) + " s" : Math.round(value / 60) + " min";
+}
+function bar(fraction) {
+  const pct = Math.max(0, Math.min(1, fraction || 0)) * 100;
+  return el("span", { class: "bar" }, el("span", { style: `width:${pct}%` }));
+}
+
+function organismRows(o) {
+  const goal = o.goal.text ? `${o.goal.index + 1}/${o.goal.total}: ${o.goal.text}` : `all ${o.goal.total} goals handed out`;
+  const turn = o.turn ? `${o.turn.calls} calls, ${o.turn.errors} errors, ${seconds(o.turn.seconds)}` : "–";
+  const usage = `${o.usage.answers} answers · ${Math.round((o.usage.prompt_tokens || 0) / 1000)}k in · ` +
+                `${Math.round((o.usage.completion_tokens || 0) / 1000)}k out · ${money(o.usage.cost)}`;
+  const quiet = o.status === "working" ? ` · quiet ${seconds(o.quiet_seconds)}` : "";
+  const row = el("tr", { class: "organism", onclick: () => { open.has(o.id) ? open.delete(o.id) : open.add(o.id); render(); } },
+    el("td", {}, el("b", {}, o.id), el("div", { class: "muted" }, `from ${o.parent}`)),
+    el("td", {}, el("span", { class: "status " + o.status.split(/[ ,]/)[0] }, o.status), el("div", { class: "muted" }, quiet.slice(3))),
+    el("td", {}, goal),
+    el("td", {}, turn),
+    el("td", {}, `${o.calls} calls, ${o.errors} errors`, el("div", { class: "muted" },
+      `${o.deaths} deaths · ${o.observations} watcher notes`)),
+    el("td", {}, usage),
+    el("td", {}, o.stats && o.stats.cpu ? `${o.stats.cpu} CPU · ${o.stats.memory}` : "–"),
+    el("td", {}, el("a", { href: o.url, target: "_blank", rel: "noopener" }, "open")));
+  if (!open.has(o.id)) return [row];
+  const lines = (o.recent_calls || []).slice().reverse().map(c =>
+    el("div", { class: c.status === "ok" ? "" : "error" }, `${c.turn}  ${c.line}  → ${c.status}  ${c.result || ""}`));
+  const details = el("td", { colspan: 8 },
+    o.turn ? el("div", {}, el("b", {}, "Turn: "), o.turn.text) : null,
+    o.last_turn && !o.last_turn.ok ? el("div", { class: "error" }, "Last turn failed: " + o.last_turn.error) : null,
+    el("div", { class: "muted" }, `model ${o.model || "–"} · last ${lines.length} calls, newest first`),
+    el("div", { class: "calls" }, ...lines));
+  return [row, el("tr", {}, details)];
+}
+
+let state = null;
+function render() {
+  if (!state || !state.phase) return;
+  const s = state.settings || {};
+  const blocked = state.blocked_until ? ` until ${new Date(state.blocked_until * 1000).toLocaleTimeString()}` : "";
+  document.getElementById("summary").replaceChildren(
+    `Generation ${state.generation} · ${state.phase}${blocked} · grown ${seconds(state.grown_seconds)} of ${state.minutes} min · ` +
+    `${s.population} organisms on ${s.provider} ${s.model} (${s.effort}) · measured with ${s.trials} trials per task · ` +
+    `updated ${new Date(state.updated * 1000).toLocaleTimeString()}`);
+  const windows = {};
+  for (const o of state.organisms) Object.assign(windows, o.window || {});
+  document.getElementById("windows").replaceChildren(...Object.entries(windows).map(([name, used]) =>
+    el("div", {}, `Subscription ${name.replace("_", " ")} window: `, bar(used), ` ${Math.round((used || 0) * 100)} %`)));
+  document.getElementById("organisms").replaceChildren(...state.organisms.flatMap(organismRows));
+  document.getElementById("archive").replaceChildren(...state.archive.map(m => {
+    const score = m.score;
+    const life = m.status === "seed" ? "seed" :
+      `${m.status || "–"} · ${m.goals_done ?? "–"} goals · ${m.deaths ?? 0} deaths · ${money(m.usage && m.usage.cost)}`;
+    return el("tr", {},
+      el("td", {}, el("b", {}, m.id)), el("td", {}, m.parent || "–"), el("td", {}, m.generation),
+      el("td", {}, score ? `${score.solved}/${score.trials} (${Math.round(score.solve_rate * 100)} %)` :
+        (m.measure_error ? el("span", { class: "error" }, m.measure_error) : "not measured yet")),
+      el("td", {}, score ? money(score.usd) : "–"), el("td", {}, score ? seconds(score.seconds) : "–"),
+      el("td", { class: "muted" }, life));
+  }));
+}
+
+async function poll() {
+  try {
+    const response = await fetch("/api/lab", { cache: "no-store" });
+    state = await response.json();
+    render();
+  } catch (error) {
+    document.getElementById("summary").textContent = "The lab is not answering.";
+  }
+  setTimeout(poll, 2000);
+}
+poll();
+</script>
+</body>
+</html>

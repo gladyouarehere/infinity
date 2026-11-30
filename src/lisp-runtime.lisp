@@ -415,6 +415,26 @@ boots (--revision) run a saved revision as-is and are never reconciled."
 
 ;;; --- Isolated SBCL child validation ---
 
+(defun process-bounded-read-stream (stream limit)
+  "Read from STREAM up to LIMIT characters, draining any excess so the child cannot block.
+Return (values text truncated-p)."
+  (let ((out (make-string-output-stream))
+        (kept 0)
+        (truncated nil)
+        (buf (make-string 4096)))
+    (loop for n = (handler-case (read-sequence buf stream) (error () 0))
+          while (plusp n)
+          do (let ((room (- limit kept)))
+               (cond ((>= room n)
+                      (write-string buf out :end n)
+                      (incf kept n))
+                     ((plusp room)
+                      (write-string buf out :end room)
+                      (incf kept room)
+                      (setf truncated t))
+                     (t (setf truncated t)))))
+    (values (get-output-stream-string out) truncated)))
+
 (defun lisp-validate-in-child (paths &key test-code (timeout *lisp-child-default-timeout*) candidate-map)
   "Compile and load src/load.lisp + PATHS in a fresh SBCL child process with smoke checks.
 When CANDIDATE-MAP is supplied, stages those exact bytes into an isolated temp directory.

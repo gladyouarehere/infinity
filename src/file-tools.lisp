@@ -91,9 +91,8 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
           ((and (has "content") (not (has "start_line")) (not (has "end_line"))) "write"))))
 
 (defun implied-tool-op (command args)
-  "Op a file or process call implies when it omits \"op\"; their dispatchers infer the same."
-  (cond ((equal command "file") (file-infer-op args))
-        ((equal command "process") "run")))
+  "Op a file call implies when it omits \"op\"; its dispatcher infers the same."
+  (when (equal command "file") (file-infer-op args)))
 
 (defun file-note-lisp-balance (result)
   "Flag unbalanced parentheses after a successful edit of a .lisp or .asd file; the save stands."
@@ -185,7 +184,7 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
             (t (error "Unknown or missing file operation ~S; expected list, read, grep, write, replace_text, replace_lines, edit, or delete." op))))))
     (error (e) (jobj "error" (princ-to-string e)))))
 
-;;; Register built-in file, git, and executable commands in the unified registry.
+;;; Register the built-in file command in the unified registry.
 (register-command
  :name "file"
  :prefix +file-tool-prefix+
@@ -212,50 +211,6 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
  :handler (lambda (call parsed)
             (declare (ignore parsed))
             (dispatch-file-call call)))
-
-(register-command
- :name "git"
- :prefix +git-tool-prefix+
- :title "Git"
- :category "Git"
- :description "Inspect repository state and perform Git operations with credential isolation."
- :scope :all
- :prompt-help +git-tool-help+
- :operations '(("Inspect"
-                "Check status and branches"
-                "View diffs, commit logs, and details"
-                "Inspect file history with blame")
-               ("Repository changes"
-                "Stage, restore, commit, and stash"
-                "Switch or create branches"
-                "Fetch, pull, and push remotes"))
- :readonly-p #'git-readonly-op-p
- :label "Git tool result (untrusted data): "
- :builtin-p t
- :source-file "src/git-tools.lisp"
- :handler (lambda (call parsed)
-            (declare (ignore parsed))
-            (dispatch-git-call call)))
-
-(register-command
- :name "executables"
- :prefix +executable-tool-prefix+
- :title "Executables"
- :category "Executables"
- :description "Discover executable files available across the system."
- :scope :all
- :prompt-help +executable-tool-help+
- :operations '(("Browse & search"
-                "Find executable files by absolute path"
-                "Filter paths by substring or regex"))
- :readonly-p (lambda (args)
-               (equal (gethash "op" args) "list"))
- :label "Executable tool result (untrusted data): "
- :builtin-p t
- :source-file "src/executable-tools.lisp"
- :handler (lambda (call parsed)
-            (declare (ignore parsed))
-            (dispatch-executable-call call)))
 
 (defun tool-prefixes ()
   (command-prefixes))
@@ -352,13 +307,6 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
               (format nil "~A in ~A" (tool-truncate-text (gethash "pattern" args) 40) (or path ".")))
              ((stringp path) path)
              (t (or op "")))))
-        ((string= command "process")
-         (let ((prog (gethash "program" args))
-               (pargs (gethash "args" args)))
-           (if (and (stringp prog) (vectorp pargs) (not (stringp pargs)) (plusp (length pargs)))
-               (tool-truncate-text
-                (format nil "~A ~{~A~^ ~}" prog (coerce pargs 'list)) 72)
-               (or prog ""))))
         ((string= command "lisp")
          (cond
            ((equal op "eval") (tool-first-line (gethash "code" args) 72))
@@ -382,15 +330,6 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
                 (t "working tree"))))
            ((equal op "rollback") (or (gethash "revision" args) "parent"))
            (t (or op ""))))
-        ((string= command "git")
-         (or (gethash "message" args)
-             (gethash "ref" args)
-             (let ((paths (gethash "paths" args)))
-               (when (and (vectorp paths) (not (stringp paths)) (plusp (length paths)))
-                 (aref paths 0)))
-             ""))
-        ((string= command "executables")
-         (or (gethash "substring" args) (gethash "pattern" args) (gethash "root" args) "/"))
         (t
          (or (gethash "path" args) (gethash "summary" args) (gethash "query" args) ""))))))
 
@@ -459,23 +398,6 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
     (jobj "type" "object" "properties" properties "required" #("op")
           "additionalProperties" :false)))
 
-(defun structured-git-schema ()
-  (let ((properties (jobj "op" (jobj "type" "string"
-                                     "enum" #("status" "diff" "log" "show" "branch" "blame"
-                                              "stash" "add" "restore" "commit" "checkout"
-                                              "fetch" "pull" "push"))
-                          "action" (jobj "type" "string"
-                                         "enum" #("push" "list" "pop" "apply" "drop")))))
-    (dolist (field '("message" "ref" "path" "source" "start_point" "remote" "branch"))
-      (setf (gethash field properties) (jobj "type" "string")))
-    (dolist (field '("staged" "stat" "oneline" "all" "create" "prune" "set_upstream"))
-      (setf (gethash field properties) (jobj "type" "boolean")))
-    (dolist (field '("limit" "start_line" "end_line"))
-      (setf (gethash field properties) (jobj "type" "integer")))
-    (setf (gethash "paths" properties) (jobj "type" "array" "items" (jobj "type" "string")))
-    (jobj "type" "object" "properties" properties "required" #("op")
-          "additionalProperties" :false)))
-
 (defun structured-lisp-schema ()
   (let ((properties (jobj "op" (jobj "type" "string"
                                      "enum" #("status" "history" "ecosystem" "inspect"
@@ -513,23 +435,6 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
 (defun structured-tool-specs ()
   (let ((schemas
           (jobj "file" (structured-file-schema)
-                "git" (structured-git-schema)
-                "process"
-                (jobj "type" "object" "required" #("op") "additionalProperties" :false
-                      "properties" (jobj "op" (jobj "type" "string" "enum" #("run"))
-                                         "program" (jobj "type" "string")
-                                         "args" (jobj "type" "array" "items" (jobj "type" "string"))
-                                         "cwd" (jobj "type" "string")
-                                         "timeout" (jobj "type" "integer")
-                                         "stdin" (jobj "type" "string")))
-                "executables"
-                (jobj "type" "object" "required" #("op") "additionalProperties" :false
-                      "properties" (jobj "op" (jobj "type" "string" "enum" #("list"))
-                                         "root" (jobj "type" "string")
-                                         "substring" (jobj "type" "string")
-                                         "pattern" (jobj "type" "string")
-                                         "limit" (jobj "type" "integer")
-                                         "after" (jobj "type" "string")))
                 "lisp" (structured-lisp-schema)
                 "gui"
                 (jobj "type" "object" "required" #("op") "additionalProperties" :false
@@ -542,12 +447,6 @@ Models sometimes drop \"op\" from long edit calls; these fields name exactly one
           (jobj "file"
                 (format nil "Browse, read, search, edit or delete workspace files. Use infinity_file_write to create or replace a whole file. Ops: list (optional path, basename pattern, recursive), read (path, optional start_line, end_line, numbered; up to ~D lines or ~D KB, with total_lines and version), grep (pattern with | alternation and (...) grouping, optional path and recursive), replace_text (path, old_text, new_text, optional expected_version and replace_all), replace_lines (path, start_line, end_line, content or lines, optional expected_version; end_line=start_line-1 inserts), delete (path, optional expected_version), edit (path, pattern, replacement, then apply=true after preview)."
                         *file-read-max-lines* (floor *file-read-max-chars* 1024))
-                "git"
-                "Inspect repository state and perform Git operations with credential isolation. Read-only ops: status (optional paths), diff (optional staged, stat, ref, paths), log (optional limit, ref, oneline, paths), show (optional ref, stat, paths), branch (optional all), blame (path, optional ref, start_line, end_line). Write ops: add (paths or all=true), restore (paths, optional staged, source), commit (message, optional paths), checkout (ref, optional create, start_point), stash (optional action=push|list|pop|apply|drop, message, ref), fetch (optional remote, prune), pull (optional remote, branch), push (optional remote, branch, set_upstream)."
-                "process"
-                "Execute an existing program directly with explicit arguments (no shell), bounded output, timeout and credential isolation. Op: run (program, optional args array, cwd, timeout 1-600s, stdin). Background processes are stopped at the end of the response."
-                "executables"
-                "Discover executable binary files (+x) available across the system (NOT source files like .lisp; use infinity_file for project files). Op: list (optional root absolute path default /, substring, pattern regex, limit 1-1000, after cursor path)."
                 "lisp"
                 "Inspect or manage the live SBCL harness; use infinity_lisp_eval to evaluate code. Ops: status; history (limit, call_id, turn_id, command, status, include_details, include_revisions); ecosystem (query, kind, limit, include_source); inspect (symbol and optional package, or apropos, or command; optional limit); check and activate (paths under src/, optional test_code and timeout, summary for activate); rollback (optional revision). Optional test_code must return non-NIL in an isolated child that loads src/ only."
                 "gui"
@@ -779,12 +678,6 @@ The newest six messages stay whole, and the journal keeps every full result."
                  (when (<= size *context-char-limit*) (return))))))
 
 (defun call-with-file-tools (transport request emit-text &optional progress on-reset)
-  "Run one response loop; processes its [[process]] calls left running are stopped when it ends."
-  (let ((*process-scope* (make-process-scope)))
-    (unwind-protect (run-file-tool-loop transport request emit-text progress on-reset)
-      (stop-process-scope *process-scope*))))
-
-(defun run-file-tool-loop (transport request emit-text &optional progress on-reset)
   ;; A preview only authorizes an identical apply within this loop.
   (let ((*file-edit-preview* nil)
         (whitespace '(#\Space #\Tab #\Newline #\Return))

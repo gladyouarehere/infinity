@@ -900,8 +900,6 @@ def main():
             run_polyglot(state)
         elif suite == "file-tools":
             run_local_lisp_bench(state, "benchmarks/file-tools.lisp", "File Tools Latency")
-        elif suite == "git-tools":
-            run_local_lisp_bench(state, "benchmarks/git-tools.lisp", "Git Tools Latency")
         elif suite == "editor-probe":
             run_editor_probe(state)
         else:

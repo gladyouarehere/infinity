@@ -221,10 +221,9 @@
            (progn
              ;; 1. Dynamic capabilities endpoint reflects built-in and live custom commands
              (let ((caps (http-test-request port "/api/capabilities")))
-               (check "GET /api/capabilities returns built-in tools including file, process, and lisp"
+               (check "GET /api/capabilities returns built-in tools including file and lisp"
                       (and (search "HTTP/1.1 200 OK" caps)
                            (search "\"name\":\"file\"" caps)
-                           (search "\"name\":\"process\"" caps)
                            (search "\"name\":\"lisp\"" caps)
                            (search "\"pid\":" caps))))
              ;; 2. Tool call & revision events project cleanly into /api/session and stream over SSE

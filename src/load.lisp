@@ -10,7 +10,6 @@
     "src/commands.lisp"
     "src/file-pattern.lisp" "src/file-walk.lisp" "src/file-search.lisp"
     "src/file-edit.lisp" "src/file-ops.lisp"
-    "src/git-tools.lisp" "src/executable-tools.lisp" "src/process-tools.lisp"
     "src/file-tools.lisp" "src/cli-mcp.lisp"
     "src/cli-codex.lisp" "src/cli-agy.lisp" "src/cli-claude.lisp"
     "src/ecosystem.lisp" "src/lisp-runtime.lisp"

@@ -151,16 +151,10 @@
                (search "the same call ran four times" seen)))
       (dolist (path '("/etc/passwd" "../note" ".env" "alias"))
         (check "workspace path escape rejected" (nth-value 1 (ignore-errors (workspace-tool-path path)))))
-      ;; Complete structured-tool-specs schemas for git, lisp, and custom defcommand tools.
+      ;; Complete structured-tool-specs schema for lisp, and custom defcommand tools.
       (let* ((specs (structured-tool-specs))
-             (git-spec (find "infinity_git" specs :key (lambda (s) (gethash "name" s)) :test #'equal))
              (lisp-spec (find "infinity_lisp" specs :key (lambda (s) (gethash "name" s)) :test #'equal))
-             (git-props (gethash "properties" (gethash "inputSchema" git-spec)))
              (lisp-props (gethash "properties" (gethash "inputSchema" lisp-spec))))
-        (check "infinity_git schema includes all git-build-argv parameters"
-               (every (lambda (k) (nth-value 1 (gethash k git-props)))
-                      '("op" "stat" "oneline" "all" "action" "remote" "branch" "set_upstream"
-                        "create" "start_point" "path" "source" "start_line" "end_line")))
         (check "infinity_lisp schema includes all dispatch-lisp-call parameters"
                (every (lambda (k) (nth-value 1 (gethash k lisp-props)))
                       '("op" "summary" "test_code" "timeout" "apropos" "limit" "call_id" "turn_id"
@@ -401,14 +395,12 @@
                     (search "Unclosed" (gethash "lisp_balance" bad))
                     (eq :true (gethash "applied" good))
                     (not (nth-value 1 (gethash "lisp_balance" good))))))
-      ;; Tool descriptions clarify image boundaries, thread safety, and executables scope.
+      ;; Tool descriptions clarify image boundaries and thread safety.
       (let* ((specs (structured-tool-specs))
-             (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal)))
-             (exe-desc (gethash "description" (find "infinity_executables" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
-        (check "Desktop tool description preserves UI-thread guidance and executables excludes source files"
+             (gui-desc (gethash "description" (find "infinity_gui" specs :key (lambda (s) (gethash "name" s)) :test #'equal))))
+        (check "Desktop tool description preserves UI-thread guidance"
                (and (search "ON-DESKTOP-THREAD" gui-desc)
                     (search "CALL-ON-DESKTOP-THREAD" gui-desc)
                     (search "RELOAD-DESKTOP-FILE" gui-desc)
                     (search "*CHAT-VIEW*" gui-desc)
-                    (search "desktop/view.lisp" gui-desc)
-                    (search "NOT source files" exe-desc)))))))
+                    (search "desktop/view.lisp" gui-desc)))))))

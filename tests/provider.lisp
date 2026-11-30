@@ -289,7 +289,7 @@
                   'string
                   (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"infinity_\",\"arguments\":\"\"}}]}}]}~%~%")
                   (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"{\\\"op\\\":\\\"list\\\"\"}}]}}]}~%~%")
-                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}},{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"infinity_git\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
+                  (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}},{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"infinity_lisp\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
                   (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_c\",\"function\":{\"name\":\"infinity_lisp\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
                   (format nil "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_d\",\"function\":{\"name\":\"infinity_gui\",\"arguments\":\"{\\\"op\\\":\\\"status\\\"}\"}}]}}]}~%~%")
                   (format nil "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}~%~%")

@@ -53,7 +53,7 @@ The socket helper reports TCP listeners and matching bound UDP sockets visible i
 
 ## Fresh checkout status
 
-A clean `git archive HEAD` now includes the full loader, CLI transports (`src/cli-rpc.lisp`, `src/cli-codex.lisp`, `src/cli-agy.lisp`, `src/cli-claude.lisp`), Git tools (`src/git-tools.lisp`), benchmark runner (`evaluation/bench_runner.py`, `evaluation/editor-probe.py`), and all offline test and benchmark suites. Local agent-generated extensions under `src/extensions/` (such as `net-ports.lisp` and `sysinfo.lisp`) and runtime state under `.infinity/` remain local and untracked until explicitly curated.
+A clean `git archive HEAD` now includes the full loader, CLI transports (`src/cli-rpc.lisp`, `src/cli-codex.lisp`, `src/cli-agy.lisp`, `src/cli-claude.lisp`), benchmark runner (`evaluation/bench_runner.py`, `evaluation/editor-probe.py`), and all offline test and benchmark suites. Local agent-generated extensions under `src/extensions/` (such as `net-ports.lisp` and `sysinfo.lisp`) and runtime state under `.infinity/` remain local and untracked until explicitly curated.
 
 ## Operating limits and recovery
 
@@ -155,7 +155,7 @@ Ten of eleven tasks kept or raised their solve rate and got faster; nine of them
 
 ## Improvement priorities
 
-1. ~~**Make a fresh checkout runnable.**~~ Resolved: required transport, Git, benchmark, and evaluation files are versioned and verified from a clean `git archive HEAD`, while local runtime extensions stay untracked.
+1. ~~**Make a fresh checkout runnable.**~~ Resolved: required transport, benchmark, and evaluation files are versioned and verified from a clean `git archive HEAD`, while local runtime extensions stay untracked.
 2. ~~**Make history reliable through restarts.**~~ Resolved: `call_id` allocation is seeded from the session journal across restarts, and history, web projection, and browser cards key by `(session_id, turn_id, task_id, call_id)` with replay regressions.
 3. ~~**Make activation and recovery use the same source.**~~ Resolved: candidates are frozen once, validated in an isolated stage dir, loaded live with partial-failure cleanup and removed-definition unbinding, published only after handover, and recoverable via `boot.lisp --revision <rev>`.
 4. **Improve library composition and measurement.** Explicit extension dependencies (`infinity-depends-on`) with topological loading and cycle/missing-dep checks are implemented. Remaining: add a shared namespace for common helpers, keep static references distinct from actual runtime usage in Growth, add fixture-based tests for module inputs and optional selected-suite checks before core activation, and evaluate goal-only reuse across providers including a separate Claude warm-worker run.
@@ -171,10 +171,15 @@ Ten of eleven tasks kept or raised their solve rate and got faster; nine of them
    - ~~**Session limits.**~~ The 96-call limit is gone. A turn is paused only by the spend brake or the watcher, and the context guard (priority 5) keeps long turns within the model's window.
    - **Measurement setup.** One pinned upstream (DeepInfra) is a single point of failure, time depends on concurrent load and cost on provider cache warmth, so compare numbers only within one setup.
    - **`reuse` prompt bias.** It names Infinity's extension path; OMP spends a lookup on that path.
-   - **Remaining tool friction.** `git` `stash` has no `paths`, and the process and git tools still reject unknown arguments outright.
-   - **Usage visibility.** Usage is journaled, but neither the web UI nor the desktop shows it, and curriculum reports leave out the improver's own spend.
+   - **Usage visibility.** Usage is journaled, for the Claude transport as well (tokens, API-price equivalent, subscription window), and the evolution lab's dashboard shows it per organism. The web UI and the desktop do not show it, and curriculum reports leave out the improver's own spend.
 8. **Align the body with the [core idea](README.md#core-idea).** The code grew before the rule was written down. Decide how small the seed is, then either remove the rest so Infinity regrows it or freeze it and stop adding. Current drift:
-   - **Built-in capabilities beyond the seed:** the `process`, `git` and `executables` commands, the Antigravity, Claude and Codex transports and the benchmark manager. `process` is exactly what the core idea expects Infinity to build itself when a goal needs an external program.
+   - **Built-in capabilities beyond the seed:** the `process`, `git` and `executables` commands are removed from the seed; Infinity regrows them from goals (program execution is reachable through `sb-ext:run-program` in `infinity_lisp_eval`). The Antigravity, Claude and Codex transports and the benchmark manager remain.
    - ~~**Advice in the system prompt and tool texts.**~~ Resolved: the prompt now states facts about the living process, staying alive, its body, growth and the watcher, plus tool syntax. Lisp nudges, `lisp_first_hint`, budget notes, the external-app requirement and edit, test and verification advice are gone. The two rules Infinity wrote for itself now live in its own `src/notes.md`, which every prompt includes.
    - **Outside changes that are capabilities or advice rather than bootstrap fixes:** tolerance for sibling-operation arguments, `(?i)` file patterns and timeout clamping remain. Usage journaling serves measurement.
    - ~~**The loop prompt in the README.**~~ Resolved: it states only the goal and the curriculum's protocol.
+9. **Evolve populations in the lab.** `lab/lab.py` (v0, see the [README](README.md#evolution-lab)) runs organisms in containers on the Claude subscription, measures every genome from outside and breeds from the top of the archive. A first smoke run with two Haiku organisms, one generation and level `1-answer` worked end to end: both solved all six goals in about a minute, ran programs through `sb-ext:run-program` in `infinity_lisp_eval` each time without building a reusable helper, and left `src/` unchanged. Their measurement differences were therefore noise. Open:
+   - **Selection pressure.** The goals can be solved without changing the body, and nothing tells an organism that only `src/` reaches its children. Goals that recur across restarts, and the fact of what is inherited, would make growth pay.
+   - **Measurement noise.** One trial per task cannot separate genomes; use the default three or more, and all levels.
+   - **Providers.** Only Claude is wired. Codex and Antigravity need their binaries and logins mounted the same way.
+   - **Login sharing.** Each organism gets a copy of the host's Claude login. A token refresh during a long run may sign the host's `claude` out.
+   - **Measurement on the host.** Grown genomes are measured as host processes, like curriculum runs. A measurement container would keep them off the host.

@@ -209,7 +209,7 @@
                       (and (search "HTTP/1.1 202" resp1)
                            (search "HTTP/1.1 409"
                                    (http-test-request port "/api/benchmarks/runs" :method "POST"
-                                                      :data "{\"suite\":\"git-tools\"}"
+                                                      :data "{\"suite\":\"editor-probe\"}"
                                                       :content-type "application/json"))))
                (check "Deleting an active benchmark returns 409 Conflict"
                       (search "HTTP/1.1 409"

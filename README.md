@@ -60,7 +60,7 @@ The terminal and browser at `http://127.0.0.1:8080/` share one conversation. Ent
 
 **Tools** shows registered commands, the active revision and the SBCL PID. **Growth** shows recognized Lisp definitions in memory and on disk, with source, module grouping, timestamps and observed use. **Chat** streams expandable tool and revision cards with arguments, timing, diffs and results. **Stop** requests cancellation of the active turn. The arrows above and below the composer jump between your submitted prompts without changing your draft. Scroll up to reveal the separate jump-to-bottom arrow.
 
-Open **Model** or **Reasoning**, then choose **Orchestrator** for the main reply or **Subagents** for delegated work. Delegation adds up to three parallel, self-contained assignments and one synthesis request. Each child sees its assignment and can read, search, edit files, inspect Git, and run processes, but cannot delegate.
+Open **Model** or **Reasoning**, then choose **Orchestrator** for the main reply or **Subagents** for delegated work. Delegation adds up to three parallel, self-contained assignments and one synthesis request. Each child sees its assignment and can read, search and edit files and evaluate Lisp, but cannot delegate.
 
 The default is to collect all independent findings. Only interchangeable alternatives should race: the first successful response is not proof of correctness. The supervisor observes completions as they arrive, cancels unnecessary local requests, and hands the orchestrator reports in assignment order. The timeline shows whether a child has started, begun responding, finished, failed or been cancelled. These are observed states, not completion estimates. Stopping a local request does not guarantee that the provider stops billing immediately.
 
@@ -95,14 +95,6 @@ Agents call workspace file operations by returning one `[[file]]` prefix followe
 
 Saves are serialized per file and written via atomic temp-file rename while preserving file permissions and line endings. A successful edit of a `.lisp` or `.asd` file whose parentheses or strings don't balance still saves, and its result carries `lisp_balance` with the line of the unclosed form or stray `)`. Paths must stay relative to the running workspace with no hidden entries or symlinks.
 
-### Process execution
-
-`[[process]]` runs local programs directly with an argument vector, a filtered child environment, bounded stdout and stderr, a timeout of up to 600 seconds and cancellation support. Every child carries a marker for its response loop; when the loop ends, Infinity stops processes still carrying it, including ones detached with `setsid` or `nohup`.
-
-```text
-[[process]]{"op":"run","program":"pytest","args":["-q"],"cwd":".","timeout":30}
-```
-
 ### Live SBCL image, reusable definitions and retrospection
 
 The orchestrator uses `[[lisp]]` to inspect and evaluate code in the running SBCL image, search saved helpers, review prior tool calls and activate or roll back source revisions. Example calls follow.
@@ -129,33 +121,6 @@ The `infinity-live` ASDF system can be loaded by another SBCL application withou
 The desktop keeps SDL work on its main thread. From `[[gui]]`, use `infinity-desktop::on-desktop-thread` to queue a thunk there, or `infinity-desktop::wake-desktop` to repaint after redefining `infinity-desktop::render-desktop-frame`.
 
 The connection grants full code execution as the desktop process and is separate from the HTTP API. Set `INFINITY_GUI_SOCKET=` when launching either side to opt out. Direct SBCL launches do not enable the connection automatically. Future network access should use an authenticated, explicitly authorized SSH channel; there is no network debug listener.
-
-### Git tools
-
-Agents can inspect and update the Git repository by returning one `[[git]]` prefix followed immediately by a JSON object. Infinity invokes the `git` binary directly (no shell, no pager, non-interactive, and with provider credentials stripped from the child environment), with bounded output and a timeout.
-
-```text
-[[git]]{"op":"status"}
-[[git]]{"op":"diff","staged":true}
-[[git]]{"op":"log","limit":10}
-[[git]]{"op":"commit","message":"Add feature"}
-```
-
-Read-only ops: `status`, `diff`, `log`, `show`, `branch`, `blame`, and `stash` (`"action":"list"`). Write ops: `add`, `restore`, `commit`, `checkout`, `stash` (`push`/`pop`/`apply`/`drop`), `fetch`, `pull`, and `push`. Paths must stay relative to the workspace and options cannot be injected via refs or pathspecs.
-
-### Executable discovery
-
-The orchestrator and subagents can list executable files across the system with `[[executables]]`. The tool returns absolute paths for regular files with any execute bit set, including scripts, hidden files, and symlinks to executable files. It starts at `/` by default, skips `/proc` and `/sys` during that scan, and leaves directory symlinks untraversed. You can explicitly select a directory symlink such as `/bin` as the search root.
-
-```text
-[[executables]]{"op":"list"}
-[[executables]]{"op":"list","substring":"python","limit":20}
-[[executables]]{"op":"list","root":"/usr/bin","pattern":"/python[0-9.]*$"}
-```
-
-`substring` is literal and `pattern` uses the file tools' regex syntax, including anchors, character classes, and `*`, `+`, and `?`. Both match the full path case-sensitively. When supplied together, both conditions must match.
-
-Each result contains `paths` and `count`. `limit` defaults to 100 and can be set from 1 to 1000. The response size can shorten a page. Pass `next_after` as `after` with the same root and filters to get the next page. A `null` cursor marks the last page. `incomplete: true` indicates access or traversal errors on that page. Search results reflect the filesystem at the time of each call.
 
 Run `./test` for every suite, including the live OpenRouter task (uses API credits). Its table sorts suites by elapsed time, including process startup. Run `./benchmark` for local tool timings. Both commands exit nonzero on failure.
 
@@ -195,10 +160,6 @@ Initial warm-cache baseline in milliseconds on the development machine:
 | Apply edit | 0.287 | 0.296 |
 
 For regression checks, run the command on both revisions on the same machine and filesystem under similar load. Repeat runs to see whether a difference persists.
-
-### Executable discovery performance
-
-Run `sbcl --script benchmarks/executable-tools.lisp` to measure the first page, a resumed page, and both filters. The benchmark uses a temporary tree of 4,096 files across 32 directories, with 1,024 executables. It reports median and p95 latency after warmup and verifies the paths and continuation cursor on every run.
 
 ## Live agent file task
 
@@ -262,3 +223,22 @@ To start the loop, send Infinity:
 ```text
 Improve yourself with the curriculum until a run reports "done". Each run is `python3 evaluation/curriculum.py run`, takes up to ten minutes, and judges the changes you made since the level's reference; its `next` field says what to do with them. Do not edit evaluation/.
 ```
+
+## Evolution lab
+
+`lab/lab.py` grows several Infinity organisms side by side, each in its own Docker container, measures their bodies from outside and breeds the next generation from the best of them.
+
+```sh
+python3 lab/lab.py run --population 2 --minutes 30   # dashboard on http://127.0.0.1:8199/
+python3 lab/lab.py status                            # the dashboard's data as JSON
+python3 lab/lab.py stop                              # remove leftover lab containers
+```
+
+- **Organisms.** Each organism is a container built from `lab/Dockerfile` (Arch Linux with SBCL, Python, git, curl and sudo). It runs `./start.sh --headless` in its own workspace under `.lab/organisms/<id>/workspace`, so it is revived inside its container when it dies. Inside the container it has full control, including sudo. It thinks through your Claude subscription: the lab mounts the host's `claude` binary read-only and gives each organism a copy of `~/.claude/.credentials.json`. `--model` picks the Claude model (default `sonnet`, Sonnet 5.5) and `--effort` the reasoning effort (default `low`).
+- **Genome.** Only `src/` is inherited: the core, the extensions and `src/notes.md`. A child starts from its parent's `src/` with a fresh journal and a fresh workspace. The workspace holds the other tracked files of this checkout, except `evaluation/`, `lab/` and `watcher/`, so the grader stays out of reach.
+- **Goals.** Every organism gets the goals in `lab/goals.txt`, one at a time, each after the previous turn ended. They name results, never methods.
+- **Watching.** The lab follows every journal and runs `watcher/watcher.py` for each organism on the host. It kills an organism when its open turn writes nothing to the journal for `--hang-minutes` (default 10). It pauses every organism while the subscription refuses work, and paused time does not count toward `--minutes`. A generation ends when its time is up or every organism has finished its goals, died or hung.
+- **Selection.** The lab copies each `src/` into `.lab/archive/<id>/` and measures it from outside on the curriculum tasks, over OpenRouter as the curriculum does. `--trials` sets trials per task (default 3) and `--levels` limits the levels. Genomes rank by solve rate, then summed median cost, then summed median time. The parents of the next generation are the `--top` genomes (default 3) of the whole archive, assigned round robin, so the seed or an older, weaker genome can still have children.
+- **Dashboard.** For every organism, `http://127.0.0.1:8199/` shows live status, current goal, calls and errors of the open turn, deaths, watcher notes, usage, container CPU and memory, and the subscription windows. Clicking a row lists its latest calls; *open* leads to the organism's own web UI.
+
+The organisms draw on your subscription's 5-hour and weekly windows. The Claude transport journals each answer's tokens, its API-price equivalent and the window state as `model.usage`. One measurement trial over all eleven curriculum tasks costs about one cent on OpenRouter.
