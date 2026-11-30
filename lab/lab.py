@@ -562,7 +562,9 @@ class Lab:
         self.claude_bin = claude_binary()
         self.phase = "building the organism image"
         self.publish()
-        docker("build", "-q", "-t", IMAGE, "--build-arg", f"UID={os.getuid()}", "--build-arg", f"GID={os.getgid()}",
+        # Attestation timestamps change the OCI index ID even when the runtime image is identical.
+        docker("build", "--provenance=false", "-q", "-t", IMAGE,
+               "--build-arg", f"UID={os.getuid()}", "--build-arg", f"GID={os.getgid()}",
                str(HERE), check=True, timeout=1800)
         self.measurement["image"] = docker("image", "inspect", "--format", "{{.Id}}", IMAGE, check=True).stdout.strip()
         self.measurement["sandbox_limits"] = {"memory": self.args.memory, "cpus": self.args.cpus}
