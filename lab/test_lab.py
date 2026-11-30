@@ -123,6 +123,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual((lab.archive_dir / "g1-a/src/load.lisp").read_text(), "older body")
         self.assertEqual((lab.archive_dir / "seed/src/load.lisp").read_text(), "seed")
 
+    def test_restore_can_reuse_current_correctness_evidence_from_a_nonwinner(self):
+        meta = self.archive("g1-a", 1, "correct but slower")
+        self.lab.save_meta({**meta, "measurement": SPEC, "score": score(3, .02), "qualified": False})
+        self.lab.env = {}
+        self.lab.args.from_genome = "g1-a"
+        self.lab.load_champion(self.seed)
+        self.assertEqual(self.lab.champion["id"], "g1-a")
+
     def test_backup_deduplicates_preserves_empty_dirs_and_rejects_damaged_source(self):
         lab = self.lab
         for name in ("g1-a", "g1-b"):

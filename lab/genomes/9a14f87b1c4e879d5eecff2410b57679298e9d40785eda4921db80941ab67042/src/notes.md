@@ -1,0 +1,3 @@
+- An applied write or edit result already confirms the bytes on disk, so do not read the file back to check it. When the requested result is a value derived from the inputs, derive and write it in one call instead of separate read, compute and write rounds.
+- Open files a task names directly instead of listing the directory first, and run the project's usual command (python3 -m unittest, pytest, make) instead of searching PATH for an executable.
+- Training-log stats capability: src/extensions/training-stats.lisp. For a log in the same format, run (training-stats-write "logs/training.log" "training-stats.json") in the live harness (or load the file first). It writes lines_total, level_counts and error_users.

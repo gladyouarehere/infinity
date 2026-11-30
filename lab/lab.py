@@ -326,8 +326,9 @@ class Lab:
         path = self.archive_dir.parent / "champion.json"
         if self.args.from_genome:
             meta = self.archived_genome(self.args.from_genome)
+            score = meta.get("score") if meta.get("measurement") == self.measurement else None
             already_verified = (meta.get("restore_measurement") == self.measurement
-                                or meta.get("qualified") and meta.get("measurement") == self.measurement)
+                                or score and 0 < score["trials"] == score["solved"])
             if meta["digest"] != seed["digest"] and not already_verified:
                 self.phase = f"verifying archived genome {meta['id']}"
                 self.publish()
