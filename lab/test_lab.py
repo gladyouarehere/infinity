@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from genome import copy_genome
+from genome import copy_genome, export_genome, import_genome
 from lab import Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, quota_block
 
 
@@ -24,7 +24,8 @@ class SelectionTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.lab = Lab.__new__(Lab)
         self.lab.archive_dir = Path(directory.name) / "archive"
-        self.lab.args = SimpleNamespace(from_seed=False, trials=3, memory="256m", cpus=1)
+        self.lab.backups = Path(directory.name) / "backups"
+        self.lab.args = SimpleNamespace(from_seed=False, from_genome=None, trials=3, memory="256m", cpus=1)
         self.lab.measurement = SPEC
         self.lab.levels = ["5-reuse"]
         self.lab.env = {"OPENROUTER_API_KEY": "unused"}
@@ -98,6 +99,53 @@ class SelectionTests(unittest.TestCase):
         archived = next(meta for meta in self.lab.archive() if meta["id"] == body["id"])
         self.assertEqual(archived["duplicate_of"], "seed")
         self.assertNotIn("score", archived)
+
+    def test_restore_from_git_backup_requires_current_correctness_but_not_a_speed_win(self):
+        lab = self.lab
+        older = self.archive("g1-a", 1, "older body")
+        export_genome(lab.archive_dir, lab.backups, "g1-a")
+        export_genome(lab.archive_dir, lab.backups, "seed")
+        lab.archive_dir = lab.archive_dir.with_name("fresh-clone")
+        lab.archive_dir.mkdir()
+        import_genome(lab.backups, lab.archive_dir, "seed")
+        lab.save_champion(self.seed)
+        lab.args.from_genome = "g1-a"
+        with patch("lab.compare_genomes", side_effect=[(score(3, .01), score(2, .01)),
+                                                      (score(3, .01), score(3, .02))]) as compare:
+            with self.assertRaisesRegex(ValueError, "did not pass"):
+                lab.load_champion(self.seed)
+            saved = json.loads((lab.archive_dir.parent / "champion.json").read_text())
+            self.assertEqual(saved["id"], "seed")
+            lab.load_champion(self.seed)
+            lab.load_champion(self.seed)
+        self.assertEqual(compare.call_count, 2)
+        self.assertEqual(lab.champion["digest"], older["digest"])
+        self.assertEqual((lab.archive_dir / "g1-a/src/load.lisp").read_text(), "older body")
+        self.assertEqual((lab.archive_dir / "seed/src/load.lisp").read_text(), "seed")
+
+    def test_backup_deduplicates_preserves_empty_dirs_and_rejects_damaged_source(self):
+        lab = self.lab
+        for name in ("g1-a", "g1-b"):
+            meta = self.archive(name, 1, "same body")
+            source = lab.archive_dir / name / "src"
+            (source / "empty").mkdir()
+            (source / "load.lisp").chmod(0o755)
+            meta.update(digest=copy_genome(source), private="must not be exported")
+            lab.save_meta(meta)
+            record = export_genome(lab.archive_dir, lab.backups, name)
+            self.assertNotIn("private", record)
+        self.assertEqual([path.name for path in lab.backups.iterdir() if path.is_dir()], [meta["digest"]])
+        backup_src = lab.backups / meta["digest"] / "src"
+        self.assertTrue((backup_src / "empty/.gitkeep").is_file())
+        restored = lab.archive_dir.with_name("restored")
+        restored.mkdir()
+        import_genome(lab.backups, restored, "g1-a")
+        self.assertTrue((restored / "g1-a/src/empty").is_dir())
+        self.assertEqual(copy_genome(restored / "g1-a/src"), meta["digest"])
+        (backup_src / "load.lisp").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            import_genome(lab.backups, restored, "g1-b")
+        self.assertFalse((restored / "g1-b").exists())
 
     def test_genome_import_rejects_links_and_keeps_executable_changes_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:

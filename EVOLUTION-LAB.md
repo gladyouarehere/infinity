@@ -25,6 +25,12 @@ A failed candidate never replaces the champion. Keep its draft and give Infinity
 
 Work may overlap grading, but a verdict belongs to exactly one frozen digest. Further edits are speculative until tested; they never inherit an earlier verdict. If a regression is discovered after promotion, use archived champions to identify the last good body and repair or restore it without replaying the lineage.
 
+## Backup and rollback
+
+- The local `.lab/archive/` keeps frozen bodies by ID. `./lab.sh --from-seed` restarts from the original core; `./lab.sh --from-genome g3-a --levels 5-reuse` selects a particular archived body. Both start a new lineage without deleting intervening generations. The lab verifies the source digest before using it. A non-seed body without current verification must pass the configured grading suite before it can replace the champion; an explicit rollback need not beat the current champion on time or cost.
+- `python3 lab/lab.py archive seed g3-a` exports selected bodies to [`lab/genomes/`](lab/genomes/). Git stores one source tree per digest and a small record per ID. Review the exported source before committing and pushing: the exporter excludes journals, fixtures and credentials outside `src/`, but cannot detect a secret written into source. Only the committed exports survive loss of `.lab/`.
+- A fresh checkout restores the frozen seed from the Git archive on first boot. `--from-genome` also imports the selected Git backup when it is absent locally. Neither operation overwrites a different local snapshot. An existing backup ID cannot be reused for different content.
+
 ## Implementation status
 
 - The lab uses one saved champion, initially the frozen seed. Each generation's distinct challengers face that champion on the same configured task set. Promotion requires all configured trials to pass; eligible challengers must solve more trials, cut cost by at least 10%, or cut time by at least 10% at no higher cost. The champion and the paired reports survive lab restarts.

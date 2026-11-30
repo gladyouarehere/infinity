@@ -30,11 +30,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
-from genome import copy_genome
+from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
 from measurement import compare_genomes, measurement_spec, seed_growth_goal
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
 
 LAB = ROOT / ".lab"
+BACKUPS = HERE / "genomes"
 STATE = LAB / "state.json"
 IMAGE = "infinity-organism"
 LABEL = "infinity-lab"
@@ -285,6 +286,7 @@ class Lab:
         self.levels = [name for name in args.levels.split(",") if name] if args.levels else []
         self.measurement = measurement_spec(self.levels, args.trials)
         self.archive_dir = LAB / "archive"
+        self.backups = BACKUPS
         self.champion = None
         self.organisms = []
         self.generation = 0
@@ -306,6 +308,15 @@ class Lab:
     def save_meta(self, meta):
         atomic_write_json(self.archive_dir / meta["id"] / "meta.json", meta)
 
+    def archived_genome(self, name):
+        name = checked_id(name)
+        directory = self.archive_dir / name
+        if not directory.exists():
+            import_genome(self.backups, self.archive_dir, name)
+        meta = read_record(directory / "meta.json", name)
+        copy_verified(directory / "src", meta)
+        return meta
+
     def save_champion(self, meta):
         atomic_write_json(self.archive_dir.parent / "champion.json",
                           {"id": meta["id"], "digest": meta["digest"], "measurement": self.measurement})
@@ -313,17 +324,39 @@ class Lab:
 
     def load_champion(self, seed):
         path = self.archive_dir.parent / "champion.json"
+        if self.args.from_genome:
+            meta = self.archived_genome(self.args.from_genome)
+            already_verified = (meta.get("restore_measurement") == self.measurement
+                                or meta.get("qualified") and meta.get("measurement") == self.measurement)
+            if meta["digest"] != seed["digest"] and not already_verified:
+                self.phase = f"verifying archived genome {meta['id']}"
+                self.publish()
+                _, candidate = self.measure("seed", meta["id"])
+                if not candidate["trials"] or candidate["solved"] != candidate["trials"]:
+                    raise ValueError(f"archived genome {meta['id']} did not pass the current grading suite")
+                meta["restore_measurement"] = self.measurement
+                self.save_meta(meta)
+            self.save_champion(meta)
+            return
         if self.args.from_seed or not path.exists():
             self.save_champion(seed)
             return
         saved = json.loads(path.read_text(encoding="utf-8"))
         if saved["measurement"] != self.measurement:
-            raise ValueError("champion was verified under different grading settings; use the same settings or --from-seed")
-        meta = next((m for m in self.archive() if m["id"] == saved["id"]), None)
-        if (not meta or meta.get("digest") != saved["digest"]
-                or copy_genome(self.archive_dir / meta["id"] / "src") != saved["digest"]):
+            raise ValueError("champion was verified under different grading settings; use the same settings, --from-genome, or --from-seed")
+        meta = self.archived_genome(saved["id"])
+        if meta["digest"] != saved["digest"]:
             raise ValueError(f"archived champion does not match its saved digest: {saved['id']}")
         self.champion = meta
+
+    def measure(self, incumbent, candidate, variants=None):
+        if not self.env.get("OPENROUTER_API_KEY"):
+            raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
+        out = self.archive_dir.parent / "measure" / f"{candidate}-{time.time_ns()}"
+        return compare_genomes(
+            self.archive_dir / incumbent, self.archive_dir / candidate, out,
+            key=self.env["OPENROUTER_API_KEY"], levels=self.levels, trials=self.args.trials,
+            memory=self.args.memory, cpus=self.args.cpus, variants=variants)
 
     def measure_generation(self):
         incumbent = self.champion["id"]
@@ -343,13 +376,7 @@ class Lab:
             self.phase = f"measuring {meta['id']} against {incumbent}"
             self.publish()
             try:
-                if not self.env.get("OPENROUTER_API_KEY"):
-                    raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
-                out = self.archive_dir.parent / "measure" / f"{meta['id']}-{time.time_ns()}"
-                baseline, candidate = compare_genomes(
-                    self.archive_dir / incumbent, self.archive_dir / meta["id"], out,
-                    key=self.env["OPENROUTER_API_KEY"], levels=self.levels, trials=self.args.trials,
-                    memory=self.args.memory, cpus=self.args.cpus, variants=variants)
+                baseline, candidate = self.measure(incumbent, meta["id"], variants)
             except Exception as error:
                 meta.update(qualified=False, measure_error=excerpt(str(error), 500))
                 self.save_meta(meta)
@@ -531,6 +558,8 @@ class Lab:
         if (LAB / "base").exists():
             shutil.rmtree(LAB / "base")
         snapshot_base(LAB / "base")
+        if not (self.archive_dir / "seed").exists() and (self.backups / "seed.json").exists():
+            import_genome(self.backups, self.archive_dir, "seed")
         if not (self.archive_dir / "seed").exists():
             with tempfile.TemporaryDirectory(prefix=".seed-", dir=self.archive_dir) as temp:
                 target = Path(temp)
@@ -538,17 +567,12 @@ class Lab:
                 atomic_write_json(target / "meta.json", {"id": "seed", "parent": None, "generation": 0,
                                                         "status": "seed", "digest": digest})
                 target.rename(self.archive_dir / "seed")
-        if not (self.archive_dir / "seed" / "meta.json").is_file():
-            raise ValueError("frozen seed archive is incomplete")
-        seed = next(m for m in self.archive() if m["id"] == "seed")
-        digest = copy_genome(self.archive_dir / "seed" / "src")
-        if seed.get("digest", digest) != digest:
-            raise ValueError("frozen seed differs from its archived digest")
-        seed = {"id": "seed", "parent": None, "generation": 0, "status": "seed", "digest": digest}
-        self.save_meta(seed)
-        self.measurement["seed"] = digest
-        self.generation = max(meta["generation"] for meta in self.archive())
+        seed = self.archived_genome("seed")
+        self.measurement["seed"] = seed["digest"]
         self.load_champion(seed)
+        generations = [meta["generation"] for meta in self.archive()]
+        generations.extend(read_record(path, checked_id(path.stem))["generation"] for path in self.backups.glob("*.json"))
+        self.generation = max(generations)
         bred = 0
         while not self.args.generations or bred < self.args.generations:
             self.generation += 1
@@ -615,7 +639,9 @@ def main():
     run.add_argument("--population", type=int, default=2)
     run.add_argument("--minutes", type=float, default=30, help="growing time per generation, paused while the subscription refuses work")
     run.add_argument("--generations", type=int, default=1, help="default: one generation; 0 runs until stopped")
-    run.add_argument("--from-seed", action="store_true", help="start a new lineage from the frozen seed without deleting the archive")
+    source = run.add_mutually_exclusive_group()
+    source.add_argument("--from-seed", action="store_true", help="start a new lineage from the frozen seed without deleting the archive")
+    source.add_argument("--from-genome", metavar="ID", help="start from a verified archived genome (local or Git backup)")
     run.add_argument("--model", default="sonnet", help="Claude model of the organisms (sonnet is Sonnet 5.5)")
     run.add_argument("--effort", default="low")
     run.add_argument("--trials", type=int, default=3, help="measurement trials per curriculum task")
@@ -628,6 +654,8 @@ def main():
     run.add_argument("--port", type=int, default=8199, help="dashboard port")
     commands.add_parser("status", help="print the dashboard's JSON")
     commands.add_parser("stop", help="remove leftover lab containers")
+    archive = commands.add_parser("archive", help="export selected local genomes for review and Git backup")
+    archive.add_argument("genomes", metavar="ID", nargs="+")
     args = parser.parse_args()
     if args.command == "status":
         print(STATE.read_text(encoding="utf-8") if STATE.exists() else "{}")
@@ -646,6 +674,14 @@ def main():
         if args.command == "stop":
             stop_containers()
             return
+        if args.command == "archive":
+            try:
+                for name in args.genomes:
+                    record = export_genome(LAB / "archive", BACKUPS, name)
+                    print(f"{name}: {record['digest']}")
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            return
 
         def interrupt(*_):
             raise KeyboardInterrupt
@@ -662,6 +698,8 @@ def main():
             lab.run()
         except KeyboardInterrupt:
             pass
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         finally:
             lab.stop_all()
 
