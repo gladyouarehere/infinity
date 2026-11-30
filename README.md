@@ -229,7 +229,8 @@ Improve yourself with the curriculum until a run reports "done". Each run is `py
 `lab/lab.py` grows several Infinity organisms side by side, each in its own Docker container, measures their bodies from outside and breeds the next generation from the best of them.
 
 ```sh
-python3 lab/lab.py run --population 2 --minutes 30   # dashboard on http://127.0.0.1:8199/
+./lab.sh                                             # lab and dashboard, opens http://127.0.0.1:8199/
+./lab.sh --population 2 --minutes 30                 # options go to lab/lab.py run; LAB_PORT moves the dashboard
 python3 lab/lab.py status                            # the dashboard's data as JSON
 python3 lab/lab.py stop                              # remove leftover lab containers
 ```
