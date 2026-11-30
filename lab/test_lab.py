@@ -1,4 +1,5 @@
 import json
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import tempfile
 import time
@@ -7,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from genome import copy_genome, export_genome, import_genome
-from lab import Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, quota_block
+from codex_relay import CodexQuotaError
+from lab import CodexRelayError, Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, main, prepare_state, quota_block, rank_key
 from tracks import TRACKS, track_spec
 
 
@@ -26,6 +28,8 @@ class SelectionTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.lab = Lab.__new__(Lab)
         self.lab.archive_dir = Path(directory.name) / "archive"
+        self.lab.state_dir = self.lab.archive_dir.parent
+        self.lab.backend = "openrouter"
         self.lab.backups = Path(directory.name) / "backups"
         self.lab.args = SimpleNamespace(from_seed=False, from_genome=None, trials=3, grade_memory="256m",
                                         grade_cpus=1, parallel=1)
@@ -100,7 +104,7 @@ class SelectionTests(unittest.TestCase):
         lab.champion = None
         lab.measurement = SPEC.copy()
         lab.args.generations = 1
-        with patch("lab.LAB", lab.archive_dir.parent), patch("lab.snapshot_base"), \
+        with patch("lab.snapshot_base"), \
              patch("lab.docker", return_value=SimpleNamespace(stdout="test-image")), \
              patch("lab.claude_binary", side_effect=AssertionError("resume must not start growth")), \
              patch("lab.compare_genomes", side_effect=[(score(3, .04), score(3, .02)),
@@ -167,6 +171,20 @@ class SelectionTests(unittest.TestCase):
         cheaper = {**score(3, .01), "solved": 5, "trials": 6}
         cheaper["tasks"]["older"] = {"trials": 3, "solved": 2}
         self.assertFalse(improves(cheaper, previous))
+
+    def test_codex_selection_compares_repeatable_tokens_not_subscription_dollars(self):
+        def tokens(count, seconds=10, repeatable=True):
+            report = score(3, None, seconds)
+            del report["usd"]
+            report.update(total_tokens=count, repeatable={"total_tokens": repeatable, "seconds": True})
+            return report
+
+        self.assertTrue(improves(tokens(900), tokens(1000)))
+        self.assertFalse(improves(tokens(900, repeatable=False), tokens(1000)))
+        self.assertFalse(improves(tokens(1001, 8), tokens(1000)))
+        self.assertTrue(improves(tokens(1000, 8), tokens(1000)))
+        self.assertFalse(improves(tokens(None, 8), tokens(1000)))
+        self.assertLess(rank_key({"score": tokens(900)}), rank_key({"score": tokens(1000, 8)}))
 
     def test_unchanged_body_is_archived_without_grading_or_credentials(self):
         body = self.archive("g1-a", 1, "seed")
@@ -350,6 +368,89 @@ class OrganismTests(unittest.TestCase):
         self.assertEqual(other.status, "working")
 
 
+class BackendTests(unittest.TestCase):
+    def test_cli_defaults_to_codex_and_can_explicitly_run_legacy(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.Lab") as lab, patch("lab.serve"), \
+             patch("lab.stop_containers"), patch("lab.signal.signal"), patch("sys.stdout"):
+            for options, backend in (([], "codex"), (["--backend", "openrouter"], "openrouter")):
+                with patch("sys.argv", ["lab.py", "--state-dir", temp, "run", *options]):
+                    main()
+                self.assertEqual(lab.call_args.args[0].backend, backend)
+
+    def test_state_directory_refuses_to_adopt_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            unrelated = directory / "base"
+            unrelated.mkdir()
+            sample = unrelated / "keep"
+            sample.write_text("not lab data")
+            with self.assertRaisesRegex(ValueError, "not lab state"):
+                prepare_state(directory)
+            self.assertEqual(sample.read_text(), "not lab data")
+
+            pilot = directory / "pilot"
+            prepare_state(pilot)
+            (pilot / "base").mkdir()
+            prepare_state(pilot)
+
+    def test_growth_stops_before_posting_on_a_trusted_provider_failure(self):
+        lab = Lab.__new__(Lab)
+        lab.organisms = [SimpleNamespace(relay=SimpleNamespace(quota=None, metrics=lambda: (None, True)), id="g1-a")]
+        with self.assertRaisesRegex(CodexRelayError, "failed during growth of g1-a"):
+            lab.grow()
+
+    def test_growth_stops_when_the_subscription_window_is_exhausted(self):
+        lab = Lab.__new__(Lab)
+        relay = SimpleNamespace(quota="You've hit your usage limit.", metrics=lambda: (None, False))
+        lab.organisms = [SimpleNamespace(relay=relay, id="g1-a")]
+        with self.assertRaisesRegex(CodexQuotaError, "usage limit"):
+            lab.grow()
+
+    def test_codex_track_uses_isolated_state_and_no_openrouter_key(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"OPENROUTER_API_KEY": "keep-on-host"}), \
+             patch("lab.dotenv", side_effect=AssertionError("Codex must not read OpenRouter settings")):
+            directory = Path(temp)
+            args = SimpleNamespace(track="data", levels="", trials=3, backend="codex", model=None,
+                                   effort="low", state_dir=directory, grade_memory="1g", grade_cpus=1, parallel=1)
+            lab = Lab(args)
+            self.assertEqual((lab.backend, lab.model, lab.effort), ("codex", "gpt-6.1-terra", "low"))
+            self.assertEqual(lab.archive_dir, directory / "archive")
+            self.assertNotEqual(lab.label, "infinity-lab")
+            self.assertNotIn("OPENROUTER_API_KEY", lab.env)
+            with patch("lab.compare_genomes") as compare:
+                lab.measure(None, "seed", [["log-counts", 3]])
+            self.assertIsNone(compare.call_args.kwargs["key"])
+            self.assertEqual(compare.call_args.kwargs["spec"]["provider"], "codex")
+
+    def test_codex_growth_starts_a_networkless_body_with_only_the_relay(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            directory = Path(temp)
+            args = SimpleNamespace(track="data", levels="", trials=3, backend="codex", model=None,
+                                   effort="low", state_dir=directory, minutes=1, memory="1g", cpus=1)
+            lab = Lab(args)
+            lab.level = SimpleNamespace(make=lambda *_: None)
+            (directory / "base").mkdir()
+            (lab.archive_dir / "seed/src").mkdir(parents=True)
+            (lab.archive_dir / "seed/src/load.lisp").write_text("; seed")
+            relay = SimpleNamespace(metrics=lambda: (321, False))
+            with patch("lab.codex_socket", return_value=nullcontext(relay)) as bridge, \
+                 patch("lab.docker", return_value=SimpleNamespace(returncode=0)) as docker, \
+                 patch("lab.open_organism_proxy", return_value=9123), patch("lab.subprocess.Popen"):
+                lab.spawn(0, "seed", stack)
+            self.assertEqual(bridge.call_args.args[1:3], ("gpt-6.1-terra", "low"))
+            self.assertEqual([call.args[0] for call in docker.call_args_list], ["create", "start"])
+            create = docker.call_args_list[0].args
+            self.assertIn("--network", create)
+            self.assertEqual(create[create.index("--network") + 1], "none")
+            self.assertNotIn("-p", create)
+            self.assertNotIn("INFINITY_PROVIDER=claude", create)
+            self.assertIn("INFINITY_PROVIDER=codex", create)
+            self.assertIn(f"{bridge.call_args.args[0] / 'relay.sock'}:/codex-relay.sock:ro", create)
+            self.assertTrue(any(flag.endswith("/codex_relay.py:/usr/local/bin/codex:ro") for flag in create))
+            self.assertEqual(lab.organisms[0].port, 9123)
+            self.assertEqual(lab.organisms[0].usage(), {"total_tokens": 321})
+
+
 class TrackTests(unittest.TestCase):
     def test_track_skips_mastered_levels_feeds_back_facts_and_stops_on_a_plateau(self):
         directory = tempfile.TemporaryDirectory()
@@ -358,19 +459,23 @@ class TrackTests(unittest.TestCase):
         lab.archive_dir = Path(directory.name) / "archive"
         lab.args = SimpleNamespace(track="data", trials=3, patience=2, generations=0, exam=True,
                                    from_seed=True, from_genome=None)
-        lab.track, lab.measurement = TRACKS["data"], track_spec("data", 3)
+        lab.track, lab.measurement = TRACKS["data"], track_spec("data", 3, backend="codex")
         lab.champion, lab.generation, lab.track_state, lab.level = {"id": "g1-a", "digest": "aa"}, 1, None, None
-        lab.publish = lab.ensure_claude = lambda: None
+        lab.publish = lambda: None
 
-        def task(solved, failures=()):
-            return {"solved": solved, "trials": 3, "seconds": 5.0, "usd": .001, "failures": list(failures)}
+        def task(solved, failures=(), trials=3):
+            return {"solved": solved, "trials": trials, "seconds": 5.0, "total_tokens": 1600,
+                    "failures": list(failures)}
 
-        checks = iter([{"tasks": {"log-counts": task(3)}},
-                       {"tasks": {"csv-totals": task(1, ["ran out of time", "wrong or missing totals.json"])}}])
-        exams, plans, goals = [], [], []
+        checks = iter([
+            {"tasks": {"log-counts": task(3)}},
+            {"tasks": {"csv-totals": task(3), "log-counts": task(0, ["wrong counts"], trials=1)}},
+        ])
+        exams, checks_used, plans, goals = [], [], [], []
 
         def measure(incumbent, candidate, plan, variants=None, *, report=None):
             if report.startswith("check-"):
+                checks_used.append(plan)
                 return None, next(checks)
             exams.append((incumbent, candidate, plan))
             tasks = {"tasks": {name: task(3) for name, _ in plan}}
@@ -379,24 +484,28 @@ class TrackTests(unittest.TestCase):
         def measure_generation(plan=None, pending=None):
             plans.append(plan)
             return {"winner": None, "baseline": {"tasks": {"csv-totals": task(2, ["ran out of time"]),
-                                                           "log-counts": task(1)}}}
+                                                           "log-counts": task(1, trials=1)}}}
 
         lab.measure, lab.measure_generation = measure, measure_generation
         lab.grow_generation = lambda parent: goals.append((parent, lab.goals[0]))
         lab.run_track(None)
 
+        self.assertEqual(checks_used, [[["log-counts", 3]], [["csv-totals", 3], ["log-counts", 1]]])
         self.assertEqual(plans, [[["csv-totals", 3], ["log-counts", 1]]] * 2)
         first, second = (goal for _, goal in goals)
         self.assertIn("level 2 of 8", first)
         self.assertIn("one new input of each mastered level (log-counts)", first)
-        self.assertIn("1 of 3 solved", first)
-        self.assertIn("csv-totals: ran out of time; csv-totals: wrong or missing totals.json", first)
+        self.assertIn("3 of 3 solved, median 5 s and 1,600 tokens", first)
+        self.assertIn("Regressions on mastered levels: log-counts: 0 of 1 solved", first)
+        self.assertIn("log-counts: wrong counts", first)
         self.assertIn("2 of 3 solved", second)
+        self.assertNotIn("Regressions on mastered levels", second)
         self.assertEqual([parent for parent, _ in goals], ["g1-a", "g1-a"])
         self.assertEqual(exams, [("seed", "g1-a", [[level.name, 3] for level in TRACKS["data"]])])
         report = json.loads((lab.archive_dir.parent / "track-report.json").read_text())
         self.assertEqual((report["stopped"], report["mastered"]), ("no progress for 2 generations", ["log-counts"]))
         self.assertEqual(report["exam"]["sessions"]["champion"]["solved"], 3)
+        self.assertEqual(report["exam"]["sessions"]["champion"]["total_tokens"], 1600)
 
 
 if __name__ == "__main__":

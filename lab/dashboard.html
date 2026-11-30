@@ -33,7 +33,7 @@
 </table>
 <h2>Archive</h2>
 <table>
-  <thead><tr><th>Genome</th><th>Parent</th><th>Gen.</th><th>Solved</th><th>Cost</th><th>Time</th><th>Life</th></tr></thead>
+  <thead><tr><th>Genome</th><th>Parent</th><th>Gen.</th><th>Solved</th><th>Budget</th><th>Time</th><th>Life</th></tr></thead>
   <tbody id="archive"></tbody>
 </table>
 <script>
@@ -55,6 +55,11 @@ function el(tag, props = {}, ...children) {
 }
 
 function money(value) { return value === null || value === undefined ? "–" : "$" + Number(value).toFixed(4); }
+function budget(usage, dollars) {
+  if (!usage) return "–";
+  if (!("total_tokens" in usage)) return money(usage[dollars]);
+  return usage.total_tokens == null ? "–" : `${Number(usage.total_tokens).toLocaleString()} tokens`;
+}
 function seconds(value) {
   if (value === null || value === undefined) return "–";
   return value < 120 ? Math.round(value) + " s" : Math.round(value / 60) + " min";
@@ -67,8 +72,9 @@ function bar(fraction) {
 function organismRows(o) {
   const goal = o.goal.text ? `${o.goal.index + 1}/${o.goal.total}: ${o.goal.text}` : `all ${o.goal.total} goals handed out`;
   const turn = o.turn ? `${o.turn.calls} calls, ${o.turn.errors} errors, ${seconds(o.turn.seconds)} wall` : "–";
-  const usage = `${o.usage.answers} answers · ${Math.round((o.usage.prompt_tokens || 0) / 1000)}k in · ` +
-                `${Math.round((o.usage.completion_tokens || 0) / 1000)}k out · ${money(o.usage.cost)}`;
+  const usage = "total_tokens" in o.usage ? budget(o.usage) :
+    `${o.usage.answers} answers · ${Math.round((o.usage.prompt_tokens || 0) / 1000)}k in · ` +
+    `${Math.round((o.usage.completion_tokens || 0) / 1000)}k out · ${budget(o.usage, "cost")}`;
   const quiet = o.status === "working" ? ` · quiet ${seconds(o.quiet_seconds)} active` : "";
   const row = el("tr", { class: "organism", onclick: () => { open.has(o.id) ? open.delete(o.id) : open.add(o.id); render(); } },
     el("td", {}, el("b", {}, o.id), el("div", { class: "muted" }, `from ${o.parent}`)),
@@ -102,7 +108,7 @@ function render() {
     (state.track ? `track ${state.track.track}: level ${Math.min(state.track.level + 1, state.track.levels)} of ` +
       `${state.track.levels} (${state.track.current || "done"}), mastered ${state.track.mastered.length}, ` +
       `${state.track.stall} generations without progress · ` : "") +
-    `${s.population} organisms on ${s.provider} ${s.model} (${s.effort}) · measured with ${s.trials} trials per task · ` +
+    `${s.population} organisms on ${s.provider} ${s.model} (${s.effort}) · ${s.trials} trials per task on ${s.grader} · ` +
     `updated ${new Date(state.updated * 1000).toLocaleTimeString()}`);
   const windows = {};
   for (const o of state.organisms) Object.assign(windows, o.window || {});
@@ -115,7 +121,7 @@ function render() {
       score && m.baseline_id ? (m.qualified ? " · qualified" : " · did not qualify") :
       score ? " · legacy comparison" : "";
     const life = m.status === "seed" ? "frozen seed" :
-      `${m.status || "–"} · ${m.goals_attempted ?? "–"} goals attempted · ${m.deaths ?? 0} deaths · ${money(m.usage && m.usage.cost)}${decision}`;
+      `${m.status || "–"} · ${m.goals_attempted ?? "–"} goals attempted · ${m.deaths ?? 0} deaths · ${budget(m.usage, "cost")}${decision}`;
     return el("tr", {},
       el("td", {}, el("b", {}, m.id), m.id === state.champion ? " · champion" : ""),
       el("td", {}, m.parent || "–"), el("td", {}, m.generation),
@@ -123,7 +129,7 @@ function render() {
         (m.measure_error ? el("span", { class: "error" }, m.measure_error) : "–"),
         score && m.baseline && m.baseline_id ?
           el("div", { class: "muted" }, `vs ${m.baseline_id}: ${m.baseline.solved}/${m.baseline.trials}`) : null),
-      el("td", {}, score ? money(score.usd) : "–"), el("td", {}, score ? seconds(score.seconds) : "–"),
+      el("td", {}, budget(score, "usd")), el("td", {}, score ? seconds(score.seconds) : "–"),
       el("td", { class: "muted" }, life));
   }));
 }

@@ -4,13 +4,15 @@
 Only src/ is inherited. Journals and other workspace files start fresh. This program
 dispatches goals, watches progress and runs isolated, paired grading trials.
 
-    python3 lab/lab.py run --track data --generations 20       # autonomous: climb a track, then a final exam
+    python3 lab/lab.py --state-dir .lab/data-codex run --track data --generations 20
     python3 lab/lab.py run [--population 2] [--minutes 30]    # manual suite mode; dashboard on http://127.0.0.1:8199/
     python3 lab/lab.py status                                 # the dashboard's JSON
     python3 lab/lab.py stop                                   # remove leftover lab containers
 """
 import argparse
+from contextlib import ExitStack
 import fcntl
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -18,6 +20,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 import signal
 import subprocess
 import sys
@@ -31,14 +34,15 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
+from codex_relay import CodexQuotaError, CodexRelayError, codex_socket
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
 from measurement import compare_genomes, csv_fixture, measurement_spec, seed_growth_goal, suite_cases
+from track_measure import measure_track
 from tracks import TRACKS, track_spec, track_stages
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
 
 LAB = ROOT / ".lab"
 BACKUPS = HERE / "genomes"
-STATE = LAB / "state.json"
 IMAGE = "infinity-organism"
 LABEL = "infinity-lab"
 FIRST_PORT = 8200
@@ -57,6 +61,38 @@ def atomic_write_json(path, value):
 
 def docker(*args, check=False, timeout=120):
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, timeout=timeout)
+
+
+def lab_label(directory):
+    return LABEL if directory == LAB else f"{LABEL}-{sha256(os.fsencode(directory)).hexdigest()[:12]}"
+
+
+def prepare_state(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory == LAB:  # Existing lineages predate the ownership marker.
+        return
+    marker = directory / ".infinity-lab-state"
+    if marker.is_file() and not marker.is_symlink():
+        return
+    if any(directory.iterdir()):
+        raise ValueError(f"refusing to use a nonempty directory that is not lab state: {directory}")
+    marker.touch(exist_ok=True)
+
+
+def open_organism_proxy(stack, container):
+    """Expose the container's local viewer without giving it a network interface."""
+    class Forward(BaseRequestHandler):
+        def handle(self):
+            subprocess.run(
+                ["docker", "exec", "-i", container, "/usr/bin/socat", "-", f"TCP:127.0.0.1:{CONTAINER_PORT}"],
+                stdin=self.request, stdout=self.request, stderr=subprocess.DEVNULL)
+
+    server = stack.enter_context(ThreadingTCPServer(("127.0.0.1", 0), Forward))
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    stack.callback(server.shutdown)
+    return server.server_address[1]
 
 
 # ---------------------------------------------------------------- journal
@@ -180,6 +216,7 @@ class Organism:
         self.exit_code = None
         self.stats = {}
         self.watcher = None
+        self.relay = None
         self.created = self.started = False
         self.seen_deaths = 0
         self.pending_seq = 0       # accepted-turn count when the pending goal was posted
@@ -197,7 +234,7 @@ class Organism:
             if self.pending_goal and turn and turn["seq"] > self.pending_seq and turn["text"] == self.pending_goal:
                 self.goal_turn, self.pending_goal = turn["id"], None
         if self.goal_turn and view.last_turn and view.last_turn["id"] == self.goal_turn:
-            refused = not view.last_turn["ok"] and quota_block(view, now)
+            refused = not self.relay and not view.last_turn["ok"] and quota_block(view, now)
             self.goal_index += 0 if refused else 1
             self.goal_turn = None
         idle = view.turn is None and not self.pending_goal and not self.goal_turn
@@ -206,6 +243,9 @@ class Organism:
             idle = False
         self.status = ("done" if idle and self.goal_index >= len(goals) else "quota" if blocked and idle
                        else "idle" if idle else "working")
+
+    def usage(self):
+        return {"total_tokens": self.relay.metrics()[0]} if self.relay else self.view.usage
 
     def snapshot(self, goals, now, grown_seconds):
         view = self.view
@@ -222,12 +262,16 @@ class Organism:
             "calls": view.calls, "errors": view.errors, "deaths": view.deaths,
             "observations": view.observations, "model": view.model,
             "quiet_seconds": int(grown_seconds - view.last_activity),
-            "usage": view.usage, "window": window_utilization(view.window),
+            "usage": self.usage(), "window": window_utilization(view.window),
             "recent_calls": view.recent, "stats": self.stats,
         }
 
 
 # ---------------------------------------------------------------- genomes and selection
+
+def efficiency_metric(score):
+    return "total_tokens" if "total_tokens" in score else "usd"
+
 
 def improves(candidate, baseline):
     """Require all configured trials to pass, then a solve gain or a material efficiency gain."""
@@ -238,17 +282,21 @@ def improves(candidate, baseline):
         return False
     if candidate["solved"] > baseline["solved"]:
         return True
+    metric = efficiency_metric(candidate)
+    used, old = candidate[metric], baseline.get(metric)
+    if not candidate["solved"] or used is None or old is None:
+        return False
     repeated = candidate["repeatable"]
-    return bool(candidate["solved"] and (
-        repeated["usd"] and baseline["usd"] > 0 and candidate["usd"] <= 0.9 * baseline["usd"]
-        or repeated["seconds"] and baseline["seconds"] > 0 and candidate["seconds"] <= 0.9 * baseline["seconds"]
-        and candidate["usd"] <= baseline["usd"]))
+    return (repeated.get(metric, False) and old > 0 and used <= 0.9 * old
+            or repeated["seconds"] and baseline["seconds"] > 0
+            and candidate["seconds"] <= 0.9 * baseline["seconds"] and used <= old)
 
 
 def rank_key(meta):
     # Challengers of one generation share fixtures; ratios against separate, noisy incumbent runs mislead.
     score = meta["score"]
-    return -score["solved"], score["usd"], score["seconds"]
+    used = score[efficiency_metric(score)]
+    return -score["solved"], used if used is not None else float("inf"), score["seconds"]
 
 
 def snapshot_base(target):
@@ -281,20 +329,30 @@ class Lab:
     def __init__(self, args):
         self.args = args
         self.track = TRACKS[args.track] if args.track else None
+        self.backend = args.backend
+        self.state_dir = args.state_dir
+        self.label = lab_label(self.state_dir)
         self.levels = [name for name in args.levels.split(",") if name] if args.levels else []
         if self.track:
             self.goals = []  # each generation's goal is written from the last measurement
-            self.measurement = track_spec(args.track, args.trials)
+            self.measurement = track_spec(args.track, args.trials, backend=self.backend)
         else:
             self.goals = [line.strip() for line in Path(args.goals).read_text(encoding="utf-8").splitlines()
                           if line.strip() and not line.lstrip().startswith("#")]
             if not self.goals:
                 raise ValueError("the lab needs at least one goal")
             self.goals[0] = f"{INHERITANCE_FACT}\n\n{self.goals[0]}"
-            self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout)
+            self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout,
+                                                backend=self.backend)
+        if self.backend == "codex":
+            self.model, self.effort = self.measurement["model"], self.measurement["reasoning"]
+            if args.model not in (None, self.model) or args.effort != self.effort:
+                raise ValueError(f"the Codex subscription preset uses --model {self.model} --effort {self.effort}")
+        else:
+            self.model, self.effort = args.model or "sonnet", args.effort
         self.track_state = None
         self.level = None
-        self.archive_dir = LAB / "archive"
+        self.archive_dir = self.state_dir / "archive"
         self.backups = BACKUPS
         self.champion = None
         self.claude_bin = None
@@ -305,7 +363,9 @@ class Lab:
         self.blocked_until = None
         self.lock = threading.Lock()
         self.snapshot = {}
-        self.env = {**dotenv(ROOT), **os.environ}
+        # A Codex run's watcher uses only local detectors, never an OpenRouter reviewer.
+        self.env = ({key: value for key, value in os.environ.items() if key != "OPENROUTER_API_KEY"}
+                    if self.backend == "codex" else {**dotenv(ROOT), **os.environ})
 
     # archive
     def archive(self):
@@ -378,14 +438,17 @@ class Lab:
                 suite_cases(self.levels, self.args.trials, self.measurement.get("csv_holdout", False))]
 
     def measure(self, incumbent, candidate, plan, variants=None, *, report=None):
-        if not self.env.get("OPENROUTER_API_KEY"):
-            raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
+        key = None
+        if self.backend == "openrouter":
+            key = self.env.get("OPENROUTER_API_KEY")
+            if not key:
+                raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
         stages = (track_stages(self.args.track) if self.track else {task: stage for task, _, stage in suite_cases(
             self.levels, self.args.trials, self.measurement.get("csv_holdout", False))})
         out = self.archive_dir.parent / "measure" / (report or f"{candidate}-{time.time_ns()}")
         return compare_genomes(
             self.archive_dir / incumbent if incumbent else None, self.archive_dir / candidate, out,
-            key=self.env["OPENROUTER_API_KEY"], cases=[(task, count, stages[task]) for task, count in plan],
+            key=key, cases=[(task, count, stages[task]) for task, count in plan],
             spec=self.measurement, memory=self.args.grade_memory, cpus=self.args.grade_cpus, variants=variants,
             resume=report is not None, parallel=self.args.parallel)
 
@@ -467,16 +530,21 @@ class Lab:
         atomic_write_json(self.track_path, self.track_state)
 
     def note(self, level, score, source):
-        """Record the champion's result on LEVEL; advance when every trial of it was solved."""
-        state, task = self.track_state, score["tasks"][level.name]
+        """Advance only when the champion solves this level and all sampled prior tasks."""
+        state, tasks = self.track_state, score["tasks"]
+        task = tasks[level.name]
+        metric = efficiency_metric(task)
+        regressions = {name: [stats["solved"], stats["trials"]] for name, stats in tasks.items()
+                       if name != level.name and stats["solved"] != stats["trials"]}
         state["report"] = {
             "level": level.name, "champion": self.champion["id"], "solved": task["solved"], "trials": task["trials"],
-            "seconds": task["seconds"], "usd": task["usd"],
-            "failures": [f"{name}: {note}" for name, stats in score["tasks"].items() for note in stats["failures"]][:6],
+            "seconds": task["seconds"], metric: task[metric], "regressions": regressions,
+            "failures": [f"{name}: {note}" for name, stats in tasks.items() for note in stats["failures"]][:6],
         }
-        mastered = task["solved"] == task["trials"]
+        mastered = task["solved"] == task["trials"] and not regressions
         state["history"].append({"generation": self.generation, "champion": self.champion["id"], "level": level.name,
                                  "solved": task["solved"], "trials": task["trials"], "source": source,
+                                 "regressions": regressions,
                                  "event": "mastered" if mastered else "not yet"})
         if mastered:
             state["mastered"].append(level.name)
@@ -487,6 +555,9 @@ class Lab:
         """Facts about the task, the next check and the last result. Never how to reach it."""
         state, report = self.track_state, self.track_state["report"]
         mastered = ", ".join(state["mastered"]) or "none yet"
+        used = report.get(efficiency_metric(report))
+        budget = ("" if used is None else f" and {used:,.0f} tokens" if "total_tokens" in report
+                  else f" and ${used:.5f}")
         lines = [
             f'Lab track "{self.args.track}", level {state["level"] + 1} of {len(self.track)}: {level.title}.',
             f"Example task with its inputs in this workspace: {example}",
@@ -494,9 +565,11 @@ class Lab:
             f"new input of each mastered level ({mastered}). Each must finish within {self.measurement['timeout']} "
             "seconds with the exact result and no other changes.",
             f"Last check of the current body on this level: {report['solved']} of {report['trials']} solved"
-            + (f", median {report['seconds']:.0f} s and ${report['usd']:.5f} per solved input." if report["solved"]
-               else "."),
+            + (f", median {report['seconds']:.0f} s{budget} per solved input." if report["solved"] else "."),
         ]
+        if report.get("regressions"):
+            lines.append("Regressions on mastered levels: " + "; ".join(
+                f"{name}: {solved} of {trials} solved" for name, (solved, trials) in report["regressions"].items()) + ".")
         if report["failures"]:
             lines.append("Unsolved: " + "; ".join(report["failures"]) + ".")
         lines.append("Leave behind a body that passes the next check with as little time and model budget as possible.")
@@ -505,6 +578,10 @@ class Lab:
     def run_track(self, pending):
         self.load_track_state()
         state, bred = self.track_state, 0
+        interrupted = state.get("pending_measurement")
+        if interrupted and interrupted["report"].startswith("exam-"):
+            self.final_exam(state["history"][-1]["reason"])
+            return
         if pending is not None:
             level = next(level for level in self.track if level.name == pending["cases"][0][0])
             self.after_generation(level, self.measure_generation(pending=pending))
@@ -515,14 +592,12 @@ class Lab:
             if not state["report"] or state["report"]["level"] != level.name:
                 self.phase = f"checking {self.champion['id']} on {level.name}"
                 self.publish()
-                _, score = self.measure(None, self.champion["id"], [[level.name, self.args.trials]],
-                                        report=f"check-{self.champion['id']}-{level.name}-{time.time_ns()}")
+                _, score = measure_track(self, None, self.case_plan(level), f"check-{self.champion['id']}-{level.name}")
                 self.note(level, score, "check")
                 continue
-            self.ensure_claude()
             self.generation += 1
             with tempfile.TemporaryDirectory() as temp:
-                example = level.make(Path(temp), "growth")["prompt"]
+                example = level.make(Path(temp), f"growth-{self.generation}")["prompt"]
             self.goals = [f"{INHERITANCE_FACT}\n\n{self.track_goal(level, example)}"]
             self.grow_generation(self.champion["id"])
             self.after_generation(level, self.measure_generation(self.case_plan(level)))
@@ -557,19 +632,22 @@ class Lab:
         plan = [[level.name, self.args.trials] for level in self.track]
         champion = self.champion["id"]
         incumbent = "seed" if champion != "seed" else None
-        seed_score, champion_score = self.measure(incumbent, champion, plan, report=f"exam-{champion}-{time.time_ns()}")
+        seed_score, champion_score = measure_track(self, incumbent, plan, f"exam-{champion}")
         seed_score = seed_score or champion_score
         atomic_write_json(self.archive_dir.parent / "track-report.json", {
             "track": self.args.track, "champion": champion, "generation": self.generation, "stopped": reason,
+            "measurement": self.measurement, "champion_digest": self.champion["digest"],
             "mastered": self.track_state["mastered"], "history": self.track_state["history"],
-            "exam": {level.name: {body: {key: score["tasks"][level.name][key] for key in ("solved", "trials", "seconds", "usd")}
-                                  for body, score in (("seed", seed_score), ("champion", champion_score))}
+            "exam": {level.name: {body: {key: task[key] for key in ("solved", "trials", "seconds", efficiency_metric(task))}
+                                  for body, task in (("seed", seed_score["tasks"][level.name]),
+                                                     ("champion", champion_score["tasks"][level.name]))}
                      for level in self.track},
         })
+        self.save_track_state()
 
     # organisms
     def post(self, organism, text):
-        body = json.dumps({"text": text, "reasoning": self.args.effort}).encode()
+        body = json.dumps({"text": text, "reasoning": self.effort}).encode()
         request = urllib.request.Request(f"http://127.0.0.1:{organism.port}/api/prompts", data=body,
                                          headers={"Content-Type": "application/json"})
         try:
@@ -585,22 +663,31 @@ class Lab:
             self.claude_bin = claude_binary()
 
     def grow_generation(self, parent):
+        if self.backend == "openrouter":
+            self.ensure_claude()
         self.organisms = []
-        for i in range(self.args.population):
-            self.spawn(i, parent)
-        self.grow()
-        self.phase = "retiring"
-        self.publish()
-        for organism in self.organisms:
-            self.retire(organism)
-            self.archive_organism(organism)
+        with ExitStack() as stack:
+            for i in range(self.args.population):
+                self.spawn(i, parent, stack)
+            self.grow()
+            self.phase = "retiring"
+            self.publish()
+            for organism in self.organisms:
+                if organism.relay:
+                    organism.relay.disarm()
+                    if organism.relay.metrics()[1]:
+                        raise CodexRelayError(f"Codex subscription failed during growth of {organism.id}")
+            for organism in self.organisms:
+                self.retire(organism)
+                self.archive_organism(organism)
 
-    def spawn(self, index, parent):
+    def spawn(self, index, parent, stack):
         oid = f"g{self.generation}-{chr(97 + index)}"
-        orgdir = LAB / "organisms" / oid
+        orgdir = self.state_dir / "organisms" / oid
         if orgdir.exists():  # left by an interrupted generation; renaming works even for files it made with sudo
             orgdir.rename(orgdir.with_name(f"{oid}-interrupted-{int(time.time())}"))
-        shutil.copytree(LAB / "base", orgdir / "workspace", ignore=lambda d, names: ["src"] if Path(d) == LAB / "base" else [])
+        base = self.state_dir / "base"
+        shutil.copytree(base, orgdir / "workspace", ignore=lambda d, names: ["src"] if Path(d) == base else [])
         copy_genome(self.archive_dir / parent / "src", orgdir / "workspace" / "src")
         if self.track:
             self.level.make(orgdir / "workspace", f"growth-{self.generation}")
@@ -608,32 +695,44 @@ class Lab:
             seed_growth_goal(orgdir / "workspace", self.generation)
             if self.measurement.get("csv_holdout"):
                 csv_fixture(orgdir / "workspace", f"growth-{self.generation}")
-        credentials = Path.home() / ".claude" / ".credentials.json"
-        organism = Organism(oid, parent, self.generation, FIRST_PORT + index, orgdir)
-        self.organisms.append(organism)
+        self.organisms.append(organism := Organism(oid, parent, self.generation, FIRST_PORT + index, orgdir))
+        organism.container = f"{self.label}-{oid}"
+        if self.backend == "codex":
+            relay_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="infinity-grow-")))
+            organism.relay = stack.enter_context(codex_socket(relay_dir, self.model, self.effort,
+                                                               self.args.minutes * 60 + 120))
+            setup = ["--network", "none", "-v", f"{relay_dir / 'relay.sock'}:/codex-relay.sock:ro",
+                     "-v", f"{HERE / 'codex_relay.py'}:/usr/local/bin/codex:ro",
+                     "-e", "INFINITY_CODEX_RELAY_SOCKET=/codex-relay.sock",
+                     "-e", "INFINITY_PROVIDER=codex", "-e", f"INFINITY_CODEX_MODEL={self.model}"]
+        else:
+            setup = ["-p", f"127.0.0.1:{organism.port}:{CONTAINER_PORT}",
+                     "-v", f"{self.claude_bin}:/usr/local/bin/claude:ro",
+                     "-e", "INFINITY_PROVIDER=claude", "-e", f"INFINITY_CLAUDE_MODEL={self.model}",
+                     "-e", f"INFINITY_TURN_USD={self.args.turn_usd}", "-e", "DISABLE_AUTOUPDATER=1"]
         created = docker(
-            "create", "--init", "--name", organism.container, "--label", LABEL,
-            "-p", f"127.0.0.1:{organism.port}:{CONTAINER_PORT}",
+            "create", "--init", "--name", organism.container, "--label", self.label, *setup,
             "-v", f"{organism.workspace}:/organism",
-            "-v", f"{self.claude_bin}:/usr/local/bin/claude:ro",
-            "-e", f"INFINITY_PORT={organism.port}", "-e", "INFINITY_PROVIDER=claude",
-            "-e", f"INFINITY_CLAUDE_MODEL={self.args.model}",
+            "-e", f"INFINITY_PORT={organism.port}",
             "-e", "INFINITY_WATCH=0", "-e", "INFINITY_WATCHER=0", "-e", "INFINITY_GUI_SOCKET=",
-            "-e", f"INFINITY_TURN_USD={self.args.turn_usd}", "-e", "DISABLE_AUTOUPDATER=1",
             "--memory", self.args.memory, "--cpus", str(self.args.cpus), "--pids-limit", "1024",
             "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", IMAGE)
         organism.created = created.returncode == 0
-        # Only the container gets a copy; a refresh there may still invalidate the host login.
         started = created
         if organism.created:
-            started = docker("cp", "-a", str(credentials),
-                             f"{organism.container}:/home/organism/.claude/.credentials.json")
+            if self.backend == "openrouter":
+                # Only this legacy container gets a copy; a refresh may invalidate the host login.
+                credentials = Path.home() / ".claude" / ".credentials.json"
+                started = docker("cp", "-a", str(credentials),
+                                 f"{organism.container}:/home/organism/.claude/.credentials.json")
             if started.returncode == 0:
                 started = docker("start", organism.container)
         organism.started = started.returncode == 0
         if started.returncode != 0:
             organism.status, organism.exit_code = "dead", started.stderr.strip()[-300:]
         else:
+            if organism.relay:
+                organism.port = open_organism_proxy(stack, organism.container)
             # Never consult the organism's server.json or .env on the host.
             with (orgdir / "watcher.log").open("w") as log:
                 organism.watcher = subprocess.Popen(
@@ -657,7 +756,7 @@ class Lab:
             target = Path(temp)
             meta = {"id": organism.id, "parent": organism.parent, "generation": self.generation,
                     "status": organism.status, "goals_attempted": organism.goal_index, "deaths": organism.view.deaths,
-                    "calls": organism.view.calls, "errors": organism.view.errors, "usage": organism.view.usage}
+                    "calls": organism.view.calls, "errors": organism.view.errors, "usage": organism.usage()}
             if organism.started:
                 try:
                     meta["digest"] = copy_genome(organism.workspace / "src", target / "src")
@@ -699,8 +798,13 @@ class Lab:
         last, tick = time.monotonic(), 0
         while True:
             now_wall, now = time.time(), time.monotonic()
+            for organism in self.organisms:
+                if organism.relay and organism.relay.quota:
+                    raise CodexQuotaError(organism.relay.quota)
+                if organism.relay and organism.relay.metrics()[1]:
+                    raise CodexRelayError(f"Codex subscription failed during growth of {organism.id}")
             changed = [o for o in self.organisms if o.status not in ("dead", "hung") and o.view.poll()]
-            blocks = [quota_block(o.view, now_wall) for o in self.organisms]
+            blocks = [quota_block(o.view, now_wall) for o in self.organisms if not o.relay]
             blocked_until = max((b for b in blocks if b), default=None)
             if not self.blocked_until and not blocked_until:
                 self.grown_seconds += now - last
@@ -732,8 +836,8 @@ class Lab:
             "grown_seconds": int(self.grown_seconds), "minutes": self.args.minutes,
             "champion": self.champion["id"] if self.champion else None,
             "blocked_until": self.blocked_until,
-            "settings": {"population": self.args.population, "provider": "claude",
-                         "model": self.args.model, "effort": self.args.effort, "trials": self.args.trials,
+            "settings": {"population": self.args.population, "provider": "codex" if self.backend == "codex" else "claude",
+                         "grader": self.backend, "model": self.model, "effort": self.effort, "trials": self.args.trials,
                          "levels": self.args.track if self.track else (self.levels or "all")},
             "track": self.track_state and {
                 "track": self.args.track, "level": self.track_state["level"], "levels": len(self.track),
@@ -745,7 +849,7 @@ class Lab:
         }
         with self.lock:
             self.snapshot = snapshot
-            atomic_write_json(STATE, snapshot)
+            atomic_write_json(self.state_dir / "state.json", snapshot)
 
     def run(self):
         self.archive_dir.mkdir(exist_ok=True)
@@ -757,15 +861,16 @@ class Lab:
                str(HERE), check=True, timeout=1800)
         self.measurement["image"] = docker("image", "inspect", "--format", "{{.Id}}", IMAGE, check=True).stdout.strip()
         self.measurement["sandbox_limits"] = {"memory": self.args.grade_memory, "cpus": self.args.grade_cpus}
-        if (LAB / "base").exists():
-            shutil.rmtree(LAB / "base")
-        snapshot_base(LAB / "base")
+        base = self.state_dir / "base"
+        if base.exists():
+            shutil.rmtree(base)
+        snapshot_base(base)
         if not (self.archive_dir / "seed").exists() and (self.backups / "seed.json").exists():
             import_genome(self.backups, self.archive_dir, "seed")
         if not (self.archive_dir / "seed").exists():
             with tempfile.TemporaryDirectory(prefix=".seed-", dir=self.archive_dir) as temp:
                 target = Path(temp)
-                digest = copy_genome(LAB / "base" / "src", target / "src")
+                digest = copy_genome(base / "src", target / "src")
                 atomic_write_json(target / "meta.json", {"id": "seed", "parent": None, "generation": 0,
                                                         "status": "seed", "digest": digest})
                 target.rename(self.archive_dir / "seed")
@@ -790,7 +895,6 @@ class Lab:
                 self.generation = latest
                 bred = 1
             while not self.args.generations or bred < self.args.generations:
-                self.ensure_claude()
                 draft = self.archived_genome(self.args.repair) if self.args.repair else None
                 self.generation += 1
                 self.grow_generation((draft or self.champion)["id"])
@@ -803,11 +907,11 @@ class Lab:
         for organism in self.organisms:
             if organism.watcher:
                 organism.watcher.terminate()
-        stop_containers()
+        stop_containers(self.label)
 
 
-def stop_containers():
-    ids = docker("ps", "-aq", "--filter", f"label={LABEL}", check=True).stdout.split()
+def stop_containers(label):
+    ids = docker("ps", "-aq", "--filter", f"label={label}", check=True).stdout.split()
     if ids:
         docker("rm", "-f", *ids, check=True)
 
@@ -842,6 +946,8 @@ def serve(lab, port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--state-dir", type=Path, default=LAB,
+                        help="independent lineage, reports and container scope (default: .lab)")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="grow, measure and select generation after generation")
     run.add_argument("--population", type=int, default=2)
@@ -856,13 +962,15 @@ def main():
     run.add_argument("--patience", type=int, default=5, help="track mode: stop after this many generations without progress")
     run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
                      help="track mode: end with a seed-vs-champion exam on every level")
-    run.add_argument("--model", default="sonnet", help="Claude model of the organisms (sonnet is Sonnet 5.5)")
+    run.add_argument("--backend", choices=("codex", "openrouter"), default="codex",
+                     help="Codex for both phases (default), or legacy Claude growth and OpenRouter grading")
+    run.add_argument("--model", help="growth model (legacy default: sonnet; Codex preset: gpt-6.1-terra)")
     run.add_argument("--effort", default="low")
     run.add_argument("--trials", type=int, default=3, help="measurement trials per task (track: per current level)")
     run.add_argument("--levels", default="", help="comma-separated curriculum levels to measure; default all")
     run.add_argument("--goals", default=str(HERE / "goals.txt"))
     run.add_argument("--hang-minutes", type=float, default=10)
-    run.add_argument("--turn-usd", type=float, default=10, help="spend brake per turn; API price equivalent on a subscription")
+    run.add_argument("--turn-usd", type=float, default=10, help="legacy Claude API-price equivalent spend brake per turn")
     run.add_argument("--memory", default="3g")
     run.add_argument("--cpus", type=float, default=2)
     run.add_argument("--grade-memory", default="1g", help="memory limit of each grading container")
@@ -874,8 +982,10 @@ def main():
     archive = commands.add_parser("archive", help="export selected local genomes for review and Git backup")
     archive.add_argument("genomes", metavar="ID", nargs="+")
     args = parser.parse_args()
+    args.state_dir = args.state_dir.expanduser().resolve()
     if args.command == "status":
-        print(STATE.read_text(encoding="utf-8") if STATE.exists() else "{}")
+        path = args.state_dir / "state.json"
+        print(path.read_text(encoding="utf-8") if path.exists() else "{}")
         return
     if args.command == "run" and not (1 <= args.population <= 26 and args.trials > 0 and args.parallel > 0
                                       and args.patience > 0 and args.generations >= 0
@@ -888,19 +998,23 @@ def main():
     if args.command == "run" and args.track and (args.repair or args.levels or args.csv_holdout):
         parser.error("--track chooses its own tasks; do not combine it with --repair, --levels or --csv-holdout")
 
-    LAB.mkdir(mode=0o700, exist_ok=True)
-    with (LAB / "run.lock").open("a") as run_lock:
+    try:
+        prepare_state(args.state_dir)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    label = lab_label(args.state_dir)
+    with (args.state_dir / "run.lock").open("a") as run_lock:
         try:
             fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("the lab is already running; stop it from its terminal")
         if args.command == "stop":
-            stop_containers()
+            stop_containers(label)
             return
         if args.command == "archive":
             try:
                 for name in args.genomes:
-                    record = export_genome(LAB / "archive", BACKUPS, name)
+                    record = export_genome(args.state_dir / "archive", BACKUPS, name)
                     print(f"{name}: {record['digest']}")
             except (OSError, ValueError) as error:
                 parser.error(str(error))
@@ -914,14 +1028,14 @@ def main():
             lab = Lab(args)
         except ValueError as error:
             parser.error(str(error))
-        stop_containers()
+        stop_containers(label)
         serve(lab, args.port)
         print(f"Lab dashboard: http://127.0.0.1:{args.port}/", flush=True)
         try:
             lab.run()
         except KeyboardInterrupt:
             pass
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, CodexRelayError) as error:
             parser.error(str(error))
         finally:
             lab.stop_all()

@@ -1,4 +1,4 @@
-"""Disposable grading containers and their host-side, per-trial OpenRouter relay."""
+"""Disposable grading containers and their host-side provider relays."""
 import contextlib
 import http.client
 import json
@@ -16,6 +16,11 @@ import tempfile
 import threading
 import time
 import uuid
+
+if __package__:
+    from .codex_relay import CodexQuotaError, CodexRelayError, codex_socket
+else:
+    from codex_relay import CodexQuotaError, CodexRelayError, codex_socket
 
 IMAGE = "infinity-organism"
 ENDPOINT = b"/api/v1/chat/completions"
@@ -521,11 +526,15 @@ def _export(name, output):
 _QUIET = ["/bin/sh", "-c", 'exec "$@" </dev/null >/dev/null 2>&1', "grade"]
 
 
-def run_candidate(staged: Path, output: Path, driver: Path, *, key: str, model: str, pin: str,
-                  memory: str, cpus: float, timeout: int) -> dict:
+def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memory: str, cpus: float, timeout: int,
+                  provider: str = "openrouter", key: str | None = None, pin: str | None = None,
+                  effort: str | None = None) -> dict:
     """Run the untrusted source, keeping provider credentials and accounting on the host."""
-    if not key or not key.isascii() or not key.isprintable() or " " in key or not model or not _slug(pin):
-        raise SandboxError("grading needs an OpenRouter key, model and provider pin")
+    if provider == "openrouter":
+        if not key or not key.isascii() or not key.isprintable() or " " in key or not model or not _slug(pin):
+            raise SandboxError("grading needs an OpenRouter key, model and provider pin")
+    elif provider != "codex" or not model or not effort:
+        raise SandboxError("grading needs a supported provider, model and reasoning effort")
     if os.path.lexists(output):
         raise SandboxError("grading artifact destination already exists")
     try:
@@ -533,19 +542,37 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, key: str, model: 
             path = Path(temp)
             script = path / "bench-agent.lisp"
             shutil.copyfile(driver, script)
-            with _relay(path / "relay.sock", key, model, pin, timeout + 3 * DOCKER_TIMEOUT) as relay:
+            socket_path = path / "relay.sock"
+            relay_timeout = timeout + 3 * DOCKER_TIMEOUT
+            provider_env = ["--env", f"INFINITY_PROVIDER={provider}"]
+            shim_mount = []
+            if provider == "codex":
+                # Only the client shim and its socket are visible to the body.
+                shim = path / "codex"
+                shutil.copyfile(Path(__file__).with_name("codex_relay.py"), shim)
+                shim.chmod(0o555)
+                shim_mount = _bind(shim, "/usr/local/bin/codex")
+                socket_target, metric = "/codex-relay.sock", "total_tokens"
+                provider_env += ["--env", f"INFINITY_CODEX_MODEL={model}",
+                                 "--env", f"INFINITY_CODEX_RELAY_SOCKET={socket_target}",
+                                 "--env", "PATH=/usr/local/bin:/usr/bin:/bin"]
+                provider_relay = codex_socket(path, model, effort, relay_timeout)
+            else:
+                socket_target, metric = RELAY_SOCKET, "usd"
+                provider_env += ["--env", "OPENROUTER_API_KEY=grading-relay", "--env", f"OPENROUTER_MODEL={model}",
+                                 "--env", "PATH=/usr/local/lib/infinity-grade:/usr/bin:/bin"]
+                provider_relay = _relay(socket_path, key, model, pin, relay_timeout)
+            with provider_relay as relay:
                 setup = ["--user", "0:0", "--tmpfs", "/work:rw,nosuid,nodev,size=32m,nr_inodes=4096,mode=1777",
                          *_bind(staged, "/input"), *_bind(script, "/bench-agent.lisp"),
-                         *_bind(path / "relay.sock", RELAY_SOCKET)]
+                         *_bind(socket_path, socket_target), *shim_mount]
                 with _container(memory, cpus, setup, ["/usr/bin/sleep", "infinity"]) as name:
                     _docker("start", name)
                     _docker("exec", "--user", "organism", name, "/usr/bin/cp", "-R", "/input/.", "/work/")
                     started = time.monotonic()
                     relay.deadline = started + timeout
                     try:
-                        code = _docker("exec", "--user", "organism", "--env", "INFINITY_PROVIDER=openrouter",
-                                       "--env", "OPENROUTER_API_KEY=grading-relay", "--env", f"OPENROUTER_MODEL={model}",
-                                       "--env", "PATH=/usr/local/lib/infinity-grade:/usr/bin:/bin",
+                        code = _docker("exec", "--user", "organism", *provider_env,
                                        name, *_QUIET, "/usr/bin/sbcl", "--script", "/bench-agent.lisp",
                                        timeout=timeout, required=False)
                     except subprocess.TimeoutExpired:
@@ -554,11 +581,17 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, key: str, model: 
                         seconds = time.monotonic() - started
                         relay.disarm()
                     ok = code == 0 and _export(name, output)
-                    usd, provider_error = relay.metrics()
+                    usage, provider_error = relay.metrics()
                     timed_out = code is None or relay.expired
+                    if provider == "codex" and relay.quota:
+                        raise CodexQuotaError(relay.quota)
+    except CodexQuotaError:
+        raise
+    except CodexRelayError as exc:
+        raise SandboxError(f"cannot start Codex grading relay: {exc}") from exc
     except OSError as exc:
         raise SandboxError("cannot prepare grading sandbox") from exc
-    return {"ok": ok, "seconds": seconds, "usd": usd, "provider_error": provider_error, "timed_out": timed_out}
+    return {"ok": ok, "seconds": seconds, metric: usage, "provider_error": provider_error, "timed_out": timed_out}
 
 
 def run_check(work: Path, args: list[str], *, memory: str, cpus: float) -> bool:

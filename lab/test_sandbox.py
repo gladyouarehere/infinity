@@ -1,12 +1,15 @@
+import contextlib
 import io
 import json
 from pathlib import Path
 import os
 import shutil
+import socket
 import tarfile
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest.mock import patch
@@ -135,6 +138,47 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(sandbox, "MAX_FILE", 2), self.assertRaises(sandbox._Rejected):
             sandbox._extract(archive(("./tool", tarfile.REGTYPE, 3)), self.output)
         self.assertFalse(self.output.exists())
+
+    def test_codex_candidate_mounts_only_the_shim_and_subscription_socket_with_no_credentials(self):
+        staged = self.root / "staged"
+        staged.mkdir()
+        driver = self.root / "driver.lisp"
+        driver.touch()
+        relay = SimpleNamespace(expired=False, quota=None)
+
+        @contextlib.contextmanager
+        def codex_socket(directory, model, effort, timeout):
+            self.assertEqual((model, effort, timeout), ("gpt-6.1-terra", "low", 8 + 3 * sandbox.DOCKER_TIMEOUT))
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(directory / "relay.sock"))
+                yield relay
+
+        def disarm():
+            relay.closed = True
+
+        def metrics():
+            self.assertTrue(relay.closed)
+            return 320, False
+
+        relay.disarm, relay.metrics = disarm, metrics
+        with patch.object(sandbox, "codex_socket", codex_socket), \
+             patch.object(sandbox, "_relay", side_effect=AssertionError("OpenRouter fallback")), \
+             patch.object(sandbox, "_container", return_value=contextlib.nullcontext("container")) as container, \
+             patch.object(sandbox, "_docker", return_value=0) as docker, \
+             patch.object(sandbox, "_export", return_value=True):
+            outcome = sandbox.run_candidate(staged, self.output, driver, provider="codex", model="gpt-6.1-terra",
+                                            effort="low", memory="256m", cpus=1, timeout=8)
+        mounts = container.call_args.args[2]
+        self.assertTrue(any(mount.endswith("/relay.sock,dst=/codex-relay.sock,readonly") for mount in mounts))
+        self.assertTrue(any(mount.endswith("/codex,dst=/usr/local/bin/codex,readonly") for mount in mounts))
+        self.assertFalse(any("/grade-router.sock" in mount for mount in mounts))
+        env = docker.call_args.args
+        self.assertIn("INFINITY_PROVIDER=codex", env)
+        self.assertIn("INFINITY_CODEX_MODEL=gpt-6.1-terra", env)
+        self.assertIn("INFINITY_CODEX_RELAY_SOCKET=/codex-relay.sock", env)
+        self.assertFalse(any("OPENROUTER" in arg or "CODEX_HOME" in arg for arg in env))
+        self.assertEqual((outcome["ok"], outcome["total_tokens"], outcome["provider_error"]), (True, 320, False))
+        self.assertNotIn("usd", outcome)
 
 
 @unittest.skipUnless(os.environ.get("INFINITY_DOCKER_SMOKE") == "1", "requires the lab Docker image")

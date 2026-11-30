@@ -6,7 +6,7 @@ import re
 import tempfile
 import unittest
 
-from tracks import TRACKS, track_stages
+from tracks import TRACKS, track_spec, track_stages
 
 
 def level(name):
@@ -33,6 +33,17 @@ class TrackTests(unittest.TestCase):
                 self.assertNotEqual(specs[0]["files"], specs[2]["files"])
         turn, expected = track_stages("data")["sessions"](Path(self.enterContext(tempfile.TemporaryDirectory())), 3)
         self.assertEqual((turn[2], expected["__task__"]), ("sessions.json", "sessions"))
+
+    def test_subscription_track_spec_has_distinct_provider_and_efficiency_units(self):
+        legacy = track_spec("data", 2)
+        spec = track_spec("data", 2, backend="codex")
+        self.assertEqual((spec["provider"], spec["model"], spec["reasoning"], spec["efficiency_metric"]),
+                         ("codex", "gpt-6.1-terra", "low", "total_tokens"))
+        self.assertEqual((spec["levels"], spec["trials"], spec["timeout"]),
+                         (legacy["levels"], legacy["trials"], legacy["timeout"]))
+        self.assertNotIn("pin", spec)
+        self.assertNotIn("max_usd", spec)
+        self.assertIn("max_usd", legacy)
 
     def test_dirty_csv_answer_follows_its_prompt(self):
         digits = re.compile(r"[0-9]+")

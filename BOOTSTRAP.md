@@ -270,3 +270,9 @@ What it shows:
 - **An absolute regression gate grows stricter with every level.** In generations 10 and 11, every distinct challenger solved the current level and failed one or two of seven single-input regression checks; the champion failed one too.
 
 Local evidence: `.lab/track-report.json`, `.lab/measure/exam-g9-a-*`. g8-a and g9-a are in [`lab/genomes/`](lab/genomes/).
+
+### Terra subscription calibration
+
+The official CLI (`codex-cli 0.172.0`, ChatGPT login) listed `gpt-6.1-terra` as the newest Terra model. Before comparing bodies, a text-only probe supplied the `sessions` and `nested-orders` inputs inline (variant 220). Low and medium each returned the exact expected JSON on both inputs; the CLI reported only agent messages. Low used 574 output tokens across the two tasks; medium used 646. This supports starting at low, not a general claim about effort or subscription pricing. Local results: `.evaluations/terra-effort-l9g4xg1h/`.
+
+The historical pilot started at g7-a, not the seed. Its seed-versus-g9-a exam measures the whole lineage, not what the four pilot generations added. Use the same frozen starting body, backend, effort and held-out inputs on both sides when attributing a gain to a particular run.

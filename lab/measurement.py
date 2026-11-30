@@ -38,6 +38,18 @@ LOG_GOAL = (
 LEVEL_NAMES = ("INFO", "WARN", "ERROR")
 PAIR_RETRIES = 3  # provider outages are usually brief; a lasting one still pauses grading
 RETRY_SECONDS = 60
+CODEX_MODEL = "gpt-6.1-terra"
+CODEX_REASONING = "low"
+
+
+def grading_settings(backend):
+    if backend == "codex":
+        return {"provider": "codex", "model": CODEX_MODEL, "reasoning": CODEX_REASONING,
+                "efficiency_metric": "total_tokens"}
+    if backend == "openrouter":
+        return {"provider": "openrouter", "model": MODEL, "reasoning": REASONING,
+                "pin": DEFAULT_PIN, "max_usd": DEFAULT_MAX_COST}
+    raise ValueError(f"Unknown grading backend: {backend!r}")
 
 
 class Incomparable(RuntimeError):
@@ -68,15 +80,14 @@ def seed_growth_goal(workspace, generation):
     (logs / "training.log").write_text(log_fixture(f"growth-{generation}")[0], encoding="utf-8")
 
 
-def measurement_spec(levels, trials, *, csv_holdout=False):
+def measurement_spec(levels, trials, *, csv_holdout=False, backend="openrouter"):
     """Canonical settings for identifying comparable lab scores."""
     names = [level["name"] for level in LEVELS]
     unknown = set(levels) - set(names)
     if unknown or trials < 1:
         raise ValueError(f"Invalid lab measurement settings: levels={levels!r}, trials={trials}")
     return {"protocol": "matched-sandbox-v2", "levels": [name for name in names if not levels or name in levels],
-            "trials": trials, "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
-            "pin": DEFAULT_PIN, "timeout": TIMEOUT, "max_usd": DEFAULT_MAX_COST,
+            "trials": trials, "timeout": TIMEOUT, **grading_settings(backend),
             **({"csv_holdout": True, "csv_format": "quoted-shuffled-v1"} if csv_holdout else {})}
 
 
@@ -184,7 +195,7 @@ def valid_metric(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
 
-def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory, cpus, timeout=TIMEOUT):
+def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory, cpus, spec):
     directory.mkdir(parents=True, exist_ok=True)
     run_tests = partial(sandbox.run_check, memory=memory, cpus=cpus)
     with TemporaryDirectory(prefix="infinity-measure-") as temporary:
@@ -193,11 +204,13 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
         shutil.copytree(fixture, staged)
         shutil.copytree(genome / "src", staged / "src", symlinks=True)
         measured = sandbox.run_candidate(staged, work, EVALUATION / "bench-agent.lisp", key=key,
-                                         model=MODEL, pin=DEFAULT_PIN, memory=memory, cpus=cpus, timeout=timeout)
+                                         provider=spec["provider"], model=spec["model"], pin=spec.get("pin"),
+                                         effort=spec["reasoning"], memory=memory, cpus=cpus, timeout=spec["timeout"])
         timed_out = measured.get("timed_out", False)
-        # Running out of trial time fails the trial; its partial cost need not be known.
-        metrics_valid = not measured["provider_error"] and valid_metric(measured["seconds"]) and (
-            timed_out or valid_metric(measured["usd"]))
+        metric = spec.get("efficiency_metric", "usd")
+        usage = measured.get(metric)
+        usage_valid = type(usage) is int and usage >= 0 if metric == "total_tokens" else valid_metric(usage)
+        metrics_valid = not measured["provider_error"] and valid_metric(measured["seconds"]) and (timed_out or usage_valid)
         grade = {"checks": {}}
         trace = trial_trace(work) if measured["ok"] else None
         if metrics_valid and measured["ok"] and not timed_out:
@@ -210,7 +223,7 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
                 grade = observe_turn(work, directory, turn, expected)
         outcome = {**grade, "ok": measured["ok"], "provider_error": measured["provider_error"],
                    "seconds": measured["seconds"] if valid_metric(measured["seconds"]) else None,
-                   "usd": measured["usd"] if valid_metric(measured["usd"]) else None,
+                   metric: usage if usage_valid else None,
                    "timed_out": timed_out,
                    "trace": trace,
                    "solved": bool(grade["checks"]) and all(grade["checks"].values())}
@@ -236,22 +249,22 @@ def failure_note(outcome):
     return note + (f" (tool errors: {' | '.join(errors[:2])})" if errors else "")
 
 
-def score(tasks):
+def score(tasks, metric="usd"):
     summary = {}
     for task, outcomes in tasks.items():
         solved = [trial for trial in outcomes if trial["solved"]]
         summary[task] = {"solved": len(solved), "trials": len(outcomes),
-                         "usd": median(trial["usd"] for trial in solved) if solved else None,
+                         metric: median(trial[metric] for trial in solved) if solved else None,
                          "seconds": median(trial["seconds"] for trial in solved) if solved else None,
                          "failures": [failure_note(trial) for trial in outcomes if not trial["solved"]]}
     trials = sum(task["trials"] for task in summary.values())
     solved = sum(task["solved"] for task in summary.values())
     return {"solved": solved, "trials": trials, "solve_rate": solved / trials,
-            "usd": round(sum(task["usd"] or 0 for task in summary.values()), 6),
+            metric: round(sum(task[metric] or 0 for task in summary.values()), 6),
             "seconds": round(sum(task["seconds"] or 0 for task in summary.values()), 1), "tasks": summary}
 
 
-def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str, cases, spec: dict, memory: str,
+def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None = None, cases, spec: dict, memory: str,
                     cpus: float, variants=None, resume=False, parallel=1) -> tuple[dict | None, dict]:
     """Return (champion score, challenger score), or reject the match as incomparable.
 
@@ -261,12 +274,12 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str, cases
     genomes = {role: path for role, path in (("incumbent", incumbent), ("candidate", candidate)) if path}
     files = {role: genome_files(genome) for role, genome in genomes.items()}
     results = {role: {task: [None] * count for task, count, _ in cases} for role in genomes}
-    config = build_agent_config({"orchestrator": {
-        "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
-        "routing": {"only": [DEFAULT_PIN], "allow_fallbacks": False},
-    }}, max_usd=DEFAULT_MAX_COST)
+    agent = {name: spec[name] for name in ("provider", "model", "reasoning")}
+    if spec["provider"] == "openrouter":
+        agent["routing"] = {"only": [spec["pin"]], "allow_fallbacks": False}
+    config = build_agent_config({"orchestrator": agent}, max_usd=spec.get("max_usd", 0.0))
     config["trace_tool_arguments"] = True
-    run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus, timeout=spec["timeout"])
+    run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus, spec=spec)
     if variants is None:
         variants = [secrets.randbits(64) for _ in range(max(count for _, count, _ in cases))]
     settings = {**spec, "memory": memory, "cpus": cpus, "variants": list(variants),
@@ -327,18 +340,19 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str, cases
     finally:
         # Unstarted pairs are dropped; finished ones stay on disk for a resumed run.
         pool.shutdown(wait=True, cancel_futures=True)
-    summary = {role: score(scores) for role, scores in results.items()}
+    metric = spec.get("efficiency_metric", "usd")
+    summary = {role: score(scores, metric) for role, scores in results.items()}
     if "incumbent" in summary:
         # A median can move on one outlier. Check for repeated gains within the same fixtures too.
-        repeated = {"usd": False, "seconds": False}
+        repeated = {metric: False, "seconds": False}
         for task, count, _ in cases:
-            cost_wins = time_wins = 0
+            usage_wins = time_wins = 0
             for left, right in zip(results["incumbent"][task], results["candidate"][task]):
                 if left["solved"] and right["solved"]:
-                    cost_wins += 0 < left["usd"] and right["usd"] <= .9 * left["usd"]
+                    usage_wins += 0 < left[metric] and right[metric] <= .9 * left[metric]
                     time_wins += (0 < left["seconds"] and right["seconds"] <= .9 * left["seconds"]
-                                  and right["usd"] <= left["usd"])
-            repeated["usd"] |= cost_wins >= max(2, count // 2 + 1)
+                                  and right[metric] <= left[metric])
+            repeated[metric] |= usage_wins >= max(2, count // 2 + 1)
             repeated["seconds"] |= time_wins >= max(2, count // 2 + 1)
         summary["candidate"]["repeatable"] = repeated
     atomic_write_json(output / "summary.json", summary)

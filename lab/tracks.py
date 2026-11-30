@@ -9,11 +9,9 @@ import json
 import random
 
 if __package__:
-    from .measurement import (DEFAULT_MAX_COST, DEFAULT_PIN, LOG_GOAL, MODEL, REASONING, csv_fixture, log_fixture,
-                              spec_turn)
+    from .measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn
 else:
-    from measurement import (DEFAULT_MAX_COST, DEFAULT_PIN, LOG_GOAL, MODEL, REASONING, csv_fixture, log_fixture,
-                             spec_turn)
+    from measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn
 
 TRACK_TIMEOUT = 60  # seconds per trial: levels grow in complexity, not in waiting time
 UNCHANGED = " Change nothing else."
@@ -228,13 +226,12 @@ TRACKS = {
 }
 
 
-def track_spec(track, trials):
+def track_spec(track, trials, *, backend="openrouter"):
     """Canonical settings for comparable track scores. Progress through the levels is lineage state, not part of it."""
     if track not in TRACKS or trials < 1:
         raise ValueError(f"Invalid track settings: track={track!r}, trials={trials}")
     return {"protocol": "track-v1", "track": track, "levels": [level.name for level in TRACKS[track]],
-            "trials": trials, "provider": "openrouter", "model": MODEL, "reasoning": REASONING, "pin": DEFAULT_PIN,
-            "timeout": TRACK_TIMEOUT, "max_usd": DEFAULT_MAX_COST}
+            "trials": trials, "timeout": TRACK_TIMEOUT, **grading_settings(backend)}
 
 
 def track_stages(track):

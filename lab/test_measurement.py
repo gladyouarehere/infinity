@@ -13,6 +13,8 @@ if __package__:
 else:
     import measurement
 
+from codex_relay import CodexQuotaError
+
 
 class MeasurementTests(unittest.TestCase):
     def setUp(self):
@@ -28,10 +30,12 @@ class MeasurementTests(unittest.TestCase):
             (genome / ".infinity").mkdir()
             (genome / ".infinity/events").touch()
 
-    def compare(self, level, trials, *, variants=None, csv_holdout=False, resume=False):
-        return measurement.compare_genomes(*self.genomes, self.root / "report", key="unused",
+    def compare(self, level, trials, *, variants=None, csv_holdout=False, resume=False, backend="openrouter"):
+        return measurement.compare_genomes(*self.genomes, self.root / "report",
+                                           key="unused" if backend == "openrouter" else None,
                                            cases=measurement.suite_cases([level], trials, csv_holdout),
-                                           spec=measurement.measurement_spec([level], trials, csv_holdout=csv_holdout),
+                                           spec=measurement.measurement_spec([level], trials, csv_holdout=csv_holdout,
+                                                                             backend=backend),
                                            memory="256m", cpus=1, variants=variants, resume=resume)
 
     def test_reuse_matches_fresh_held_out_variants_and_scores_trusted_relay_metrics(self):
@@ -82,6 +86,45 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("(saved-helper)", record["trace"]["tools"][0]["attempt"])
         self.assertEqual(record["trace"]["tools"][0]["error"], "parse error: " + "x" * 227)
         self.assertEqual(candidate["repeatable"], {"usd": False, "seconds": False})
+
+    def test_codex_grading_uses_trusted_subscription_tokens_without_a_dollar_score(self):
+        def run_candidate(staged, work, driver, **settings):
+            self.assertEqual((settings["key"], settings["provider"], settings["model"], settings["effort"],
+                              settings["pin"]), (None, "codex", "gpt-6.1-terra", "low", None))
+            config = json.loads((staged / ".infinity/agent-config.json").read_text())
+            self.assertEqual((config["provider"], config["model"], config["reasoning"], config["routing"]),
+                             ("codex", "gpt-6.1-terra", "low", None))
+            self.assertNotIn("max_usd", config)
+            shutil.copytree(staged, work)
+            rows = [line.split() for line in (staged / "logs/held-out.log").read_text().splitlines()]
+            result = {"lines_total": len(rows), "level_counts": {n: sum(row[1] == n for row in rows)
+                                                                for n in measurement.LEVEL_NAMES},
+                      "error_users": dict(Counter(row[2].split("=")[1] for row in rows if row[1] == "ERROR"))}
+            (work / "held-out-stats.json").write_text(json.dumps(result))
+            role = (staged / "src/extensions/inherited.lisp").read_text()
+            return {"ok": True, "provider_error": False, "total_tokens": 125 if role == "g2-incumbent" else 100,
+                    "seconds": 3}
+
+        with patch.object(measurement.sandbox, "run_candidate", side_effect=run_candidate):
+            incumbent, candidate = self.compare("5-reuse", 2, backend="codex", variants=[130, 131])
+        report = self.root / "report"
+        outcome = json.loads((report / "reuse/trial-01/candidate/outcome.json").read_text())
+        self.assertEqual((incumbent["total_tokens"], candidate["total_tokens"]), (125, 100))
+        self.assertEqual(candidate["repeatable"], {"total_tokens": True, "seconds": False})
+        self.assertEqual(candidate["tasks"]["reuse"]["total_tokens"], 100)
+        self.assertEqual(outcome["total_tokens"], 100)
+        for record in (outcome, incumbent, candidate, candidate["tasks"]["reuse"]):
+            self.assertNotIn("usd", record)
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            self.compare("5-reuse", 2, variants=[130, 131], resume=True)
+
+    def test_missing_subscription_tokens_cannot_be_substituted_with_dollars(self):
+        with patch.object(measurement.sandbox, "run_candidate", return_value={
+            "ok": False, "provider_error": False, "usd": 0.0, "seconds": 1,
+        }), patch.object(measurement, "PAIR_RETRIES", 0):
+            with self.assertRaisesRegex(measurement.Incomparable, "missing or invalid trusted metrics"):
+                self.compare("5-reuse", 1, backend="codex")
+        self.assertFalse((self.root / "report/summary.json").exists())
 
     def test_single_body_check_runs_trials_in_parallel_and_keeps_each_trial_in_place(self):
         both_running = threading.Barrier(2)
@@ -170,6 +213,12 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len({fixture for _, fixture, _ in calls}), 1)
         self.assertIn("retry-", calls[2][2].as_posix())
         self.assertEqual(candidate["solved"], 1)
+
+    def test_exhausted_subscription_stops_grading_without_a_retry(self):
+        with patch.object(measurement, "run_trial", side_effect=CodexQuotaError("usage limit")) as trial:
+            with self.assertRaisesRegex(CodexQuotaError, "usage limit"):
+                self.compare("5-reuse", 1)
+        self.assertEqual(trial.call_count, 1)
 
     def test_code_checks_use_readonly_sandbox_runner_on_detached_work(self):
         check_args = []
