@@ -1,3 +1,4 @@
+import io
 import json
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -376,6 +377,18 @@ class BackendTests(unittest.TestCase):
                 with patch("sys.argv", ["lab.py", "--state-dir", temp, "run", *options]):
                     main()
                 self.assertEqual(lab.call_args.args[0].backend, backend)
+
+    def test_a_subscription_stop_is_reported_without_the_usage_block(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.Lab") as lab, patch("lab.serve"), \
+             patch("lab.stop_containers"), patch("lab.signal.signal"), patch("sys.stdout"), \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr, \
+             patch("sys.argv", ["lab.py", "--state-dir", temp, "run"]):
+            lab.return_value.run.side_effect = CodexQuotaError("You've hit your usage limit.")
+            with self.assertRaises(SystemExit) as stop:
+                main()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("usage limit", stderr.getvalue())
+        self.assertNotIn("usage:", stderr.getvalue())
 
     def test_state_directory_refuses_to_adopt_unrelated_files(self):
         with tempfile.TemporaryDirectory() as temp:

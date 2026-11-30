@@ -1038,7 +1038,9 @@ def main():
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError, CodexRelayError) as error:
-            parser.error(str(error))
+            # A provider stop is not a usage mistake; keep the message, drop the usage block.
+            print(f"lab stopped: {error}", file=sys.stderr)
+            raise SystemExit(1) from None
         finally:
             lab.stop_all()
 
