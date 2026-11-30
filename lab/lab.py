@@ -518,8 +518,8 @@ class Lab:
 
     def load_track_state(self):
         if self.args.from_seed or self.args.from_genome or not self.track_path.exists():
-            self.track_state = {"track": self.args.track, "level": 0, "mastered": [], "report": None, "stall": 0,
-                                "history": []}
+            self.track_state = {"track": self.args.track, "start": self.champion["id"], "level": 0, "mastered": [],
+                                "report": None, "stall": 0, "history": []}
             self.save_track_state()
         else:
             self.track_state = json.loads(self.track_path.read_text(encoding="utf-8"))
@@ -626,20 +626,22 @@ class Lab:
             self.save_track_state()
 
     def final_exam(self, reason):
-        """Seed and final champion on fresh inputs of every level of the track."""
+        """The body this lineage started from and its final champion, on fresh inputs of every level."""
         self.phase = "final exam"
         self.publish()
         plan = [[level.name, self.args.trials] for level in self.track]
         champion = self.champion["id"]
-        incumbent = "seed" if champion != "seed" else None
-        seed_score, champion_score = measure_track(self, incumbent, plan, f"exam-{champion}")
-        seed_score = seed_score or champion_score
+        reference = self.track_state.get("start") or "seed"
+        reference_score, champion_score = measure_track(
+            self, reference if reference != champion else None, plan, f"exam-{reference}-{champion}")
+        reference_score = reference_score or champion_score
         atomic_write_json(self.archive_dir.parent / "track-report.json", {
-            "track": self.args.track, "champion": champion, "generation": self.generation, "stopped": reason,
+            "track": self.args.track, "reference": reference, "champion": champion, "generation": self.generation,
+            "stopped": reason,
             "measurement": self.measurement, "champion_digest": self.champion["digest"],
             "mastered": self.track_state["mastered"], "history": self.track_state["history"],
             "exam": {level.name: {body: {key: task[key] for key in ("solved", "trials", "seconds", efficiency_metric(task))}
-                                  for body, task in (("seed", seed_score["tasks"][level.name]),
+                                  for body, task in ((reference, reference_score["tasks"][level.name]),
                                                      ("champion", champion_score["tasks"][level.name]))}
                      for level in self.track},
         })

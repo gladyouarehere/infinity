@@ -501,9 +501,10 @@ class TrackTests(unittest.TestCase):
         self.assertIn("2 of 3 solved", second)
         self.assertNotIn("Regressions on mastered levels", second)
         self.assertEqual([parent for parent, _ in goals], ["g1-a", "g1-a"])
-        self.assertEqual(exams, [("seed", "g1-a", [[level.name, 3] for level in TRACKS["data"]])])
+        self.assertEqual(exams, [(None, "g1-a", [[level.name, 3] for level in TRACKS["data"]])])
         report = json.loads((lab.archive_dir.parent / "track-report.json").read_text())
         self.assertEqual((report["stopped"], report["mastered"]), ("no progress for 2 generations", ["log-counts"]))
+        self.assertEqual(report["reference"], "g1-a")
         self.assertEqual(report["exam"]["sessions"]["champion"]["solved"], 3)
         self.assertEqual(report["exam"]["sessions"]["champion"]["total_tokens"], 1600)
 
