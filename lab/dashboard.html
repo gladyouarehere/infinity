@@ -31,7 +31,7 @@
   <thead><tr><th>Organism</th><th>Status</th><th>Goal</th><th>This turn</th><th>Total</th><th>Usage</th><th>Container</th><th></th></tr></thead>
   <tbody id="organisms"></tbody>
 </table>
-<h2>Archive <span class="muted">(ranked: solve rate, then cost, then time; the top genomes parent the next generation)</span></h2>
+<h2>Archive <span class="muted">(confirmed distinct genomes breed; the frozen seed is the fallback)</span></h2>
 <table>
   <thead><tr><th>Genome</th><th>Parent</th><th>Gen.</th><th>Solved</th><th>Cost</th><th>Time</th><th>Life</th></tr></thead>
   <tbody id="archive"></tbody>
@@ -66,10 +66,10 @@ function bar(fraction) {
 
 function organismRows(o) {
   const goal = o.goal.text ? `${o.goal.index + 1}/${o.goal.total}: ${o.goal.text}` : `all ${o.goal.total} goals handed out`;
-  const turn = o.turn ? `${o.turn.calls} calls, ${o.turn.errors} errors, ${seconds(o.turn.seconds)}` : "–";
+  const turn = o.turn ? `${o.turn.calls} calls, ${o.turn.errors} errors, ${seconds(o.turn.seconds)} wall` : "–";
   const usage = `${o.usage.answers} answers · ${Math.round((o.usage.prompt_tokens || 0) / 1000)}k in · ` +
                 `${Math.round((o.usage.completion_tokens || 0) / 1000)}k out · ${money(o.usage.cost)}`;
-  const quiet = o.status === "working" ? ` · quiet ${seconds(o.quiet_seconds)}` : "";
+  const quiet = o.status === "working" ? ` · quiet ${seconds(o.quiet_seconds)} active` : "";
   const row = el("tr", { class: "organism", onclick: () => { open.has(o.id) ? open.delete(o.id) : open.add(o.id); render(); } },
     el("td", {}, el("b", {}, o.id), el("div", { class: "muted" }, `from ${o.parent}`)),
     el("td", {}, el("span", { class: "status " + o.status.split(/[ ,]/)[0] }, o.status), el("div", { class: "muted" }, quiet.slice(3))),
@@ -95,7 +95,7 @@ let state = null;
 function render() {
   if (!state || !state.phase) return;
   const s = state.settings || {};
-  const blocked = state.blocked_until ? ` until ${new Date(state.blocked_until * 1000).toLocaleTimeString()}` : "";
+  const blocked = state.blocked_until ? ` until ${new Date(state.blocked_until * 1000).toLocaleTimeString()} · in-flight work may finish` : "";
   document.getElementById("summary").replaceChildren(
     `Generation ${state.generation} · ${state.phase}${blocked} · grown ${seconds(state.grown_seconds)} of ${state.minutes} min · ` +
     `${s.population} organisms on ${s.provider} ${s.model} (${s.effort}) · measured with ${s.trials} trials per task · ` +
@@ -107,12 +107,15 @@ function render() {
   document.getElementById("organisms").replaceChildren(...state.organisms.flatMap(organismRows));
   document.getElementById("archive").replaceChildren(...state.archive.map(m => {
     const score = m.score;
-    const life = m.status === "seed" ? "seed" :
-      `${m.status || "–"} · ${m.goals_done ?? "–"} goals · ${m.deaths ?? 0} deaths · ${money(m.usage && m.usage.cost)}`;
+    const decision = m.duplicate_of ? ` · same genome as ${m.duplicate_of}` :
+      score ? (m.promoted ? " · confirmed" : " · no gain") : "";
+    const life = m.status === "seed" ? "frozen seed" :
+      `${m.status || "–"} · ${m.goals_attempted ?? "–"} goals attempted · ${m.deaths ?? 0} deaths · ${money(m.usage && m.usage.cost)}${decision}`;
     return el("tr", {},
       el("td", {}, el("b", {}, m.id)), el("td", {}, m.parent || "–"), el("td", {}, m.generation),
       el("td", {}, score ? `${score.solved}/${score.trials} (${Math.round(score.solve_rate * 100)} %)` :
-        (m.measure_error ? el("span", { class: "error" }, m.measure_error) : "not measured yet")),
+        (m.measure_error ? el("span", { class: "error" }, m.measure_error) : "–"),
+        score && m.baseline ? el("div", { class: "muted" }, `seed: ${m.baseline.solved}/${m.baseline.trials}`) : null),
       el("td", {}, score ? money(score.usd) : "–"), el("td", {}, score ? seconds(score.seconds) : "–"),
       el("td", { class: "muted" }, life));
   }));

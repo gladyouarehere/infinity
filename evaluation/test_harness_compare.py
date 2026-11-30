@@ -106,6 +106,8 @@ class HarnessCompareTests(unittest.TestCase):
             fake_src = base / "repo"
             (fake_src / "src").mkdir(parents=True)
             (fake_src / "src/load.lisp").write_text("; loader\n", encoding="utf-8")
+            (fake_src / "src/extensions").mkdir()
+            (fake_src / "src/extensions/inherited.lisp").write_text("; inherited\n", encoding="utf-8")
             for workload in ("log-stats", "reuse", "code-fix"):
                 staging = base / f"staging-{workload}"
                 staging.mkdir()
@@ -116,6 +118,7 @@ class HarnessCompareTests(unittest.TestCase):
                 prepare_harness_work(staging, inf_work, "infinity", fake_src, workload)
                 self.assertFalse((omp_work / "src").exists(), workload)
                 self.assertEqual((inf_work / "src/load.lisp").exists(), workload == "reuse", workload)
+                self.assertEqual((inf_work / "src/extensions/inherited.lisp").exists(), workload == "reuse")
 
     def test_code_fix_fixture_rejects_starter_and_tampering_and_passes_fixed(self):
         fixed_invoice = '''def summarize_invoice(items, tax_rate=0.0):

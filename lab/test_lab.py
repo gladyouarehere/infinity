@@ -3,36 +3,79 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from lab import QUOTA_FALLBACK_SECONDS, Organism, quota_block, score, select_parents
+from genome import copy_genome
+from lab import Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, quota_block, select_parents
 
 
-def meta(gid, rate=None, usd=0.01, seconds=10.0):
-    return {"id": gid, "score": None if rate is None else {"solve_rate": rate, "usd": usd, "seconds": seconds}}
+SPEC = {"levels": ["5-reuse"], "trials": 3}
+
+
+def score(solved, usd, seconds=10):
+    return {"solved": solved, "usd": usd, "seconds": seconds,
+            "tasks": {"reuse": {"trials": 3, "solved": solved}}}
 
 
 class SelectionTests(unittest.TestCase):
-    def test_parents_come_from_the_top_of_the_whole_archive_round_robin(self):
-        archive = [meta("seed", 0.5), meta("g1-a", 0.7), meta("g1-b", 0.6), meta("g1-c")]
-        self.assertEqual(select_parents(archive, 3, 2), ["g1-a", "g1-b"])
-        # A weaker ancestor still parents once the population exceeds the better genomes.
-        self.assertEqual(select_parents(archive, 3, 4), ["g1-a", "g1-b", "seed", "g1-a"])
-        # Equal solve rates fall back to cost; an unmeasured genome ranks last.
-        tied = [meta("dear", 0.5, usd=0.05), meta("cheap", 0.5, usd=0.01), meta("new")]
-        self.assertEqual(select_parents(tied, 3, 3), ["cheap", "dear", "new"])
-        self.assertEqual(select_parents([], 3, 2), [])
+    def test_only_distinct_confirmed_genomes_from_the_same_setup_breed(self):
+        baseline = score(3, .04)
 
-    def test_score_ranks_by_solved_trials_and_skips_unsolved_medians(self):
-        result = score({"a": {"trials": 3, "solved": 3, "median_usd": 0.001, "median_seconds": 4.0},
-                        "b": {"trials": 3, "solved": 0, "median_usd": None, "median_seconds": None}})
-        self.assertEqual((result["solved"], result["trials"]), (3, 6))
-        self.assertAlmostEqual(result["solve_rate"], 0.5)
-        self.assertEqual((result["usd"], result["seconds"]), (0.001, 4.0))
+        def contender(gid, digest, usd, measurement=SPEC, promoted=True):
+            return {"id": gid, "digest": digest, "measurement": measurement,
+                    "promoted": promoted, "baseline": baseline, "score": score(3, usd)}
+
+        seed = {"id": "seed", "digest": "aa"}
+        stale = contender("stale", "bb", .01, {"trials": 1})
+        archive = [seed, stale, contender("best", "cc", .02), contender("duplicate", "cc", .03),
+                   contender("second", "dd", .034), contender("no-gain", "ee", .039, promoted=False)]
+        self.assertEqual(select_parents(archive, 3, 3, SPEC), ["best", "second", "best"])
+        self.assertEqual(select_parents([seed, stale], 3, 2, SPEC), ["seed", "seed"])
+
+    def test_efficiency_does_not_excuse_a_correctness_regression(self):
+        self.assertFalse(improves(score(2, .01), score(3, .04)))
+        self.assertFalse(improves(score(3, .039), score(3, .04)))
+        self.assertTrue(improves(score(3, .03), score(3, .04)))
+        self.assertTrue(improves(score(3, .04, 8), score(3, .04)))
+        self.assertTrue(improves(score(3, .04), score(2, .02)))
+
+    def test_unchanged_body_is_archived_without_grading_or_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = Lab.__new__(Lab)
+            lab.archive_dir = Path(tmp)
+            lab.seed = {"id": "seed", "generation": 0, "digest": "aa"}
+            body = {"id": "g1-a", "generation": 1, "digest": "aa"}
+            for meta in (lab.seed, body):
+                (lab.archive_dir / meta["id"]).mkdir()
+                lab.save_meta(meta)
+            lab.env = {}
+            lab.measure_archive()
+            archived = next(meta for meta in lab.archive() if meta["id"] == body["id"])
+            self.assertEqual(archived["duplicate_of"], "seed")
+            self.assertNotIn("score", archived)
+
+    def test_genome_import_rejects_links_and_keeps_executable_changes_distinct(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src"
+            source.mkdir()
+            script = source / "helper"
+            script.write_text("body")
+            digest = copy_genome(source, root / "copy")
+            self.assertEqual(digest, copy_genome(root / "copy"))
+            script.chmod(0o755)
+            self.assertNotEqual(digest, copy_genome(source))
+            (source / "linked").symlink_to(root / "copy", target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "not a regular genome entry"):
+                copy_genome(source)
 
 
 class OrganismTests(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
         self.organism = Organism("g1-a", "seed", 1, 8200, self.dir)
         self.journal = self.dir / "workspace" / ".infinity" / "journal.jsonl"
         self.journal.parent.mkdir(parents=True)
@@ -45,6 +88,7 @@ class OrganismTests(unittest.TestCase):
             stream.write(json.dumps(event) + "\n")
 
     def step(self, blocked=False):
+        self.organism.view.poll()
         self.organism.step(self.goals, time.time(), blocked, lambda o, text: self.posted.append(text) or True)
 
     def test_goals_are_handed_out_one_at_a_time_when_idle(self):
@@ -96,6 +140,37 @@ class OrganismTests(unittest.TestCase):
         self.step()
         self.assertEqual((self.organism.goal_index, self.organism.view.turn), (1, None))
         self.assertEqual(self.posted, ["first goal", "second goal"])
+
+    def test_growth_observes_refusal_before_dispatch_and_excludes_quota_time_from_hangs(self):
+        now = [1000]
+        self.step()
+        self.write(event="prompt.accepted", task_id="foreground", turn_id="u1", text="first goal")
+        self.write(event="model.usage", usage={"rate_limit": {"status": "rejected", "resetsAt": 1600}})
+        self.write(event="task.status", task_id="foreground", turn_id="u1", status="failed", error="try again later")
+        other = Organism("g1-b", "seed", 1, 8201, self.dir / "other")
+        other.view.handle({"event": "prompt.accepted", "task_id": "foreground", "turn_id": "u2"})
+        lab = Lab.__new__(Lab)
+        lab.args = SimpleNamespace(minutes=30, hang_minutes=1)
+        lab.organisms = [self.organism, other]
+        lab.goals, lab.blocked_until = self.goals, None
+        lab.refresh_containers = lambda **_: None
+        dispatched = []
+
+        def post(_, goal):
+            dispatched.append((now[0], goal))
+            lab.args.minutes = 0
+            return True
+
+        lab.post, lab.publish = post, lambda: None
+        with patch("lab.time.time", side_effect=lambda: now[0]), \
+             patch("lab.time.monotonic", side_effect=lambda: now[0]), \
+             patch("lab.time.sleep", side_effect=lambda _: now.__setitem__(0, 1600)), \
+             patch("lab.docker") as docker:
+            lab.grow()
+        docker.assert_not_called()
+        self.assertEqual(dispatched, [(1600, "first goal")])
+        self.assertEqual(lab.grown_seconds, 0)
+        self.assertEqual(other.status, "working")
 
 
 if __name__ == "__main__":

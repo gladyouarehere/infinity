@@ -1,6 +1,10 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import URLError
+from unittest.mock import patch
 
-from watcher import Watcher, detect, parse_verdict
+from watcher import Server, Watcher, detect, follow, parse_verdict
 
 
 def prompt(turn="u1", text="build the thing"):
@@ -86,6 +90,30 @@ class WatcherTests(unittest.TestCase):
     def test_unparseable_reviewer_answers_mean_continue(self):
         self.assertEqual(parse_verdict("no json here"), ("continue", ""))
         self.assertEqual(parse_verdict('{"verdict": "explode"}'), ("continue", ""))
+
+    def test_fixed_destination_never_falls_back_to_workspace_config(self):
+        with TemporaryDirectory() as temp:
+            state = Path(temp)
+            (state / "server.json").write_text('{"url":"http://example.invalid"}')
+            server = Server(state, "http://127.0.0.1:8200")
+            with patch("watcher.LOCAL_HTTP.open", side_effect=URLError("not ready")) as request:
+                self.assertFalse(server.post("heartbeat", None, "watching"))
+            self.assertEqual([c.args[0].full_url for c in request.call_args_list],
+                             ["http://127.0.0.1:8200/api/watcher"] * 2)
+
+    def test_follow_does_not_open_an_organism_supplied_journal_link(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / ".infinity"
+            state.mkdir()
+            secret = root / "valid-json"
+            secret.write_text('{"token":"not for the watcher"}\n')
+            journal = state / "journal.jsonl"
+            journal.symlink_to(secret)
+            self.assertEqual(follow(journal, 0), ([], 0))
+            journal.unlink()
+            journal.write_text('{"event":"prompt.accepted"}\n')
+            self.assertEqual(follow(journal, 0), ([{"event": "prompt.accepted"}], journal.stat().st_size))
 
 
 if __name__ == "__main__":

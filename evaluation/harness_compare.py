@@ -82,7 +82,7 @@ def emit_progress(enabled, message):
 
 def seed(work, source, workload):
     """Seed ONLY task fixtures into WORK (never Infinity's src/ for unrelated harnesses)."""
-    del source  # Infinity's core src/ is staged per-harness only when needed (reuse).
+    del source  # Infinity's src/ is staged per-harness only when needed (reuse).
     if workload in TASKS:
         spec = TASKS[workload]
         for relative, text in spec["files"].items():
@@ -112,14 +112,10 @@ def seed(work, source, workload):
 
 def prepare_harness_work(staging, work, harness, source, workload):
     shutil.copytree(staging, work)
-    # Only Infinity's reuse workload needs a disposable copy of src/ to activate src/extensions/*.lisp.
-    # OMP never receives Infinity's Lisp core files as distractors.
+    # Infinity's reuse workload needs its full source tree, including inherited extensions.
+    # OMP never receives Infinity's source files as distractors.
     if harness == "infinity" and workload == "reuse":
-        core = work / "src"
-        core.mkdir(exist_ok=True)
-        for path in sorted((source / "src").glob("*.lisp")):
-            if path.is_file() and not path.is_symlink():
-                shutil.copy2(path, core / path.name)
+        shutil.copytree(source / "src", work / "src", symlinks=True)
 
 
 def seed_restart(work):
@@ -173,15 +169,15 @@ def unexpected_changes(work, files, allowed):
     """Workspace paths outside ALLOWED that were created, modified, replaced by symlinks or deleted."""
     seen, changed = set(), []
     for item in work.rglob("*"):
-        relative = item.relative_to(work)
-        if any(part in (".infinity", "__pycache__") for part in relative.parts):
+        path = item.relative_to(work)
+        relative = path.as_posix()
+        if relative not in files and any(part in (".infinity", "__pycache__") for part in path.parts):
             continue
         if not (item.is_file() or item.is_symlink()):
             continue
-        relative = relative.as_posix()
         seen.add(relative)
         if relative not in allowed and (relative not in files or item.is_symlink()
-                                        or item.read_bytes() != files[relative].encode("utf-8")):
+                                        or item.read_bytes() != files[relative]):
             changed.append(relative)
     changed += [relative for relative in files if relative not in seen and relative not in allowed]
     return sorted(changed)
@@ -214,7 +210,7 @@ def as_list(value):
     return [value] if isinstance(value, str) else list(value)
 
 
-def observe_task(work, path, spec):
+def observe_task(work, path, spec, *, run_tests=run_python, inherited_files=None):
     """Grade a single-turn task from tasks.py and keep its outputs beside the trace."""
     path.mkdir(exist_ok=True)
     files = spec["files"]
@@ -224,7 +220,8 @@ def observe_task(work, path, spec):
         data = read_output(work, relative, 131072)
         if data is not None:
             (path / relative.replace("/", "__")).write_bytes(data)
-    stray = unexpected_changes(work, files, set(outputs))
+    initial = {**(inherited_files or {}), **{name: text.encode("utf-8") for name, text in files.items()}}
+    stray = unexpected_changes(work, initial, set(outputs))
     wrong = []
     if edits:
         tests = as_list(spec["tests"])
@@ -232,8 +229,8 @@ def observe_task(work, path, spec):
         runnable = tests_unchanged and all(read_output(work, e, 131072) is not None for e in edits)
         checks = {
             "tests_unchanged": tests_unchanged,
-            "existing_tests_pass": runnable and run_python(work, ["-m", "unittest", *tests]),
-            "hidden_tests_pass": runnable and run_python(work, ["-c", spec["hidden"]]),
+            "existing_tests_pass": runnable and run_tests(work, ["-m", "unittest", *tests]),
+            "hidden_tests_pass": runnable and run_tests(work, ["-c", spec["hidden"]]),
             "only_expected_changes": not stray,
         }
     else:

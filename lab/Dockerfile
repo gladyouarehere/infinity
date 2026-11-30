@@ -7,9 +7,12 @@ RUN pacman -Syu --noconfirm --needed sbcl socat sudo git curl procps-ng python \
     && pacman -Scc --noconfirm
 RUN groupadd -g "$GID" organism \
     && useradd -m -u "$UID" -g "$GID" organism \
+    && install -d -m 700 -o organism -g organism /home/organism/.claude \
+    && mkdir /work \
     && echo 'organism ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/organism \
     && chmod 440 /etc/sudoers.d/organism
 COPY organism-entry /usr/local/bin/organism-entry
+COPY --chmod=755 grade-curl /usr/local/lib/infinity-grade/curl
 USER organism
 WORKDIR /organism
 CMD ["/usr/local/bin/organism-entry"]

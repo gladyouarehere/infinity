@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -22,6 +23,15 @@ REPEAT_LIMIT = 4           # identical calls in a row
 CYCLE_REPEATS = 3          # a cycle of 2 or 3 calls seen this many times in a row
 ERROR_REPEATS = 3          # the same error among the last 10 calls
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+MAX_JOURNAL_READ = 1024 * 1024
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 REVIEW_SYSTEM = (
     "You watch an autonomous coding agent only for runaway behaviour: tool calls that repeat or cycle "
@@ -132,8 +142,8 @@ class Watcher:
                 name == "task.status" and event.get("task_id") == "foreground"
                 and event.get("status") in ("failed", "cancelled")):
             del self.turns[key]
-        elif name == "assistant.delta":
-            turn.reply = (turn.reply + (event.get("text") or ""))[-2000:]
+        elif name == "assistant.delta" and isinstance(event.get("text"), str):
+            turn.reply = (turn.reply + event["text"])[-2000:]
         elif name == "command.started":
             turn.pending[event.get("call_id")] = event
         elif name == "command.finished":
@@ -220,11 +230,12 @@ def dotenv(root):
 
 
 class Server:
-    """Where Infinity listens, read from .infinity/server.json again after every failed request."""
+    """Where Infinity listens: a caller-supplied endpoint, or the local instance's server.json."""
 
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, url=None):
         self.path = state_dir / "server.json"
-        self.url = None
+        self.fixed_url = url
+        self.url = url
 
     def post(self, kind, turn_id, text):
         for _ in range(2):
@@ -237,32 +248,42 @@ class Server:
             request = urllib.request.Request(self.url.rstrip("/") + "/api/watcher", data=body,
                                              headers={"Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(request, timeout=10):
+                with LOCAL_HTTP.open(request, timeout=10):
                     return True
             except (urllib.error.URLError, OSError):
-                self.url = None
+                self.url = self.fixed_url
         return False
 
 
 def follow(path, offset):
-    """New complete JSON lines in PATH after OFFSET, and the next offset."""
+    """Read bounded JSON lines from the instance's real journal, not links or devices."""
     try:
-        size = path.stat().st_size
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return [], 0
+            if info.st_size < offset:
+                offset = 0
+            stream.seek(offset)
+            data = stream.read(MAX_JOURNAL_READ)
     except OSError:
         return [], 0
-    if size < offset:
-        offset = 0
-    with path.open("rb") as stream:
-        stream.seek(offset)
-        data = stream.read()
     end = data.rfind(b"\n") + 1
+    if not end and len(data) == MAX_JOURNAL_READ:
+        return [], offset + len(data)
     events = []
     for line in data[:end].splitlines():
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        if isinstance(event, dict):
+        if isinstance(event, dict) and all(
+                event.get(key) is None or isinstance(event[key], str) for key in ("turn_id", "call_id")):
             events.append(event)
     return events, offset + end
 
@@ -270,10 +291,11 @@ def follow(path, offset):
 def main():
     root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path.cwd()
     state = root / ".infinity"
-    env = {**dotenv(root), **os.environ}
+    fixed_url = sys.argv[2] if len(sys.argv) > 2 else None
+    env = os.environ if fixed_url else {**dotenv(root), **os.environ}
     key = env.get("OPENROUTER_API_KEY")
     model = env.get("INFINITY_WATCHER_MODEL") or env.get("OPENROUTER_MODEL") or DEFAULT_MODEL
-    server = Server(state)
+    server = Server(state, fixed_url)
     watcher = Watcher(server.post, openrouter_reviewer(key, model) if key else None)
     journal = state / "journal.jsonl"
     # Learn the open turns from history without acting on it, then watch what happens next.

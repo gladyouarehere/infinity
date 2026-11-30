@@ -1,0 +1,6 @@
+#!/bin/sh
+# The host relay validates independently; this only adapts the existing curl transport.
+[ "$#" -eq 14 ] && [ "${14}" = 'https://openrouter.ai/api/v1/chat/completions' ] || exit 2
+exec /usr/bin/curl --disable --config - --proto '=http' --http1.1 --silent --include --no-buffer \
+  --unix-socket /grade-router.sock --noproxy '*' -H 'Expect:' \
+  --connect-timeout "${11}" --max-time "${13}" http://localhost/api/v1/chat/completions

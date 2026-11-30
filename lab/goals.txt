@@ -1,4 +1,5 @@
 # One goal per line, given to every organism in this order. Goals name results, never methods.
+Read logs/training.log and write training-stats.json containing exactly these integer counts: lines_total, level_counts (INFO, WARN, ERROR), and error_users (only users with errors, counted by user).
 Which TCP ports are listening on this machine, and which programs own them?
 How much memory and disk space are free on this machine right now?
 Fetch https://example.com and tell me the title of the page.
