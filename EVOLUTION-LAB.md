@@ -24,7 +24,7 @@ The body is the archived `src/` tree, not the model weights, the running process
 A failed candidate never replaces the champion. Keep its draft and give Infinity the observed regression and access to the last good body for comparison. It chooses how to keep the gain and recover the lost behavior. The repaired source is a new candidate and must pass the same gate. This is regression repair, not retraining or replaying the evolutionary history.
 
 If grading is interrupted, run the lab again with the same grading settings and without `--from-seed` or `--from-genome`. It resumes the archived cohort before growing anything. It keeps completed pairs, runs both sides of an unfinished pair again on the same input, and leaves interrupted artifacts separate. A pending generation counts toward `--generations`; the default one-generation run finishes grading and stops without needing Claude login.
-A pause reports the failed attempt directory. Its `outcome.json` distinguishes a trial timeout from a provider error and includes bounded tool errors when a trace is available. Diagnostic traces never affect the score.
+A body that runs out of trial time fails that trial; only provider or relay errors before the deadline pause grading. A pause reports the failed attempt directory, whose `outcome.json` includes bounded tool errors when a trace is available. Diagnostic traces never affect the score.
 
 Work may overlap grading, but a verdict belongs to exactly one frozen digest. Further edits are speculative until tested; they never inherit an earlier verdict. If a regression is discovered after promotion, use archived champions to identify the last good body and repair or restore it without replaying the lineage.
 

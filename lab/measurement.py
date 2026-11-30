@@ -167,12 +167,13 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
         shutil.copytree(genome / "src", staged / "src", symlinks=True)
         measured = sandbox.run_candidate(staged, work, EVALUATION / "bench-agent.lisp", key=key,
                                          model=MODEL, pin=DEFAULT_PIN, memory=memory, cpus=cpus, timeout=TIMEOUT)
-        metrics_valid = not measured["provider_error"] and all(
-            valid_metric(measured[name]) for name in ("seconds", "usd")
-        )
+        timed_out = measured.get("timed_out", False)
+        # Running out of trial time fails the trial; its partial cost need not be known.
+        metrics_valid = not measured["provider_error"] and valid_metric(measured["seconds"]) and (
+            timed_out or valid_metric(measured["usd"]))
         grade = {"checks": {}}
         trace = trial_trace(work) if measured["ok"] else None
-        if metrics_valid and measured["ok"]:
+        if metrics_valid and measured["ok"] and not timed_out:
             if "__task__" in expected:
                 task = expected["__task__"]
                 spec = expected.get("spec") or TASKS[task]
@@ -180,7 +181,6 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
                                      run_tests=run_tests, inherited_files=files)
             else:
                 grade = observe_turn(work, directory, turn, expected)
-        timed_out = measured.get("timed_out", False)
         outcome = {**grade, "ok": measured["ok"], "provider_error": measured["provider_error"],
                    "seconds": measured["seconds"] if valid_metric(measured["seconds"]) else None,
                    "usd": measured["usd"] if valid_metric(measured["usd"]) else None,
@@ -190,8 +190,6 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
     atomic_write_json(directory / "outcome.json", outcome)
     if not metrics_valid:
         reason = "provider/relay failure" if measured["provider_error"] else "missing or invalid trusted metrics"
-        if timed_out:
-            reason = f"trial timed out after {TIMEOUT}s without trusted accounting"
         raise RuntimeError(f"Incomparable measurement ({reason}): {directory}")
     return outcome
 

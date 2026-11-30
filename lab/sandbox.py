@@ -235,7 +235,7 @@ class _Relay(socketserver.UnixStreamServer):
         self.deadline = time.monotonic() + timeout
         self.lock = threading.Lock()
         self.clients, self.upstreams = set(), set()
-        self.closed = self.unknown = self.provider_error = False
+        self.closed = self.unknown = self.provider_error = self.expired = False
         self.calls = self.request_bytes = self.pending = 0
         self.usd = 0.0
 
@@ -257,8 +257,10 @@ class _Relay(socketserver.UnixStreamServer):
 
     def reserve(self, size):
         with self.lock:
-            if (self.closed or self.unknown or self.calls >= MAX_CALLS or self.usd >= MAX_USD
-                    or self.request_bytes + size > MAX_REQUEST_BYTES or time.monotonic() >= self.deadline):
+            if time.monotonic() >= self.deadline:
+                self.expired = True
+            if (self.closed or self.expired or self.unknown or self.calls >= MAX_CALLS or self.usd >= MAX_USD
+                    or self.request_bytes + size > MAX_REQUEST_BYTES):
                 return False
             self.calls += 1
             self.request_bytes += size
@@ -273,7 +275,10 @@ class _Relay(socketserver.UnixStreamServer):
             else:
                 self.usd += cost
                 self.unknown |= not math.isfinite(self.usd)
-            if not self.closed:
+            # A request cut off by the trial deadline is the body's timeout, not an upstream outage.
+            late = provider_error and time.monotonic() >= self.deadline
+            self.expired |= late
+            if not self.closed and not late:
                 self.provider_error |= provider_error
 
     def disarm(self):
@@ -550,9 +555,10 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, key: str, model: 
                         relay.disarm()
                     ok = code == 0 and _export(name, output)
                     usd, provider_error = relay.metrics()
+                    timed_out = code is None or relay.expired
     except OSError as exc:
         raise SandboxError("cannot prepare grading sandbox") from exc
-    return {"ok": ok, "seconds": seconds, "usd": usd, "provider_error": provider_error, "timed_out": code is None}
+    return {"ok": ok, "seconds": seconds, "usd": usd, "provider_error": provider_error, "timed_out": timed_out}
 
 
 def run_check(work: Path, args: list[str], *, memory: str, cpus: float) -> bool:

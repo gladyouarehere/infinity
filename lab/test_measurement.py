@@ -164,15 +164,17 @@ class MeasurementTests(unittest.TestCase):
                 self.compare("5-reuse", 1)
         self.assertFalse((self.root / "report/summary.json").exists())
 
-    def test_incomplete_accounting_reports_a_trial_timeout(self):
-        with patch.object(measurement.sandbox, "run_candidate", return_value={
-            "ok": False, "provider_error": False, "usd": None, "seconds": 120, "timed_out": True,
-        }):
-            with self.assertRaisesRegex(RuntimeError, "trial timed out.*reuse/trial-01/incumbent"):
-                self.compare("5-reuse", 1)
+    def test_body_timeout_counts_as_unsolved_instead_of_pausing_grading(self):
+        def run_candidate(staged, work, driver, **settings):
+            if (staged / "src/extensions/inherited.lisp").read_text(encoding="utf-8") == "g2-incumbent":
+                return {"ok": True, "provider_error": False, "usd": None, "seconds": 120, "timed_out": True}
+            return {"ok": False, "provider_error": False, "usd": 0.0, "seconds": 3, "timed_out": False}
+
+        with patch.object(measurement.sandbox, "run_candidate", side_effect=run_candidate):
+            incumbent, candidate = self.compare("5-reuse", 1)
+        self.assertEqual((incumbent["solved"], candidate["solved"]), (0, 0))
         outcome = json.loads((self.root / "report/reuse/trial-01/incumbent/outcome.json").read_text())
-        self.assertTrue(outcome["timed_out"])
-        self.assertFalse((self.root / "report/summary.json").exists())
+        self.assertEqual((outcome["timed_out"], outcome["solved"], outcome["usd"]), (True, False, None))
 
 
 if __name__ == "__main__":

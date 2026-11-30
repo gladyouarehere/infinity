@@ -83,6 +83,16 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(relay.metrics(), (None, True))
 
 
+    def test_failure_after_the_trial_deadline_is_a_timeout_not_a_provider_outage(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            with sandbox._Relay(Path(directory) / "socket", "host-key", "model", "pin", 2) as relay:
+                self.assertTrue(relay.reserve(100))
+                relay.deadline = time.monotonic() - 1
+                relay.finish(None, True)
+                self.assertEqual(relay.metrics(), (None, False))
+                self.assertTrue(relay.expired)
+                self.assertFalse(relay.reserve(100))
+
 def archive(*members):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as tar:
