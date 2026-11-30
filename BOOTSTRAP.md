@@ -177,11 +177,11 @@ Ten of eleven tasks kept or raised their solve rate and got faster; nine of them
    - ~~**Advice in the system prompt and tool texts.**~~ Resolved: the prompt now states facts about the living process, staying alive, its body, growth and the watcher, plus tool syntax. Lisp nudges, `lisp_first_hint`, budget notes, the external-app requirement and edit, test and verification advice are gone. The two rules Infinity wrote for itself now live in its own `src/notes.md`, which every prompt includes.
    - **Outside changes that are capabilities or advice rather than bootstrap fixes:** tolerance for sibling-operation arguments, `(?i)` file patterns and timeout clamping remain. Usage journaling serves measurement.
    - ~~**The loop prompt in the README.**~~ Resolved: it states only the goal and the curriculum's protocol.
-9. **Evolve populations in the lab.** The first Haiku smoke run solved all six goals but produced no changes to `src/`; its score differences were noise. The [lab](README.md#evolution-lab) now states what a child inherits, checks recurring outcomes in fresh sandboxed children, and compares each distinct genome to the frozen seed. Start with one lineage: look for a repeatable improvement on held-out inputs before scaling up. Growth still uses a Claude login copy; measurement uses a separate OpenRouter relay.
+9. **Evolve populations in the lab.** Follow the [evolution strategy](EVOLUTION-LAB.md). The first Haiku smoke runs completed goals but left no body changes to grade. Start with one lineage and look for a repeatable improvement on held-out inputs before scaling up.
 
 ## Next lab session: close the benchmark feedback loop
 
-The lab already grades distinct genomes against a frozen seed, but only the host and dashboard see the verdict. The next experiment is **one lineage, one workload, one measured improvement cycle**: measure → show Infinity its result beside Oh My Pi (OMP) → let Infinity analyze and change itself → measure its saved body in a fresh child → report the verdict back. No new built-in capability or advice in the body. OMP sets the performance target; the last accepted Infinity body is the control, starting with the frozen seed.
+The lab grades distinct genomes against the last accepted champion, but only the host and dashboard see the verdict. The next experiment is **one lineage, one workload, one measured improvement cycle**: measure → show Infinity its result beside Oh My Pi (OMP) → let Infinity analyze and change itself → measure its saved body in a fresh child → report the verdict back. No new built-in capability or advice in the body. OMP sets the performance target; the current champion is the control.
 
 ### What we know
 

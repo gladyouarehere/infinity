@@ -226,11 +226,11 @@ Improve yourself with the curriculum until a run reports "done". Each run is `py
 
 ## Evolution lab
 
-`lab/lab.py` grows Infinity organisms in Docker and tests each distinct body against a frozen seed. Start with a single lineage and the cold-child reuse check:
+Read [Evolution lab strategy](EVOLUTION-LAB.md) for what survives, how we measure improvement, and how we protect earlier abilities. `lab/lab.py` grows Infinity organisms in Docker and tests their distinct bodies against the current champion. Try one generation with the cold-child reuse check:
 
 ```sh
-./lab.sh --population 1 --from-seed --levels 5-reuse  # one generation; dashboard at http://127.0.0.1:8199/
-./lab.sh --generations 0                             # keep breeding until stopped; defaults to one generation
+./lab.sh --population 1 --levels 5-reuse  # one generation; dashboard at http://127.0.0.1:8199/
+./lab.sh --levels 5-reuse --generations 0 # resume the same lineage until stopped
 python3 lab/lab.py status                            # the dashboard's data as JSON
 python3 lab/lab.py stop                              # remove leftover lab containers
 ```
@@ -238,10 +238,10 @@ python3 lab/lab.py stop                              # remove leftover lab conta
 For the next benchmark session, see the [Anthropic pilot and feedback-loop plan](BOOTSTRAP.md#next-lab-session-close-the-benchmark-feedback-loop).
 
 - **Growth uses your Claude subscription.** The lab mounts the host's `claude` binary read-only and copies `~/.claude/.credentials.json` directly into each growth container. It doesn't make a login copy under `.lab/`. Removing the container discards that copy. The organism has full access to the login in its container; a token refresh can sign out your host CLI. This is suitable only for work you trust with that login. No Claude API key is needed. `--model` defaults to `sonnet`, `--effort` to `low`.
-- **Inheritance.** Only the source tree is inherited. Children get the fact of inheritance and a fresh workspace, journal and log-statistics goal. The lab archives regular, bounded source files from stopped containers. Identical bodies get one score, not one chance at a lucky score per organism. `--from-seed` starts the first generation from the original snapshot without changing the archive.
+- **Inheritance.** Only `src/` is inherited. Children start with fresh workspaces and journals. The lab archives bounded, regular source files from stopped containers and skips identical bodies within each generation. `--from-seed` starts a new lineage from the original source snapshot without deleting the archive.
 - **Watching.** The host watcher follows a bounded journal and contacts only the organism's assigned loopback endpoint. If Claude refuses work, the lab stops dispatching goals. In-flight work can finish; subscription downtime counts toward neither the generation budget nor the hang timer.
 - **Grading uses the existing OpenRouter key** (`OPENROUTER_API_KEY` in the environment or `.env`), not a Claude API key. The lab gives fresh, networkless containers the full genome and task inputs. The host relays bounded model requests and measures time and spend; the key, archive, and scoring stay outside. The reuse task asks a fresh child to solve a new log instead of looking for a particular tool or counting edits to `src/`. Code-edit tests execute separately with networking disabled; their exit codes are not a tamper-proof oracle.
-- **Selection.** Seed and candidate get the same inputs and model settings, alternating order. A genome can breed if no task loses solves and it solves more, cuts cost by at least 10%, or cuts time by at least 10% at no higher cost. The `--top` best eligible distinct bodies (default 3, limited in practice by population) are assigned round robin. If none qualify, children start from the seed. `--trials` defaults to 3 paired trials per task; `--levels` defaults to all curriculum levels. A different measurement setup gets its own scores; legacy host-run scores do not select parents.
+- **Selection.** All children start from one champion. Each distinct challenger is matched against it on the configured tasks. All trials must pass; the challenger must then solve more, cost at least 10% less, or run at least 10% faster at no higher cost. The best qualifying body becomes the champion; otherwise the current one stays. `--trials` defaults to 3 pairs per task; `--levels` defaults to all curriculum levels. Resuming needs the same grading settings; to change them, start a new lineage with `--from-seed`.
 - **Dashboard.** For every organism, `http://127.0.0.1:8199/` shows live status, current goal, calls and errors of the open turn, deaths, watcher notes, usage, container CPU and memory, and the subscription windows. Clicking a row lists its latest calls; *open* leads to the organism's own web UI.
 
 The Claude transport journals tokens, API-price equivalent, and subscription windows as `model.usage`. Grading spends OpenRouter credits only when there's a distinct candidate to compare.

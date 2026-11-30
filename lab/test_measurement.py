@@ -17,7 +17,7 @@ class MeasurementTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.genomes = [self.root / name for name in ("seed", "candidate")]
+        self.genomes = [self.root / name for name in ("g2-incumbent", "g3-candidate")]
         for genome in self.genomes:
             (genome / "src/extensions").mkdir(parents=True)
             (genome / "src/load.lisp").write_text("; source", encoding="utf-8")
@@ -26,9 +26,9 @@ class MeasurementTests(unittest.TestCase):
             (genome / ".infinity").mkdir()
             (genome / ".infinity/events").touch()
 
-    def compare(self, level, trials):
+    def compare(self, level, trials, *, variants=None):
         return measurement.compare_genomes(*self.genomes, self.root / "report", key="unused",
-                                           levels=[level], trials=trials, memory="256m", cpus=1)
+                                           levels=[level], trials=trials, memory="256m", cpus=1, variants=variants)
 
     def test_reuse_matches_fresh_held_out_variants_and_scores_trusted_relay_metrics(self):
         calls = []
@@ -54,19 +54,19 @@ class MeasurementTests(unittest.TestCase):
             shutil.copytree(staged, work)
             (work / ".infinity/events").write_text('{"cost":0,"seconds":0}', encoding="utf-8")
             (work / "held-out-stats.json").write_text(json.dumps(result), encoding="utf-8")
-            return {"ok": True, "provider_error": False, "usd": .01 if role == "seed" else .02, "seconds": 3}
+            return {"ok": True, "provider_error": False, "usd": .01 if role == "g2-incumbent" else .02, "seconds": 3}
 
-        with patch.object(measurement.secrets, "randbits", side_effect=[130, 131]), \
+        with patch.object(measurement.secrets, "randbits", side_effect=AssertionError("must use supplied variants")), \
              patch.object(measurement.sandbox, "run_candidate", side_effect=run_candidate), \
              patch.object(measurement.sandbox, "run_check") as run_check:
-            seed, candidate = self.compare("5-reuse", 2)
+            baseline, candidate = self.compare("5-reuse", 2, variants=[130, 131])
         run_check.assert_not_called()
-        self.assertEqual([call[0] for call in calls], ["seed", "candidate", "candidate", "seed"])
+        self.assertEqual([call[0] for call in calls], ["g2-incumbent", "g3-candidate", "g3-candidate", "g2-incumbent"])
         self.assertEqual(calls[0][1], calls[1][1])
         self.assertEqual(calls[2][1], calls[3][1])
         self.assertNotEqual(calls[0][1], calls[2][1])
         self.assertTrue(all(calls[0][2] == call[2] for call in calls))
-        self.assertEqual((seed["solve_rate"], seed["usd"], seed["seconds"]), (1, .01, 3))
+        self.assertEqual((baseline["solve_rate"], baseline["usd"], baseline["seconds"]), (1, .01, 3))
         self.assertEqual(candidate["tasks"]["reuse"], {"solved": 2, "trials": 2, "usd": .02, "seconds": 3})
 
     def test_code_checks_use_readonly_sandbox_runner_on_detached_work(self):
@@ -86,8 +86,8 @@ class MeasurementTests(unittest.TestCase):
         with patch.object(measurement.sandbox, "run_candidate", side_effect=run_candidate), \
              patch.object(measurement.sandbox, "run_check", side_effect=run_check), \
              patch("harness_compare.run_child", side_effect=AssertionError("task Python ran on host")):
-            seed, candidate = self.compare("4-fix", 1)
-        self.assertEqual(seed["solved"], 2)
+            baseline, candidate = self.compare("4-fix", 1)
+        self.assertEqual(baseline["solved"], 2)
         self.assertEqual(candidate["solved"], 2)
         self.assertEqual([args[0] for args in check_args], ["-m", "-c"] * 4)
 

@@ -1,0 +1,34 @@
+# Evolution lab strategy
+
+**Question:** Can Infinity leave behind a body that a fresh descendant can use to solve new instances of a task more reliably or efficiently, without losing abilities it already had?
+
+The body is the archived `src/` tree, not the model weights, the running process, its conversation, or its task outputs. The lab supplies goals and measures results; it does not write capabilities for Infinity or prescribe how to solve a task.
+
+## What survives a generation
+
+1. **Start from the champion.** The frozen seed is champion in round one. All growth organisms in a generation start from the same champion's source, with fresh workspaces and journals. The original seed remains a historical reference, not the opponent for every round.
+2. **Grow independently.** Give the organisms a goal that requires an improvement, with the available evidence about the old body's behavior. They choose what to change. Only source that a fresh child inherits can affect selection. Logs, generated answers, credentials and journals are not part of the body.
+3. **Freeze and compare.** Archive source snapshots by digest. Do not give copies of the same body extra attempts within a cohort. In a large population, use a cheap screening round to choose a finalist; confirm it on inputs the screen never used. For a small cohort, test every distinct challenger in the final comparison.
+4. **Confirm on fresh children.** Start the challenger and the champion from their archived source in separate clean sandboxes. Use the same new inputs, model settings and limits. Test the target improvement and all retained skills. Choose the new champion only after the exact tested body clears the gate. If none qualifies, the champion remains unchanged. Clone the winner's source for the next generation, not its running state.
+5. **Return the verdict.** Record the candidate and champion digests, task and trial IDs, correctness, time, usage, and the reason for the decision. Give Infinity measured failures or gains as a normal goal input, not as system-prompt advice. Retain unsuccessful candidates for inspection or repair.
+
+## How we know a change helped
+
+- **Test the behavior, not the implementation.** Changing source, registering a tool, or mentioning a tool in the reply is not a success criterion. An external grader checks the deliverable. A journal can show reuse, but a faster correct result can count even if the agent chose a different method. Use another workload when claiming a general capability rather than a task-specific improvement.
+- **Keep three kinds of inputs separate.** Training examples can guide growth; screening inputs can rank candidates; final holdouts must be fresh and unavailable to growth. Give a failed candidate a separate reproducible example where possible, then grade its repair on new holdouts. Keep the grader and expected outputs outside the candidate's writable environment.
+- **Keep old abilities.** A win on the current task cannot buy a failure on a previous one. Maintain a compact check for every retained skill rather than rerunning each historical growth session. Use direct checks when they really exercise the behavior, and fresh agent turns when finding and using a capability is part of the test. If one workflow depends on state from an earlier step, test that sequence in a single session as a separate case.
+- **Parallelize correctness, not away the timing controls.** Independent checks can run in bounded parallelism from the same frozen snapshot. For latency, pair each challenger run with a champion run on the same fixture; alternate their order and control load, provider routing and other settings. Use repeated trials and record individual results. Do not promote on one fast run, missing provider evidence, or a broken grader.
+
+## Failure and repair
+
+A failed candidate never replaces the champion. Keep its draft and give Infinity the observed regression and access to the last good body for comparison. It chooses how to keep the gain and recover the lost behavior. The repaired source is a new candidate and must pass the same gate. This is regression repair, not retraining or replaying the evolutionary history.
+
+Work may overlap grading, but a verdict belongs to exactly one frozen digest. Further edits are speculative until tested; they never inherit an earlier verdict. If a regression is discovered after promotion, use archived champions to identify the last good body and repair or restore it without replaying the lineage.
+
+## Implementation status
+
+- The lab uses one saved champion, initially the frozen seed. Each generation's distinct challengers face that champion on the same configured task set. Promotion requires all configured trials to pass; eligible challengers must solve more trials, cut cost by at least 10%, or cut time by at least 10% at no higher cost. The champion and the paired reports survive lab restarts.
+- Growth still uses the normal workspace and a Claude subscription login inside its container. Only `src/` is inherited, but it is not yet the only writable project tree. Grading uses the separate networkless OpenRouter sandbox; it does not mount the subscription or archive. See [launch and credential notes](README.md#evolution-lab).
+- The current scorer runs paired cases sequentially and tests the configured levels, not a curriculum that accumulates skills automatically. Log reuse generates fresh holdout variants each generation; the other curriculum tasks still use fixed fixtures. Next: separate parallel regression checks from controlled timing, then wire one workload's verdict back into the growth goal before scaling or adding a screening stage.
+
+Update this document when changing the experimental design or promotion rule. Put run-specific traces and numbers in the experiment report, not here.

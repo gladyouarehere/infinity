@@ -31,7 +31,7 @@
   <thead><tr><th>Organism</th><th>Status</th><th>Goal</th><th>This turn</th><th>Total</th><th>Usage</th><th>Container</th><th></th></tr></thead>
   <tbody id="organisms"></tbody>
 </table>
-<h2>Archive <span class="muted">(confirmed distinct genomes breed; the frozen seed is the fallback)</span></h2>
+<h2>Archive</h2>
 <table>
   <thead><tr><th>Genome</th><th>Parent</th><th>Gen.</th><th>Solved</th><th>Cost</th><th>Time</th><th>Life</th></tr></thead>
   <tbody id="archive"></tbody>
@@ -98,6 +98,7 @@ function render() {
   const blocked = state.blocked_until ? ` until ${new Date(state.blocked_until * 1000).toLocaleTimeString()} · in-flight work may finish` : "";
   document.getElementById("summary").replaceChildren(
     `Generation ${state.generation} · ${state.phase}${blocked} · grown ${seconds(state.grown_seconds)} of ${state.minutes} min · ` +
+    `champion: ${state.champion || "–"} · ` +
     `${s.population} organisms on ${s.provider} ${s.model} (${s.effort}) · measured with ${s.trials} trials per task · ` +
     `updated ${new Date(state.updated * 1000).toLocaleTimeString()}`);
   const windows = {};
@@ -108,14 +109,17 @@ function render() {
   document.getElementById("archive").replaceChildren(...state.archive.map(m => {
     const score = m.score;
     const decision = m.duplicate_of ? ` · same genome as ${m.duplicate_of}` :
-      score ? (m.promoted ? " · confirmed" : " · no gain") : "";
+      score && m.baseline_id ? (m.qualified ? " · qualified" : " · did not qualify") :
+      score ? " · legacy comparison" : "";
     const life = m.status === "seed" ? "frozen seed" :
       `${m.status || "–"} · ${m.goals_attempted ?? "–"} goals attempted · ${m.deaths ?? 0} deaths · ${money(m.usage && m.usage.cost)}${decision}`;
     return el("tr", {},
-      el("td", {}, el("b", {}, m.id)), el("td", {}, m.parent || "–"), el("td", {}, m.generation),
+      el("td", {}, el("b", {}, m.id), m.id === state.champion ? " · champion" : ""),
+      el("td", {}, m.parent || "–"), el("td", {}, m.generation),
       el("td", {}, score ? `${score.solved}/${score.trials} (${Math.round(score.solve_rate * 100)} %)` :
         (m.measure_error ? el("span", { class: "error" }, m.measure_error) : "–"),
-        score && m.baseline ? el("div", { class: "muted" }, `seed: ${m.baseline.solved}/${m.baseline.trials}`) : null),
+        score && m.baseline && m.baseline_id ?
+          el("div", { class: "muted" }, `vs ${m.baseline_id}: ${m.baseline.solved}/${m.baseline.trials}`) : null),
       el("td", {}, score ? money(score.usd) : "–"), el("td", {}, score ? seconds(score.seconds) : "–"),
       el("td", { class: "muted" }, life));
   }));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grow Infinity bodies in containers and compare distinct genomes against the frozen seed.
+"""Grow Infinity bodies in containers and challenge the last verified champion.
 
 Only src/ is inherited. Journals and other workspace files start fresh. This program
 dispatches goals, watches progress and runs isolated, paired grading trials.
@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -226,9 +227,11 @@ class Organism:
 # ---------------------------------------------------------------- genomes and selection
 
 def improves(candidate, baseline):
-    """Require non-regressing correctness, then a solve gain or a material efficiency gain."""
-    if any(task not in candidate["tasks"] or candidate["tasks"][task]["trials"] != old["trials"]
-           or candidate["tasks"][task]["solved"] < old["solved"] for task, old in baseline["tasks"].items()):
+    """Require all configured trials to pass, then a solve gain or a material efficiency gain."""
+    if candidate["tasks"].keys() != baseline["tasks"].keys() or any(
+            candidate["tasks"][task]["trials"] != old["trials"]
+            or candidate["tasks"][task]["solved"] != old["trials"]
+            for task, old in baseline["tasks"].items()):
         return False
     if candidate["solved"] > baseline["solved"]:
         return True
@@ -239,27 +242,10 @@ def improves(candidate, baseline):
 
 
 def rank_key(meta):
-    if not meta.get("promoted"):
-        return (1, 0, 0, 0)
     score, baseline = meta["score"], meta["baseline"]
-    return (0, baseline["solved"] - score["solved"],
+    return (baseline["solved"] - score["solved"],
             score["usd"] / baseline["usd"] if baseline["usd"] else 1,
             score["seconds"] / baseline["seconds"] if baseline["seconds"] else 1)
-
-
-def select_parents(archive, top, population, measurement):
-    """Rank confirmed distinct genomes; the frozen seed is always the fallback."""
-    seen = {m["digest"] for m in archive if m["id"] == "seed"}
-    best = []
-    for meta in sorted(archive, key=rank_key):
-        if not meta.get("promoted") or meta.get("measurement") != measurement or meta["digest"] in seen:
-            continue
-        seen.add(meta["digest"])
-        best.append(meta["id"])
-        if len(best) == top:
-            break
-    best = best or ["seed"]
-    return [best[i % len(best)] for i in range(population)]
 
 
 def snapshot_base(target):
@@ -299,6 +285,7 @@ class Lab:
         self.levels = [name for name in args.levels.split(",") if name] if args.levels else []
         self.measurement = measurement_spec(self.levels, args.trials)
         self.archive_dir = LAB / "archive"
+        self.champion = None
         self.organisms = []
         self.generation = 0
         self.phase = "starting"
@@ -319,42 +306,62 @@ class Lab:
     def save_meta(self, meta):
         atomic_write_json(self.archive_dir / meta["id"] / "meta.json", meta)
 
-    def measure_archive(self):
-        seen = {self.seed["digest"]: "seed"}
-        for meta in sorted(self.archive(), key=lambda m: (m["generation"], m["id"])):
-            if meta["id"] == "seed" or not meta.get("digest"):
+    def save_champion(self, meta):
+        atomic_write_json(self.archive_dir.parent / "champion.json",
+                          {"id": meta["id"], "digest": meta["digest"], "measurement": self.measurement})
+        self.champion = meta
+
+    def load_champion(self, seed):
+        path = self.archive_dir.parent / "champion.json"
+        if self.args.from_seed or not path.exists():
+            self.save_champion(seed)
+            return
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["measurement"] != self.measurement:
+            raise ValueError("champion was verified under different grading settings; use the same settings or --from-seed")
+        meta = next((m for m in self.archive() if m["id"] == saved["id"]), None)
+        if (not meta or meta.get("digest") != saved["digest"]
+                or copy_genome(self.archive_dir / meta["id"] / "src") != saved["digest"]):
+            raise ValueError(f"archived champion does not match its saved digest: {saved['id']}")
+        self.champion = meta
+
+    def measure_generation(self):
+        incumbent = self.champion["id"]
+        seen = {self.champion["digest"]: incumbent}
+        eligible = []
+        variants = [secrets.randbits(64) for _ in range(self.args.trials)]
+        for meta in self.archive():
+            if meta["generation"] != self.generation or not meta.get("digest"):
                 continue
             digest = meta["digest"]
             if digest in seen:
-                if meta.get("duplicate_of") != seen[digest]:
-                    meta["duplicate_of"] = seen[digest]
-                    self.save_meta(meta)
+                meta["duplicate_of"] = seen[digest]
+                self.save_meta(meta)
                 continue
             seen[digest] = meta["id"]
-            if meta.get("measurement") == self.measurement and meta.get("score") is not None:
-                continue
-            self.phase = f"measuring {meta['id']} against seed"
+            meta.update(baseline_id=incumbent, measurement=self.measurement)
+            self.phase = f"measuring {meta['id']} against {incumbent}"
             self.publish()
             try:
                 if not self.env.get("OPENROUTER_API_KEY"):
                     raise ValueError("lab grading needs OPENROUTER_API_KEY; growth uses your Claude subscription")
-                out = LAB / "measure"
-                out.mkdir(exist_ok=True)
+                out = self.archive_dir.parent / "measure" / f"{meta['id']}-{time.time_ns()}"
                 baseline, candidate = compare_genomes(
-                    self.archive_dir / "seed", self.archive_dir / meta["id"], out / f"{meta['id']}-{time.time_ns()}",
+                    self.archive_dir / incumbent, self.archive_dir / meta["id"], out,
                     key=self.env["OPENROUTER_API_KEY"], levels=self.levels, trials=self.args.trials,
-                    memory=self.args.memory, cpus=self.args.cpus)
+                    memory=self.args.memory, cpus=self.args.cpus, variants=variants)
             except Exception as error:
-                meta.update(score=None, promoted=False, measure_error=excerpt(str(error), 500),
-                            measurement=self.measurement)
+                meta.update(qualified=False, measure_error=excerpt(str(error), 500))
                 self.save_meta(meta)
                 self.phase = f"measurement failed: {meta['id']}"
                 self.publish()
                 raise
-            meta.update(score=candidate, baseline=baseline, promoted=improves(candidate, baseline),
-                        measurement=self.measurement)
-            meta.pop("measure_error", None)
+            meta.update(score=candidate, baseline=baseline, qualified=improves(candidate, baseline))
             self.save_meta(meta)
+            if meta["qualified"]:
+                eligible.append(meta)
+        if eligible:
+            self.save_champion(min(eligible, key=rank_key))
 
     # organisms
     def post(self, organism, text):
@@ -494,20 +501,17 @@ class Lab:
 
     def publish(self):
         now = time.time()
-        archive = self.archive()
-        for meta in archive:
-            if meta.get("measurement") != self.measurement and meta.get("score") is not None:
-                meta.update(score=None, promoted=False, measure_error="different measurement setup")
         snapshot = {
             "updated": int(now), "generation": self.generation, "phase": self.phase,
             "grown_seconds": int(self.grown_seconds), "minutes": self.args.minutes,
+            "champion": self.champion["id"] if self.champion else None,
             "blocked_until": self.blocked_until,
-            "settings": {"population": self.args.population, "top": self.args.top, "provider": "claude",
+            "settings": {"population": self.args.population, "provider": "claude",
                          "model": self.args.model, "effort": self.args.effort, "trials": self.args.trials,
                          "levels": self.levels or "all"},
             "goals": self.goals,
             "organisms": [o.snapshot(self.goals, now, self.grown_seconds) for o in self.organisms],
-            "archive": sorted(archive, key=rank_key),
+            "archive": sorted(self.archive(), key=lambda m: (m["generation"], m["id"]), reverse=True),
         }
         with self.lock:
             self.snapshot = snapshot
@@ -536,22 +540,21 @@ class Lab:
                 target.rename(self.archive_dir / "seed")
         if not (self.archive_dir / "seed" / "meta.json").is_file():
             raise ValueError("frozen seed archive is incomplete")
-        self.seed = next(m for m in self.archive() if m["id"] == "seed")
+        seed = next(m for m in self.archive() if m["id"] == "seed")
         digest = copy_genome(self.archive_dir / "seed" / "src")
-        if self.seed.get("digest", digest) != digest:
+        if seed.get("digest", digest) != digest:
             raise ValueError("frozen seed differs from its archived digest")
-        self.seed = {"id": "seed", "parent": None, "generation": 0, "status": "seed", "digest": digest}
-        self.save_meta(self.seed)
+        seed = {"id": "seed", "parent": None, "generation": 0, "status": "seed", "digest": digest}
+        self.save_meta(seed)
         self.measurement["seed"] = digest
         self.generation = max(meta["generation"] for meta in self.archive())
-        self.measure_archive()
+        self.load_champion(seed)
         bred = 0
         while not self.args.generations or bred < self.args.generations:
             self.generation += 1
-            parents = (["seed"] * self.args.population if not bred and self.args.from_seed else
-                       select_parents(self.archive(), self.args.top, self.args.population, self.measurement))
+            parent = self.champion["id"]
             self.organisms = []
-            for i, parent in enumerate(parents):
+            for i in range(self.args.population):
                 self.spawn(i, parent)
             self.grow()
             self.phase = "retiring"
@@ -559,7 +562,7 @@ class Lab:
             for organism in self.organisms:
                 self.retire(organism)
                 self.archive_organism(organism)
-            self.measure_archive()
+            self.measure_generation()
             bred += 1
         self.phase = "finished"
         self.publish()
@@ -612,8 +615,7 @@ def main():
     run.add_argument("--population", type=int, default=2)
     run.add_argument("--minutes", type=float, default=30, help="growing time per generation, paused while the subscription refuses work")
     run.add_argument("--generations", type=int, default=1, help="default: one generation; 0 runs until stopped")
-    run.add_argument("--top", type=int, default=3, help="use up to this many confirmed genomes as parents")
-    run.add_argument("--from-seed", action="store_true", help="start the first generation from the frozen seed")
+    run.add_argument("--from-seed", action="store_true", help="start a new lineage from the frozen seed without deleting the archive")
     run.add_argument("--model", default="sonnet", help="Claude model of the organisms (sonnet is Sonnet 5.5)")
     run.add_argument("--effort", default="low")
     run.add_argument("--trials", type=int, default=3, help="measurement trials per curriculum task")
@@ -630,10 +632,10 @@ def main():
     if args.command == "status":
         print(STATE.read_text(encoding="utf-8") if STATE.exists() else "{}")
         return
-    if args.command == "run" and not (1 <= args.population <= 26 and args.top > 0 and args.trials > 0
+    if args.command == "run" and not (1 <= args.population <= 26 and args.trials > 0
                                       and args.generations >= 0 and 0 < args.minutes < float("inf")
                                       and 0 < args.hang_minutes < float("inf") and 0 < args.cpus < float("inf")):
-        parser.error("invalid lab limits: population 1–26, positive top/trials/minutes/CPUs/hang time and nonnegative generations")
+        parser.error("invalid lab limits: population 1–26, positive trials/minutes/hang time/CPUs and nonnegative generations")
 
     LAB.mkdir(mode=0o700, exist_ok=True)
     with (LAB / "run.lock").open("a") as run_lock:

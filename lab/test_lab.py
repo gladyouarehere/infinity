@@ -7,53 +7,97 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from genome import copy_genome
-from lab import Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, quota_block, select_parents
+from lab import Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, quota_block
 
 
 SPEC = {"levels": ["5-reuse"], "trials": 3}
 
 
 def score(solved, usd, seconds=10):
-    return {"solved": solved, "usd": usd, "seconds": seconds,
+    return {"solved": solved, "trials": 3, "usd": usd, "seconds": seconds,
             "tasks": {"reuse": {"trials": 3, "solved": solved}}}
 
 
 class SelectionTests(unittest.TestCase):
-    def test_only_distinct_confirmed_genomes_from_the_same_setup_breed(self):
-        baseline = score(3, .04)
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.lab = Lab.__new__(Lab)
+        self.lab.archive_dir = Path(directory.name) / "archive"
+        self.lab.args = SimpleNamespace(from_seed=False, trials=3, memory="256m", cpus=1)
+        self.lab.measurement = SPEC
+        self.lab.levels = ["5-reuse"]
+        self.lab.env = {"OPENROUTER_API_KEY": "unused"}
+        self.lab.publish = lambda: None
+        self.seed = self.archive("seed", 0, "seed")
+        self.lab.load_champion(self.seed)
 
-        def contender(gid, digest, usd, measurement=SPEC, promoted=True):
-            return {"id": gid, "digest": digest, "measurement": measurement,
-                    "promoted": promoted, "baseline": baseline, "score": score(3, usd)}
+    def archive(self, gid, generation, source):
+        src = self.lab.archive_dir / gid / "src"
+        src.mkdir(parents=True)
+        (src / "load.lisp").write_text(source, encoding="utf-8")
+        meta = {"id": gid, "generation": generation, "digest": copy_genome(src)}
+        self.lab.save_meta(meta)
+        return meta
 
-        seed = {"id": "seed", "digest": "aa"}
-        stale = contender("stale", "bb", .01, {"trials": 1})
-        archive = [seed, stale, contender("best", "cc", .02), contender("duplicate", "cc", .03),
-                   contender("second", "dd", .034), contender("no-gain", "ee", .039, promoted=False)]
-        self.assertEqual(select_parents(archive, 3, 3, SPEC), ["best", "second", "best"])
-        self.assertEqual(select_parents([seed, stale], 3, 2, SPEC), ["seed", "seed"])
+    def test_winner_is_resumed_and_challenged_instead_of_the_seed(self):
+        lab = self.lab
+        self.archive("g1-a", 1, "qualifies")
+        winner = self.archive("g1-b", 1, "wins")
+        self.archive("g1-c", 1, "wins")
+        lab.generation = 1
+        with patch("lab.compare_genomes", side_effect=[(score(3, .04), score(3, .03)),
+                                                      (score(3, .04), score(3, .02))]) as compare:
+            lab.measure_generation()
+        self.assertEqual([call.args[1].name for call in compare.call_args_list], ["g1-a", "g1-b"])
+        self.assertEqual(compare.call_args_list[0].kwargs["variants"], compare.call_args_list[1].kwargs["variants"])
+        lab.champion = None
+        lab.load_champion(self.seed)
+        self.assertEqual(lab.champion["digest"], winner["digest"])
+
+        self.archive("g2-a", 2, "better than seed but not winner")
+        self.archive("g2-b", 2, "cheap but wrong")
+        lab.generation = 2
+        with patch("lab.compare_genomes", side_effect=[(score(3, .02), score(3, .03)),
+                                                      (score(3, .02), score(2, .01))]) as compare:
+            lab.measure_generation()
+        self.assertEqual([call.args[0].name for call in compare.call_args_list], ["g1-b", "g1-b"])
+        self.assertEqual(lab.champion["id"], "g1-b")
+        lab.measurement = {**SPEC, "trials": 4}
+        with self.assertRaisesRegex(ValueError, "different grading settings"):
+            lab.load_champion(self.seed)
+
+    def test_interrupted_comparison_keeps_the_saved_champion(self):
+        self.archive("g1-a", 1, "would qualify")
+        self.archive("g1-b", 1, "provider error")
+        self.lab.generation = 1
+        with patch("lab.compare_genomes", side_effect=[(score(3, .04), score(3, .02)), RuntimeError("provider failed")]):
+            with self.assertRaisesRegex(RuntimeError, "provider failed"):
+                self.lab.measure_generation()
+        self.lab.load_champion(self.seed)
+        self.assertEqual(self.lab.champion["id"], "seed")
 
     def test_efficiency_does_not_excuse_a_correctness_regression(self):
         self.assertFalse(improves(score(2, .01), score(3, .04)))
+        self.assertFalse(improves(score(2, .01), score(2, .04)))
         self.assertFalse(improves(score(3, .039), score(3, .04)))
         self.assertTrue(improves(score(3, .03), score(3, .04)))
         self.assertTrue(improves(score(3, .04, 8), score(3, .04)))
         self.assertTrue(improves(score(3, .04), score(2, .02)))
+        previous = {**score(2, .04), "solved": 5, "trials": 6}
+        previous["tasks"]["older"] = {"trials": 3, "solved": 3}
+        cheaper = {**score(3, .01), "solved": 5, "trials": 6}
+        cheaper["tasks"]["older"] = {"trials": 3, "solved": 2}
+        self.assertFalse(improves(cheaper, previous))
 
     def test_unchanged_body_is_archived_without_grading_or_credentials(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            lab = Lab.__new__(Lab)
-            lab.archive_dir = Path(tmp)
-            lab.seed = {"id": "seed", "generation": 0, "digest": "aa"}
-            body = {"id": "g1-a", "generation": 1, "digest": "aa"}
-            for meta in (lab.seed, body):
-                (lab.archive_dir / meta["id"]).mkdir()
-                lab.save_meta(meta)
-            lab.env = {}
-            lab.measure_archive()
-            archived = next(meta for meta in lab.archive() if meta["id"] == body["id"])
-            self.assertEqual(archived["duplicate_of"], "seed")
-            self.assertNotIn("score", archived)
+        body = self.archive("g1-a", 1, "seed")
+        self.lab.generation = 1
+        self.lab.env = {}
+        self.lab.measure_generation()
+        archived = next(meta for meta in self.lab.archive() if meta["id"] == body["id"])
+        self.assertEqual(archived["duplicate_of"], "seed")
+        self.assertNotIn("score", archived)
 
     def test_genome_import_rejects_links_and_keeps_executable_changes_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,4 +1,4 @@
-"""Match seed and candidate in fresh sandboxes; keep grading and metrics outside."""
+"""Match champion and challenger in fresh sandboxes; keep grading and metrics outside."""
 from collections import Counter
 from functools import partial
 from math import isfinite
@@ -62,7 +62,7 @@ def measurement_spec(levels, trials):
     unknown = set(levels) - set(names)
     if unknown or trials < 1:
         raise ValueError(f"Invalid lab measurement settings: levels={levels!r}, trials={trials}")
-    return {"protocol": "matched-sandbox-v1", "levels": [name for name in names if not levels or name in levels],
+    return {"protocol": "matched-sandbox-v2", "levels": [name for name in names if not levels or name in levels],
             "trials": trials, "provider": "openrouter", "model": MODEL, "reasoning": REASONING,
             "pin": DEFAULT_PIN, "timeout": TIMEOUT, "max_usd": DEFAULT_MAX_COST}
 
@@ -143,12 +143,12 @@ def score(tasks):
             "seconds": round(sum(task["seconds"] or 0 for task in summary.values()), 1), "tasks": summary}
 
 
-def compare_genomes(seed: Path, candidate: Path, output: Path, *, key: str, levels: list[str],
-                    trials: int, memory: str, cpus: float) -> tuple[dict, dict]:
-    """Return (seed score, candidate score), or reject the match as incomparable."""
+def compare_genomes(incumbent: Path, candidate: Path, output: Path, *, key: str, levels: list[str],
+                    trials: int, memory: str, cpus: float, variants=None) -> tuple[dict, dict]:
+    """Return (champion score, challenger score), or reject the match as incomparable."""
     spec = measurement_spec(levels, trials)
     tasks = [task for level in LEVELS if level["name"] in spec["levels"] for task in tasks_of(level)]
-    genomes = {"seed": seed, "candidate": candidate}
+    genomes = {"incumbent": incumbent, "candidate": candidate}
     files = {role: genome_files(genome) for role, genome in genomes.items()}
     results = {role: {task: [] for task in tasks} for role in genomes}
     config = build_agent_config({"orchestrator": {
@@ -157,13 +157,16 @@ def compare_genomes(seed: Path, candidate: Path, output: Path, *, key: str, leve
     }}, max_usd=DEFAULT_MAX_COST)
     run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus)
     output.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(output / "settings.json", {**spec, "memory": memory, "cpus": cpus})
+    atomic_write_json(output / "settings.json", {**spec, "memory": memory, "cpus": cpus,
+                                                "genomes": {role: path.name for role, path in genomes.items()}})
     for task_index, task in enumerate(tasks):
         for trial in range(trials):
             directory = output / task / f"trial-{trial + 1:02d}"
             with TemporaryDirectory(prefix="infinity-fixture-") as temporary:
                 fixture = Path(temporary)
-                variant = secrets.randbits(64) if task == "reuse" else None
+                variant = None
+                if task == "reuse":
+                    variant = secrets.randbits(64) if variants is None else variants[trial]
                 turn, expected = stage_fixture(fixture, task, variant)
                 hidden = fixture / ".infinity"
                 hidden.mkdir()
@@ -176,4 +179,4 @@ def compare_genomes(seed: Path, candidate: Path, output: Path, *, key: str, leve
                     results[role][task].append(outcome)
     summary = {role: score(scores) for role, scores in results.items()}
     atomic_write_json(output / "summary.json", summary)
-    return summary["seed"], summary["candidate"]
+    return summary["incumbent"], summary["candidate"]
