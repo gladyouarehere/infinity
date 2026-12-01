@@ -33,6 +33,11 @@ MAX_REQUEST_BYTES = 4 * MIB
 MAX_CALLS = 32
 MAX_OUTPUT_TOKENS = 8192
 MAX_USD = 0.05  # Stop admitting calls once known cost crosses the curriculum budget.
+OPENCODE_HOST = "opencode.ai"
+OPENCODE_ENDPOINT = "/inference/go/v1/chat/completions"  # the OpenCode Go subscription, OpenAI-compatible
+# Per trial: the curriculum budget above. A growth organism talks for minutes with a long context.
+GRADING_RELAY = {"calls": MAX_CALLS, "usd": MAX_USD, "request": MAX_REQUEST, "request_bytes": MAX_REQUEST_BYTES}
+GROWTH_RELAY = {"calls": 2000, "usd": 3.0, "request": 4 * MIB, "request_bytes": 2048 * MIB}
 MAX_RESPONSE = 4 * MIB
 MAX_FILE = 8 * MIB
 MAX_FILES = 4096
@@ -67,8 +72,8 @@ def _json(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
 
 
-def _request(data, model, pin):
-    if not 0 < len(data) <= MAX_REQUEST:
+def _request(data, model, pin, upstream="openrouter", effort="max", limit=MAX_REQUEST):
+    if not 0 < len(data) <= limit:
         raise _Rejected("request size")
     try:
         obj = _json(data)
@@ -90,8 +95,11 @@ def _request(data, model, pin):
                 if not isinstance(calls, list) or any(not _function_tool(call, call=True) for call in calls):
                     raise ValueError("message tools")
         result = {"messages": obj["messages"], "model": model, "stream": True,
-                  "provider": {"only": [pin], "allow_fallbacks": False},
-                  "stream_options": {"include_usage": True}, "reasoning": {"effort": "max"}}
+                  "stream_options": {"include_usage": True}}
+        if upstream == "opencode":
+            result["reasoning_effort"] = effort
+        else:
+            result.update(provider={"only": [pin], "allow_fallbacks": False}, reasoning={"effort": "max"})
         maximum = obj.get("max_tokens", MAX_OUTPUT_TOKENS)
         if type(maximum) is not int or maximum <= 0:
             raise ValueError("token limit")
@@ -102,10 +110,10 @@ def _request(data, model, pin):
             result["tools"] = obj["tools"]
         if obj.get("tool_choice") in ("auto", "none", "required"):
             result["tool_choice"] = obj["tool_choice"]
-        if isinstance(obj.get("session_id"), str) and len(obj["session_id"]) <= 128:
+        if upstream != "opencode" and isinstance(obj.get("session_id"), str) and len(obj["session_id"]) <= 128:
             result["session_id"] = obj["session_id"]
         encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        if len(encoded) > MAX_REQUEST:
+        if len(encoded) > limit:
             raise ValueError("request size")
         return encoded
     except (ValueError, RecursionError) as exc:
@@ -151,7 +159,7 @@ def _reasoning_details(details):
                                              for item in details)
 
 
-def _read_post(reader):
+def _read_post(reader, limit=MAX_REQUEST):
     if reader.readline(256) != b"POST " + ENDPOINT + b" HTTP/1.1\r\n":
         raise _Rejected("endpoint")
     left, length = 8192, None
@@ -161,7 +169,7 @@ def _read_post(reader):
         if not line.endswith(b"\r\n"):
             break
         if line == b"\r\n":
-            if length is None or not 0 < length <= MAX_REQUEST:
+            if length is None or not 0 < length <= limit:
                 break
             data = reader.read(length)
             if len(data) == length:
@@ -184,8 +192,9 @@ def _slug(name):
     return re.sub(r"[^a-z0-9]", "", name.lower()) if isinstance(name, str) else ""
 
 
-def _stream(reader, send, pin, deadline, secret):
-    """Forward SSE and return the trusted cost and withheld completion event."""
+def _stream(reader, send, pin, deadline, secret, upstream="openrouter"):
+    """Forward SSE and return the trusted cost and withheld completion event. OpenRouter must name the pinned
+    provider and report its cost; OpenCode Go must bill the subscription ("go") and report the list price."""
     parts, ending, cost, pinned, total = [], bytearray(), None, False, 0
     while time.monotonic() < deadline:
         line = reader.readline(256 * 1024 + 1)
@@ -204,13 +213,18 @@ def _stream(reader, send, pin, deadline, secret):
                 event = _json(data)
                 if not isinstance(event, dict) or event.get("error") is not None:
                     break
-                if event.get("provider") not in (None, ""):
+                if upstream != "opencode" and event.get("provider") not in (None, ""):
                     if _slug(event["provider"]) != _slug(pin):
                         break
                     pinned = True
                 if event.get("usage") is not None:
                     usage = event["usage"]
                     value = usage.get("cost") if isinstance(usage, dict) else None
+                    if upstream == "opencode":
+                        billing = usage.get("opencode") if isinstance(usage, dict) else None
+                        if not isinstance(billing, dict) or billing.get("billing_source") != "go" or value != 0:
+                            break  # never anything but the subscription allowance
+                        value, pinned = billing.get("list_cost"), True
                     if type(value) not in (int, float) or not 0 <= value < math.inf:
                         break
                     cost = float(value)
@@ -225,7 +239,7 @@ def _stream(reader, send, pin, deadline, secret):
             ending.extend(line)
         else:
             send(line)
-    raise _UpstreamError("incomplete, unpinned or unaccounted OpenRouter stream")
+    raise _UpstreamError("incomplete, unpinned or unaccounted provider stream")
 
 
 def _disconnect(sock):
@@ -235,10 +249,13 @@ def _disconnect(sock):
 
 class _Relay(socketserver.UnixStreamServer):
     request_queue_size = 8
+    quota = None  # no subscription window is read from this upstream
 
-    def __init__(self, path, key, model, pin, timeout):
+    def __init__(self, path, key, model, pin, timeout, upstream="openrouter", effort="max", limits=GRADING_RELAY):
         super().__init__(str(path), _Post)
         self.key, self.model, self.pin = key, model, pin
+        self.upstream, self.effort, self.limits = upstream, effort, limits
+        self.session = "infinity-" + uuid.uuid4().hex  # OpenCode Go routes one conversation by this header
         self.deadline = time.monotonic() + timeout
         self.lock = threading.Lock()
         self.clients, self.upstreams = set(), set()
@@ -266,8 +283,8 @@ class _Relay(socketserver.UnixStreamServer):
         with self.lock:
             if time.monotonic() >= self.deadline:
                 self.expired = True
-            if (self.closed or self.expired or self.unknown or self.calls >= MAX_CALLS or self.usd >= MAX_USD
-                    or self.request_bytes + size > MAX_REQUEST_BYTES):
+            if (self.closed or self.expired or self.unknown or self.calls >= self.limits["calls"]
+                    or self.usd >= self.limits["usd"] or self.request_bytes + size > self.limits["request_bytes"]):
                 return False
             self.calls += 1
             self.request_bytes += size
@@ -301,7 +318,9 @@ class _Relay(socketserver.UnixStreamServer):
 
     def forward(self, body, send, start):
         # Direct HTTPS: HTTPConnection neither reads proxy settings nor follows redirects.
-        conn = http.client.HTTPSConnection("openrouter.ai", timeout=min(10, max(0.1, self.deadline - time.monotonic())))
+        opencode = self.upstream == "opencode"
+        conn = http.client.HTTPSConnection(OPENCODE_HOST if opencode else "openrouter.ai",
+                                           timeout=min(10, max(0.1, self.deadline - time.monotonic())))
         sock = None
         try:
             conn.connect()
@@ -311,16 +330,18 @@ class _Relay(socketserver.UnixStreamServer):
                     raise _UpstreamError("trial ended")
                 self.upstreams.add(sock)
             sock.settimeout(max(0.1, self.deadline - time.monotonic()))
-            conn.request("POST", ENDPOINT.decode("ascii"), body, {
-                "Authorization": f"Bearer {self.key}", "Content-Type": "application/json", "Accept": "text/event-stream",
-            })
+            headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
+                       "Accept": "text/event-stream"}
+            if opencode:
+                headers["x-opencode-session"] = self.session
+            conn.request("POST", OPENCODE_ENDPOINT if opencode else ENDPOINT.decode("ascii"), body, headers)
             with conn.getresponse() as reply:
                 if reply.status in (400, 413, 422):
                     raise _Rejected("upstream rejected parameters")
                 if reply.status != 200 or reply.headers.get_content_type() != "text/event-stream":
-                    raise _UpstreamError("unexpected OpenRouter status or content type")
+                    raise _UpstreamError(f"unexpected {self.upstream} status or content type")
                 start(200)
-                return _stream(reply, send, self.pin, self.deadline, self.key.encode("utf-8"))
+                return _stream(reply, send, self.pin, self.deadline, self.key.encode("utf-8"), self.upstream)
         finally:
             conn.close()
             with self.lock:
@@ -351,7 +372,8 @@ class _Post(socketserver.StreamRequestHandler):
 
         relay = self.server
         try:
-            body = _request(_read_post(self.rfile), relay.model, relay.pin)
+            body = _request(_read_post(self.rfile, relay.limits["request"]), relay.model, relay.pin, relay.upstream,
+                            relay.effort, relay.limits["request"])
         except (_Rejected, OSError):
             start(400)
             return
@@ -377,9 +399,9 @@ class _Post(socketserver.StreamRequestHandler):
 
 
 @contextlib.contextmanager
-def _relay(path, key, model, pin, timeout):
+def _relay(path, key, model, pin, timeout, upstream="openrouter", effort="max", limits=GRADING_RELAY):
     try:
-        server = _Relay(path, key, model, pin, timeout)
+        server = _Relay(path, key, model, pin, timeout, upstream, effort, limits)
     except OSError as exc:
         raise SandboxError("cannot bind grading relay") from exc
     with server:
@@ -532,9 +554,10 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memor
                   provider: str = "openrouter", key: str | None = None, pin: str | None = None,
                   effort: str | None = None, login=None) -> dict:
     """Run the untrusted source, keeping provider credentials and accounting on the host."""
-    if provider == "openrouter":
-        if not key or not key.isascii() or not key.isprintable() or " " in key or not model or not _slug(pin):
-            raise SandboxError("grading needs an OpenRouter key, model and provider pin")
+    if provider in ("openrouter", "opencode"):
+        if (not key or not key.isascii() or not key.isprintable() or " " in key or not model
+                or provider == "openrouter" and not _slug(pin) or provider == "opencode" and not effort):
+            raise SandboxError("grading needs an API key, a model and a provider pin or reasoning effort")
     elif provider not in ("codex", "claude") or not model or not effort or (provider == "claude" and login is None):
         raise SandboxError("grading needs a supported provider, model and reasoning effort")
     if os.path.lexists(output):
@@ -546,7 +569,8 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memor
             shutil.copyfile(driver, script)
             socket_path = path / "relay.sock"
             relay_timeout = timeout + 3 * DOCKER_TIMEOUT
-            provider_env = ["--env", f"INFINITY_PROVIDER={provider}"]
+            # The body speaks its OpenRouter transport; for OpenCode Go only the host relay knows the real upstream.
+            provider_env = ["--env", f"INFINITY_PROVIDER={'openrouter' if provider == 'opencode' else provider}"]
             shim_mount = []
             if provider == "codex":
                 # Only the client shim and its socket are visible to the body.
@@ -578,7 +602,8 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memor
                 socket_target, metric = RELAY_SOCKET, "usd"
                 provider_env += ["--env", "OPENROUTER_API_KEY=grading-relay", "--env", f"OPENROUTER_MODEL={model}",
                                  "--env", "PATH=/usr/local/lib/infinity-grade:/usr/bin:/bin"]
-                provider_relay = _relay(socket_path, key, model, pin, relay_timeout)
+                provider_relay = (_relay(socket_path, key, model, None, relay_timeout, "opencode", effort)
+                                  if provider == "opencode" else _relay(socket_path, key, model, pin, relay_timeout))
             with provider_relay as relay:
                 setup = ["--user", "0:0", "--tmpfs", "/work:rw,nosuid,nodev,size=32m,nr_inodes=4096,mode=1777",
                          *_bind(staged, "/input"), *_bind(script, "/bench-agent.lisp"),

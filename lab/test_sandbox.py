@@ -76,8 +76,9 @@ class RelayTests(unittest.TestCase):
                                 b"host-key")
 
     def test_relay_caps_calls_and_keeps_uncertain_cost_out(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory, patch.object(sandbox, "MAX_CALLS", 1):
-            with sandbox._Relay(Path(directory) / "socket", "host-key", "model", "pin", 2) as relay:
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            with sandbox._Relay(Path(directory) / "socket", "host-key", "model", "pin", 2,
+                                limits={**sandbox.GRADING_RELAY, "calls": 1}) as relay:
                 self.assertEqual(relay.metrics(), (0.0, False))
                 self.assertTrue(relay.reserve(100))
                 self.assertFalse(relay.reserve(100))
@@ -85,6 +86,28 @@ class RelayTests(unittest.TestCase):
                 relay.finish(None, True)
                 self.assertEqual(relay.metrics(), (None, True))
 
+
+    def test_opencode_requests_carry_no_routing_and_streams_must_bill_the_go_subscription(self):
+        body = json.dumps({"model": "other", "messages": [{"role": "user", "content": "hi"}], "session_id": "s",
+                           "max_tokens": 50}).encode()
+        sent = json.loads(sandbox._request(body, "deepseek-v4.1-flash", None, "opencode", "max"))
+        self.assertEqual((sent["model"], sent["reasoning_effort"]), ("deepseek-v4.1-flash", "max"))
+        for key in ("provider", "reasoning", "session_id"):
+            self.assertNotIn(key, sent)
+
+        def stream(usage):
+            lines = [b'data: {"choices":[{"delta":{"content":"391"}}]}\n', b"\n",
+                     b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n", b"\n",
+                     b"data: [DONE]\n", b"\n"]
+            return io.BytesIO(b"".join(lines))
+        go = {"cost": 0, "opencode": {"billing_source": "go", "list_cost": 1.8e-05}}
+        sent_lines = []
+        cost, ending = sandbox._stream(stream(go), sent_lines.append, None, time.monotonic() + 5, b"key", "opencode")
+        self.assertEqual((cost, ending), (1.8e-05, b"data: [DONE]\n\n"))
+        for usage in ({"cost": 0.01, "opencode": {"billing_source": "balance", "list_cost": 0.01}},
+                      {"cost": 0.01, "opencode": {"billing_source": "go", "list_cost": 0.01}}, {"cost": 0}):
+            with self.subTest(usage=usage), self.assertRaises(sandbox._UpstreamError):
+                sandbox._stream(stream(usage), lambda _: None, None, time.monotonic() + 5, b"key", "opencode")
 
     def test_failure_after_the_trial_deadline_is_a_timeout_not_a_provider_outage(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:

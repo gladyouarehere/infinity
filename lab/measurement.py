@@ -41,6 +41,8 @@ PAIR_RETRIES = 3  # provider outages are usually brief; a lasting one still paus
 RETRY_SECONDS = 60
 CODEX_MODEL = "gpt-6.2-sol"  # the fixed grading model of the Codex backend
 CODEX_REASONING = "high"
+OPENCODE_MODEL = "deepseek-v4.1-flash"  # the OpenCode Go subscription, through the host relay
+OPENCODE_REASONING = "max"
 CLAUDE_MODEL = "claude-haiku-5-5"
 CLAUDE_REASONING = "low"
 
@@ -53,6 +55,10 @@ def grading_settings(backend):
     if backend == "codex":
         return {"provider": "codex", "model": CODEX_MODEL, "reasoning": CODEX_REASONING,
                 "efficiency_metric": "total_tokens"}
+    if backend == "opencode":
+        # Cost is OpenCode's list price of the call; the subscription allowance pays, never a balance.
+        return {"provider": "opencode", "model": OPENCODE_MODEL, "reasoning": OPENCODE_REASONING,
+                "efficiency_metric": "usd"}
     if backend == "openrouter":
         return {"provider": "openrouter", "model": MODEL, "reasoning": REASONING,
                 "pin": DEFAULT_PIN, "max_usd": DEFAULT_MAX_COST}
@@ -346,6 +352,8 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
     files = {role: genome_files(genome) for role, genome in genomes.items()}
     results = {role: {task: [None] * count for task, count, _ in cases} for role in genomes}
     agent = {name: spec[name] for name in ("provider", "model", "reasoning")}
+    if agent["provider"] == "opencode":
+        agent["provider"] = "openrouter"  # the body's transport; the relay sends it to OpenCode Go
     if spec["provider"] == "openrouter":
         agent["routing"] = {"only": [spec["pin"]], "allow_fallbacks": False}
     config = build_agent_config({"orchestrator": agent}, max_usd=spec.get("max_usd", 0.0))

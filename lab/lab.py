@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
 from claude_relay import GROWTH_LIMITS, SUBSCRIPTION, ClaudeLogin, ClaudeQuotaError, ClaudeRelayError, claude_socket
 from codex_relay import CodexQuotaError, CodexRelayError, codex_socket, quota_reset
+from sandbox import GROWTH_RELAY, RELAY_SOCKET, _relay as provider_relay
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
 from measurement import (compare_genomes, csv_fixture, failure_note, measurement_spec, meets, seed_growth_goal,
                          suite_cases)
@@ -60,6 +61,9 @@ CLAUDE_GROWTH = ("claude-sonnet-5-5", "medium")  # organisms change the body; gr
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CODEX_GROWTH = ("gpt-6-luna", "max")  # organisms change the body; grading keeps the measured preset
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+OPENCODE_GROWTH = ("deepseek-v4.1-flash", "max")  # the OpenCode Go subscription
+OPENCODE_EFFORTS = ("low", "medium", "high", "max")
+OPENCODE_KEY = "OPENCODE_GO_API_KEY"  # in the environment or the repository's git-ignored .env; stays on the host
 FAILURE_CASES = 4  # unsolved check inputs handed to the next generation as reproducible cases
 
 
@@ -354,6 +358,7 @@ def claude_binary():
 
 class Lab:
     login = None  # the host's Claude Code login, for the Claude backend only
+    opencode_key = None  # the OpenCode Go key, for the OpenCode backend only; stays on the host
 
     def __init__(self, args):
         self.args = args
@@ -382,6 +387,10 @@ class Lab:
             self.model, self.effort = args.model or CODEX_GROWTH[0], args.effort or CODEX_GROWTH[1]
             if not re.fullmatch(r"gpt-[a-z0-9.-]{1,64}", self.model) or self.effort not in CODEX_EFFORTS:
                 raise ValueError(f"growth needs a full Codex model ID and one of the efforts {', '.join(CODEX_EFFORTS)}")
+        elif self.backend == "opencode":
+            self.model, self.effort = args.model or OPENCODE_GROWTH[0], args.effort or OPENCODE_GROWTH[1]
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", self.model) or self.effort not in OPENCODE_EFFORTS:
+                raise ValueError(f"growth needs an OpenCode Go model ID and one of the efforts {', '.join(OPENCODE_EFFORTS)}")
         elif self.backend == "claude":
             # Growth may use a stronger model; every child is graded with the fixed preset of the measurement.
             self.model, self.effort = args.model or CLAUDE_GROWTH[0], args.effort or CLAUDE_GROWTH[1]
@@ -408,8 +417,13 @@ class Lab:
         self.lock = threading.Lock()
         self.snapshot = {}
         # A subscription run's watcher uses only local detectors, never an OpenRouter reviewer.
-        self.env = ({key: value for key, value in os.environ.items() if key != "OPENROUTER_API_KEY"}
-                    if self.backend in ("codex", "claude") else {**dotenv(ROOT), **os.environ})
+        self.env = ({key: value for key, value in os.environ.items() if key not in ("OPENROUTER_API_KEY", OPENCODE_KEY)}
+                    if self.backend in ("codex", "claude", "opencode") else {**dotenv(ROOT), **os.environ})
+        # OpenCode Go: the key goes only to the host relay, never into a container or the watcher's environment.
+        self.opencode_key = ((os.environ.get(OPENCODE_KEY) or dotenv(ROOT).get(OPENCODE_KEY) or "").strip()
+                             if self.backend == "opencode" else None)
+        if self.backend == "opencode" and not self.opencode_key:
+            raise ValueError(f"the OpenCode Go backend needs {OPENCODE_KEY} in the environment or in .env")
 
     # archive
     def archive(self):
@@ -489,7 +503,7 @@ class Lab:
         return {level: count, **{name: 1 for name, _ in mastered}}
 
     def measure(self, incumbent, candidate, plan, variants=None, *, report=None, required=None):
-        key = None
+        key = self.opencode_key
         if self.backend == "openrouter":
             key = self.env.get("OPENROUTER_API_KEY")
             if not key:
@@ -508,7 +522,8 @@ class Lab:
         spec = self.measurement["holdout"]
         return compare_genomes(
             self.archive_dir / incumbent, self.archive_dir / candidate, self.archive_dir.parent / "measure" / report,
-            cases=holdout_cases(spec["trials"]), spec=spec, memory=self.args.grade_memory, cpus=self.args.grade_cpus,
+            key=self.opencode_key, cases=holdout_cases(spec["trials"]), spec=spec, memory=self.args.grade_memory,
+            cpus=self.args.grade_cpus,
             variants=[0] * spec["trials"], resume=True, parallel=self.args.parallel, login=self.login)
 
     def measure_generation(self, plan=None, pending=None):
@@ -961,6 +976,16 @@ class Lab:
                      "-e", "INFINITY_CLAUDE_RELAY_SOCKET=/claude-relay.sock",
                      "-e", "INFINITY_PROVIDER=claude", "-e", f"INFINITY_CLAUDE_MODEL={self.model}",
                      "-e", f"INFINITY_TURN_USD={self.args.turn_usd}"]
+        elif self.backend == "opencode":
+            relay_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="infinity-grow-")))
+            organism.relay = stack.enter_context(provider_relay(
+                relay_dir / "relay.sock", self.opencode_key, self.model, None, self.args.minutes * 60 + 120,
+                "opencode", self.effort, GROWTH_RELAY))
+            # The body's own OpenRouter transport; its curl reaches only the relay, which holds the key.
+            setup = ["--network", "none", "-v", f"{relay_dir / 'relay.sock'}:{RELAY_SOCKET}:ro",
+                     "-e", "INFINITY_PROVIDER=openrouter", "-e", "OPENROUTER_API_KEY=grading-relay",
+                     "-e", f"OPENROUTER_MODEL={self.model}",
+                     "-e", "PATH=/usr/local/lib/infinity-grade:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
         else:
             setup = ["-p", f"127.0.0.1:{organism.port}:{CONTAINER_PORT}",
                      "-v", f"{self.claude_bin}:/usr/local/bin/claude:ro",
@@ -1095,7 +1120,7 @@ class Lab:
             "champion": self.champion["id"] if self.champion else None,
             "blocked_until": self.blocked_until,
             "subscription": SUBSCRIPTION.utilization() if self.backend == "claude" else {},
-            "settings": {"population": self.args.population, "provider": "codex" if self.backend == "codex" else "claude",
+            "settings": {"population": self.args.population, "provider": self.backend if self.backend in ("codex", "opencode") else "claude",
                          "grader": f"{self.backend} {self.measurement['model']} ({self.measurement['reasoning']})",
                          "model": self.model, "effort": self.effort, "trials": self.args.trials,
                          "levels": self.args.track if self.track else (self.levels or "all")},
@@ -1248,9 +1273,10 @@ def main():
     run.add_argument("--holdout-trials", type=int, default=3, help="paired trials per hidden task (default 3)")
     run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
                      help="track mode: end with an exam of the lineage's first body against its final champion")
-    run.add_argument("--backend", choices=("claude", "codex", "openrouter"), default="claude",
-                     help="Claude subscription for both phases (default), the Codex subscription, or legacy Claude "
-                          "growth with OpenRouter grading")
+    run.add_argument("--backend", choices=("claude", "codex", "opencode", "openrouter"), default="claude",
+                     help="Claude subscription for both phases (default), the Codex subscription, the OpenCode Go "
+                          "subscription (deepseek-v4.1-flash at max for both phases), or legacy Claude growth with "
+                          "OpenRouter grading")
     run.add_argument("--reserve", type=float, default=10,
                      help="Claude backend: percent of each subscription window kept for your own use; the lab waits "
                           "out a five-hour window and stops at the weekly one (default 10)")
