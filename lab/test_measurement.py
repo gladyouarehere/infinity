@@ -91,10 +91,10 @@ class MeasurementTests(unittest.TestCase):
     def test_codex_grading_uses_trusted_subscription_tokens_without_a_dollar_score(self):
         def run_candidate(staged, work, driver, **settings):
             self.assertEqual((settings["key"], settings["provider"], settings["model"], settings["effort"],
-                              settings["pin"]), (None, "codex", "gpt-6.1-terra", "low", None))
+                              settings["pin"]), (None, "codex", "gpt-6.2-sol", "high", None))
             config = json.loads((staged / ".infinity/agent-config.json").read_text())
             self.assertEqual((config["provider"], config["model"], config["reasoning"], config["routing"]),
-                             ("codex", "gpt-6.1-terra", "low", None))
+                             ("codex", "gpt-6.2-sol", "high", None))
             self.assertNotIn("max_usd", config)
             shutil.copytree(staged, work)
             rows = [line.split() for line in (staged / "logs/held-out.log").read_text().splitlines()]

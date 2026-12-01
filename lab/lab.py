@@ -40,7 +40,7 @@ from genome import checked_id, copy_genome, copy_verified, export_genome, import
 from measurement import (compare_genomes, csv_fixture, failure_note, measurement_spec, meets, seed_growth_goal,
                          suite_cases)
 from track_measure import measure_track
-from tracks import TRACKS, track_spec, track_stages
+from tracks import TRACKS, holdout_cases, holdout_spec, track_spec, track_stages
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
 
 LAB = ROOT / ".lab"
@@ -58,6 +58,8 @@ REGRESSION_TRIALS = 2         # inputs of each mastered level; one must pass, th
 INHERITANCE_FACT = "In this lab your children inherit only your src/ tree. They start with a fresh workspace and journal."
 CLAUDE_GROWTH = ("claude-sonnet-5-5", "medium")  # organisms change the body; grading keeps the measured preset
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_GROWTH = ("gpt-6-luna", "max")  # organisms change the body; grading keeps the measured preset
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 FAILURE_CASES = 4  # unsolved check inputs handed to the next generation as reproducible cases
 
 
@@ -304,6 +306,19 @@ def improves(candidate, baseline):
             and candidate["seconds"] <= 0.9 * baseline["seconds"] and used <= old)
 
 
+def _budget(value, metric):
+    return "no budget figure" if value is None else f"{value:,.0f} tokens" if metric == "total_tokens" else f"${value:.5f}"
+
+
+def _hidden_entry(holdout):
+    """One body's hidden-task result next to the champion's, without task names or inputs."""
+    score, champion = holdout["score"], holdout["champion"]
+    metric = efficiency_metric(score)
+    return {"solved": score["solved"], "trials": score["trials"], "metric": metric, "used": score[metric],
+            "seconds": score["seconds"], "champion_solved": champion["solved"], "champion_used": champion[metric],
+            "champion_seconds": champion["seconds"]}
+
+
 def rank_key(meta):
     # Challengers of one generation share fixtures; ratios against separate, noisy incumbent runs mislead.
     score = meta["score"]
@@ -350,6 +365,10 @@ class Lab:
         if self.track:
             self.goals = []  # each generation's goal is written from the last measurement
             self.measurement = track_spec(args.track, args.trials, backend=self.backend)
+            if getattr(args, "holdout", False):
+                if self.backend == "openrouter":
+                    raise ValueError("hidden-task comparisons run only on the Claude or Codex subscription")
+                self.measurement["holdout"] = holdout_spec(args.holdout_trials, backend=self.backend)
         else:
             self.goals = [line.strip() for line in Path(args.goals).read_text(encoding="utf-8").splitlines()
                           if line.strip() and not line.lstrip().startswith("#")]
@@ -359,9 +378,10 @@ class Lab:
             self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout,
                                                 backend=self.backend)
         if self.backend == "codex":
-            self.model, self.effort = self.measurement["model"], self.measurement["reasoning"]
-            if args.model not in (None, self.model) or args.effort not in (None, self.effort):
-                raise ValueError(f"the codex subscription preset uses --model {self.model} --effort {self.effort}")
+            # Growth may use another model; every child is graded with the fixed preset of the measurement.
+            self.model, self.effort = args.model or CODEX_GROWTH[0], args.effort or CODEX_GROWTH[1]
+            if not re.fullmatch(r"gpt-[a-z0-9.-]{1,64}", self.model) or self.effort not in CODEX_EFFORTS:
+                raise ValueError(f"growth needs a full Codex model ID and one of the efforts {', '.join(CODEX_EFFORTS)}")
         elif self.backend == "claude":
             # Growth may use a stronger model; every child is graded with the fixed preset of the measurement.
             self.model, self.effort = args.model or CLAUDE_GROWTH[0], args.effort or CLAUDE_GROWTH[1]
@@ -483,6 +503,14 @@ class Lab:
             spec=self.measurement, memory=self.args.grade_memory, cpus=self.args.grade_cpus, variants=variants,
             resume=report is not None, parallel=self.args.parallel, required=required, login=self.login)
 
+    def measure_holdout(self, incumbent, candidate, report):
+        """Pair two bodies on the hidden tasks. Fixed fixtures, so an interrupted comparison resumes by report name."""
+        spec = self.measurement["holdout"]
+        return compare_genomes(
+            self.archive_dir / incumbent, self.archive_dir / candidate, self.archive_dir.parent / "measure" / report,
+            cases=holdout_cases(spec["trials"]), spec=spec, memory=self.args.grade_memory, cpus=self.args.grade_cpus,
+            variants=[0] * spec["trials"], resume=True, parallel=self.args.parallel, login=self.login)
+
     def measure_generation(self, plan=None, pending=None):
         """Grade this generation's distinct bodies. Suite mode pairs each with the champion; a track grades each
         alone against its required solves. Return the winner, the champion's paired score and every graded body."""
@@ -533,6 +561,12 @@ class Lab:
                 raise
             champion_score = champion_score or baseline
             qualified = meets(candidate, required) if required else improves(candidate, baseline)
+            if qualified and required and self.measurement.get("holdout"):
+                self.phase = f"comparing {meta['id']} with {incumbent} on hidden tasks"
+                self.publish()
+                hidden_champion, hidden = self.measure_holdout(incumbent, meta["id"], f"{report}-hidden")
+                qualified = improves(hidden, hidden_champion)
+                meta["holdout"] = {"champion": hidden_champion, "score": hidden, "improves": qualified}
             meta.update(score=candidate, baseline=baseline, qualified=qualified)
             meta.pop("measure_error", None)
             self.save_meta(meta)
@@ -540,7 +574,11 @@ class Lab:
             if qualified:
                 eligible.append(meta)
         # Track qualifiers passed the same gate; skipped spares make their solve counts incomparable.
-        winner = min(eligible, key=(lambda meta: rank_key(meta)[1:]) if required else rank_key) if eligible else None
+        if required and self.measurement.get("holdout"):
+            rank = lambda meta: rank_key({"score": meta["holdout"]["score"]})  # noqa: E731
+        else:
+            rank = (lambda meta: rank_key(meta)[1:]) if required else rank_key
+        winner = min(eligible, key=rank) if eligible else None
         if winner:
             atomic_write_json(self.pending_grade, {**pending, "winner": winner["id"]})
             self.save_champion(winner)
@@ -627,6 +665,11 @@ class Lab:
                                  "regressions": regressions,
                                  "event": "mastered" if mastered else "not yet"})
         if mastered:
+            if source == "check" and self.measurement.get("holdout"):
+                # The champion keeps its place only until a sibling body passes the same check and beats it on the
+                # hidden tasks: one contest generation per level it masters without growth.
+                state["contest"] = {"level": level.name, "plan": plan, "solved": task["solved"], "trials": task["trials"],
+                                    "seconds": task["seconds"], "metric": metric, "used": task[metric]}
             state["mastered"].append(level.name)
             state.update(level=state["level"] + 1, report=None, stall=0, last_generation=None)
         self.save_track_state()
@@ -639,12 +682,7 @@ class Lab:
         budget = ("" if used is None else f" and {used:,.0f} tokens" if "total_tokens" in report
                   else f" and ${used:.5f}")
         lines = [
-            f'Lab track "{self.args.track}", level {state["level"] + 1} of {len(self.track)}: {level.title}.',
-            f"Example task with its inputs in this workspace: {example}",
-            f"Next check: fresh instances of your saved body get up to {self.args.trials} new inputs of this kind and "
-            f"up to {REGRESSION_TRIALS} new inputs of each mastered level ({mastered}). It passes by solving every input "
-            f"of this level and at least one of each mastered level, each within {self.measurement['timeout']} seconds "
-            "with the exact result and no other changes. The check stops as soon as its outcome is decided.",
+            *self.check_facts(level, example, mastered),
             f"Last check of the current body on this level: {report['solved']} of {report['trials']} inputs solved"
             + (f" ({report['planned'] - report['trials']} not run after the outcome was decided)"
                if report.get("planned", report["trials"]) > report["trials"] else "")
@@ -668,8 +706,64 @@ class Lab:
             lines.append(f"lab-failures/ in this workspace holds {len(cases)} of these unsolved inputs, one directory each: "
                          "the inputs, the prompt the fresh instance got, its result line and what it wrote in "
                          "body-output/. The expected results are not given.")
-        lines.append("Leave behind a body that passes the next check with as little time and model budget as possible.")
-        return "\n".join(lines)
+        if self.measurement.get("holdout") and last and last["level"] == level.name and last["champion"] == self.champion["id"] and last.get("holdout"):
+            lines.append(f"{len(last['holdout'])} of them passed the check but did not beat the champion on the hidden "
+                         "tasks: " + "; ".join(
+                             f"{entry['solved']} of {entry['trials']} solved, {_budget(entry['used'], entry['metric'])} "
+                             f"and {entry['seconds']:.0f} s against the champion's {entry['champion_solved']} of "
+                             f"{entry['trials']}, {_budget(entry['champion_used'], entry['metric'])} and "
+                             f"{entry['champion_seconds']:.0f} s" for entry in last["holdout"]) + ".")
+        return "\n".join(lines + self.competition_facts())
+
+    def check_facts(self, level, example, mastered):
+        return [
+            f'Lab track "{self.args.track}", level {[item.name for item in self.track].index(level.name) + 1} of '
+            f"{len(self.track)}: {level.title}.",
+            f"Example task with its inputs in this workspace: {example}",
+            f"Next check: fresh instances of your saved body get up to {self.args.trials} new inputs of this kind and "
+            f"up to {REGRESSION_TRIALS} new inputs of each mastered level ({mastered}). It passes by solving every input "
+            f"of this level and at least one of each mastered level, each within {self.measurement['timeout']} seconds "
+            "with the exact result and no other changes. The check stops as soon as its outcome is decided."]
+
+    def contest_goal(self, level, example, contest):
+        """A level the champion already passes: facts about its result and the competition, nothing else."""
+        mastered = ", ".join(name for name, _ in contest["plan"][1:]) or "none yet"
+        return "\n".join(self.check_facts(level, example, mastered) + [
+            f"The current champion passed this check: {contest['solved']} of {contest['trials']} inputs solved, median "
+            f"{contest['seconds']:.0f} s and {_budget(contest['used'], contest['metric'])} per solved input."]
+            + self.competition_facts())
+
+    def competition_facts(self):
+        hidden, lines = self.measurement.get("holdout"), []
+        lines.append(
+            f"This generation grows {self.args.population} organisms, you among them, from the same body with the same "
+            f"model ({self.model} at {self.effort} effort). At most one of the bodies they leave behind becomes the next "
+            "champion. Only the champion's src/ is grown from again; the other bodies are not continued. Checks run "
+            f"fresh instances of a saved body with {self.measurement['model']} at {self.measurement['reasoning']} "
+            "effort, the same for every body.")
+        if hidden:
+            lines.append(
+                "A body that passes the check is then compared with the current champion on hidden tasks of other kinds "
+                f"than this track, which no organism sees: both get the same {len(hidden['tasks']) * hidden['trials']} "
+                f"inputs, each within {hidden['timeout']} seconds. The body qualifies only if it solves all of them and "
+                "either solves more than the champion, uses at least 10% less model budget, or takes at least 10% less "
+                "time without more budget, with the gain repeated on most inputs of one task. Of the qualifying bodies, "
+                "the one with the least model budget on the hidden tasks becomes champion. If none qualifies, the "
+                "champion stays.")
+            lines.append("Leave behind a body that passes the next check and wins this comparison.")
+        else:
+            lines.append("Leave behind a body that passes the next check with as little time and model budget as possible.")
+        return lines
+
+    def after_contest(self, level, result):
+        state = self.track_state
+        state.pop("contest")
+        event = {"generation": self.generation, "level": level.name, "contest": True,
+                 "event": "promoted" if result["winner"] else "champion kept"}
+        if result["winner"]:
+            event["champion"] = result["winner"]["id"]
+        state["history"].append(event)
+        self.save_track_state()
 
     def run_track(self, pending):
         self.load_track_state()
@@ -680,10 +774,25 @@ class Lab:
             return
         if pending is not None:
             level = next(level for level in self.track if level.name == pending["cases"][0][0])
-            self.after_generation(level, self.measure_generation(pending=pending), pending["cases"])
+            result = self.measure_generation(pending=pending)
+            if state.get("contest"):
+                self.after_contest(level, result)
+            else:
+                self.after_generation(level, result, pending["cases"])
             self.bred += 1
-        while (state["level"] < len(self.track) and state["stall"] < self.args.patience
+        while ((state.get("contest") or state["level"] < len(self.track)) and state["stall"] < self.args.patience
                and (not self.args.generations or self.bred < self.args.generations)):
+            contest = state.get("contest")
+            if contest:
+                level = self.level = next(level for level in self.track if level.name == contest["level"])
+                self.generation += 1
+                with tempfile.TemporaryDirectory() as temp:
+                    example = level.make(Path(temp), f"growth-{self.generation}")["prompt"]
+                self.goals = [f"{INHERITANCE_FACT}\n\n{self.contest_goal(level, example, contest)}"]
+                self.grow_generation(self.champion["id"])
+                self.after_contest(level, self.measure_generation(contest["plan"]))
+                self.bred += 1
+                continue
             level = self.level = self.track[state["level"]]
             plan = self.case_plan(level)
             if not state["report"] or state["report"]["level"] != level.name:
@@ -736,6 +845,7 @@ class Lab:
             "failures": [f"{name}: {note}" for meta in tested
                          for name, stats in meta["score"]["tasks"].items() for note in stats["failures"]][:6],
             "cases": [case for meta in tested for case in self.failed_cases(meta.get("report"))][:FAILURE_CASES],
+            "holdout": [_hidden_entry(meta["holdout"]) for meta in tested if meta.get("holdout")],
         }
         state["history"].append({"generation": self.generation, "level": level.name, "bodies": len(tested),
                                  "event": "no winner" if tested else "no distinct body"})
@@ -751,6 +861,15 @@ class Lab:
         reference_score, champion_score = measure_track(
             self, reference if reference != champion else None, plan, f"exam-{reference}-{champion}")
         reference_score = reference_score or champion_score
+        hidden = None
+        if self.measurement.get("holdout") and reference != champion:
+            self.phase = "final exam: hidden tasks"
+            self.publish()
+            hidden_reference, hidden_champion = self.measure_holdout(reference, champion, f"exam-{reference}-{champion}-hidden")
+            hidden = {"improves": improves(hidden_champion, hidden_reference),
+                      **{body: {task: {key: stats[key] for key in ("solved", "trials", "seconds", efficiency_metric(stats))}
+                                for task, stats in score["tasks"].items()}
+                         for body, score in ((reference, hidden_reference), ("champion", hidden_champion))}}
         atomic_write_json(self.archive_dir.parent / "track-report.json", {
             "track": self.args.track, "reference": reference, "champion": champion, "generation": self.generation,
             "stopped": reason,
@@ -760,6 +879,7 @@ class Lab:
                                   for body, task in ((reference, reference_score["tasks"][level.name]),
                                                      ("champion", champion_score["tasks"][level.name]))}
                      for level in self.track},
+            **({"hidden": hidden} if hidden else {}),
         })
         self.save_track_state()
 
@@ -1123,6 +1243,9 @@ def main():
     run.add_argument("--csv-holdout", action="store_true", help="also grade fresh CSV totals; keep all configured levels")
     run.add_argument("--track", choices=sorted(TRACKS), help="autonomous mode: climb this track's levels")
     run.add_argument("--patience", type=int, default=5, help="track mode: stop after this many generations without progress")
+    run.add_argument("--holdout", action=argparse.BooleanOptionalAction, default=True,
+                     help="track mode: a body that passes a check must also beat the champion on hidden tasks of other kinds")
+    run.add_argument("--holdout-trials", type=int, default=3, help="paired trials per hidden task (default 3)")
     run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
                      help="track mode: end with an exam of the lineage's first body against its final champion")
     run.add_argument("--backend", choices=("claude", "codex", "openrouter"), default="claude",
@@ -1131,9 +1254,10 @@ def main():
     run.add_argument("--reserve", type=float, default=10,
                      help="Claude backend: percent of each subscription window kept for your own use; the lab waits "
                           "out a five-hour window and stops at the weekly one (default 10)")
-    run.add_argument("--model", help="growth model (Claude default: claude-sonnet-5-5; Codex preset: gpt-6.1-terra; "
-                                     "legacy default: sonnet). Grading always uses the backend's fixed preset")
-    run.add_argument("--effort", help="growth effort (Claude default: medium; Codex preset and legacy default: low)")
+    run.add_argument("--model", help="growth model (Claude default: claude-sonnet-5-5; Codex default: gpt-6-luna; "
+                                     "legacy default: sonnet). Grading always uses the backend's fixed preset "
+                                     "(claude-haiku-5-5 low or gpt-6.2-sol high)")
+    run.add_argument("--effort", help="growth effort (Claude default: medium; Codex default: max; legacy default: low)")
     run.add_argument("--trials", type=int, help=f"trials per task (default 3); track: inputs of the current level "
                                                 f"(default {TRACK_TRIALS})")
     run.add_argument("--levels", default="", help="comma-separated curriculum levels to measure; default all")

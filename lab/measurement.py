@@ -39,8 +39,8 @@ LOG_GOAL = (
 LEVEL_NAMES = ("INFO", "WARN", "ERROR")
 PAIR_RETRIES = 3  # provider outages are usually brief; a lasting one still pauses grading
 RETRY_SECONDS = 60
-CODEX_MODEL = "gpt-6.1-terra"
-CODEX_REASONING = "low"
+CODEX_MODEL = "gpt-6.2-sol"  # the fixed grading model of the Codex backend
+CODEX_REASONING = "high"
 CLAUDE_MODEL = "claude-haiku-5-5"
 CLAUDE_REASONING = "low"
 

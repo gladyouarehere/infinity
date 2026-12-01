@@ -40,7 +40,7 @@ class TrackTests(unittest.TestCase):
         legacy = track_spec("data", 2)
         spec = track_spec("data", 2, backend="codex")
         self.assertEqual((spec["provider"], spec["model"], spec["reasoning"], spec["efficiency_metric"]),
-                         ("codex", "gpt-6.1-terra", "low", "total_tokens"))
+                         ("codex", "gpt-6.2-sol", "high", "total_tokens"))
         self.assertEqual((spec["levels"], spec["trials"], spec["timeout"]),
                          (legacy["levels"], legacy["trials"], legacy["timeout"]))
         self.assertNotIn("pin", spec)

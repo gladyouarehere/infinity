@@ -12,11 +12,15 @@ import random
 from zoneinfo import ZoneInfo
 
 if __package__:
-    from .measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn
+    from .measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn, stage_fixture
 else:
-    from measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn
+    from measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn, stage_fixture
 
 TRACK_TIMEOUT = 60  # seconds per trial: levels grow in complexity, not in waiting time
+# Hidden tasks of other kinds than any track: an answer, a config edit, a bug fix and a bug hunt in a small repo.
+# No organism sees them; a body promoted with them must beat the champion there, paired on the same inputs.
+HOLDOUT_TASKS = ("sum-amounts", "set-port", "slug-fix", "ledger-cents")
+HOLDOUT_TIMEOUT = 120
 UNCHANGED = " Change nothing else."
 Level = namedtuple("Level", "name title make")
 
@@ -693,3 +697,16 @@ def track_stages(track):
     """Map each level name to a fixture stage for `compare_genomes`."""
     return {level.name: lambda work, variant, level=level: spec_turn(level.name, level.make(work, variant))
             for level in TRACKS[track]}
+
+
+def holdout_spec(trials, *, backend):
+    """Settings of the paired comparison on hidden tasks; part of a track lineage's measurement."""
+    if trials < 2:
+        raise ValueError("a repeatable gain needs at least two paired trials per hidden task")
+    return {"protocol": "holdout-v1", "tasks": list(HOLDOUT_TASKS), "trials": trials, "timeout": HOLDOUT_TIMEOUT,
+            **grading_settings(backend)}
+
+
+def holdout_cases(trials):
+    """The hidden tasks as cases for `compare_genomes`. Their fixtures are fixed; no organism ever sees them."""
+    return [(task, trials, lambda work, variant, task=task: stage_fixture(work, task, variant)) for task in HOLDOUT_TASKS]

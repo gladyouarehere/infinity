@@ -12,7 +12,7 @@ from genome import copy_genome, export_genome, import_genome
 from claude_relay import ClaudeQuotaError, ClaudeRelayError
 from codex_relay import CodexQuotaError
 from lab import CodexRelayError, Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, main, prepare_state, quota_block, rank_key
-from tracks import TRACKS, track_spec
+from tracks import HOLDOUT_TASKS, TRACKS, holdout_spec, track_spec
 
 
 SPEC = {"levels": ["5-reuse"], "trials": 3}
@@ -468,7 +468,8 @@ class BackendTests(unittest.TestCase):
             args = SimpleNamespace(track="data", levels="", trials=3, backend="codex", model=None,
                                    effort="low", state_dir=directory, grade_memory="1g", grade_cpus=1, parallel=1)
             lab = Lab(args)
-            self.assertEqual((lab.backend, lab.model, lab.effort), ("codex", "gpt-6.1-terra", "low"))
+            self.assertEqual((lab.backend, lab.model, lab.effort), ("codex", "gpt-6-luna", "low"))
+            self.assertEqual((lab.measurement["model"], lab.measurement["reasoning"]), ("gpt-6.2-sol", "high"))
             self.assertEqual(lab.archive_dir, directory / "archive")
             self.assertNotEqual(lab.label, "infinity-lab")
             self.assertNotIn("OPENROUTER_API_KEY", lab.env)
@@ -492,7 +493,7 @@ class BackendTests(unittest.TestCase):
                  patch("lab.docker", return_value=SimpleNamespace(returncode=0)) as docker, \
                  patch("lab.open_organism_proxy", return_value=9123), patch("lab.subprocess.Popen"):
                 lab.spawn(0, "seed", stack)
-            self.assertEqual(bridge.call_args.args[1:3], ("gpt-6.1-terra", "low"))
+            self.assertEqual(bridge.call_args.args[1:3], ("gpt-6-luna", "low"))
             self.assertEqual([call.args[0] for call in docker.call_args_list], ["create", "start"])
             create = docker.call_args_list[0].args
             self.assertIn("--network", create)
@@ -570,8 +571,9 @@ class TrackTests(unittest.TestCase):
         lab = Lab.__new__(Lab)
         lab.archive_dir = Path(directory.name) / "archive"
         lab.args = SimpleNamespace(track="data", trials=5, patience=2, generations=0, exam=True,
-                                   from_seed=True, from_genome=None)
+                                   from_seed=True, from_genome=None, population=2)
         lab.track, lab.measurement = TRACKS["data"], track_spec("data", 5, backend="codex")
+        lab.model, lab.effort = "gpt-6-luna", "max"
         lab.champion, lab.generation, lab.track_state, lab.level = {"id": "g1-a", "digest": "aa"}, 1, None, None
         lab.bred, lab.publish = 0, lambda: None
 
@@ -615,6 +617,10 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(plans, [[["csv-totals", 5], ["log-counts", 2]]] * 2)
         first, second = (goal for _, goal in goals)
         self.assertIn(f"level 2 of {len(TRACKS['data'])}", first)
+        self.assertIn("This generation grows 2 organisms, you among them, from the same body with the same model "
+                      "(gpt-6-luna at max effort)", first)
+        self.assertIn("with gpt-6.2-sol at high effort, the same for every body", first)
+        self.assertNotIn("hidden tasks", first)
         self.assertIn("up to 2 new inputs of each mastered level (log-counts)", first)
         self.assertIn("5 of 5 inputs solved, median 5 s and 1,600 tokens", first)
         self.assertIn("Regressions on mastered levels: log-counts: 0 of 2 solved", first)
@@ -649,12 +655,87 @@ class TrackTests(unittest.TestCase):
                 lab.run_track(None)
             exam.assert_called_once_with("track complete")
 
+    def test_a_track_promotion_needs_a_repeatable_win_over_the_champion_on_hidden_tasks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lab = Lab.__new__(Lab)
+            lab.archive_dir = Path(temp) / "archive"
+            lab.args = SimpleNamespace(track="data", trials=5, population=2, patience=5)
+            lab.track, lab.level, lab.model, lab.effort = TRACKS["data"], TRACKS["data"][0], "gpt-6-luna", "max"
+            lab.measurement = {**track_spec("data", 5, backend="codex"), "holdout": holdout_spec(3, backend="codex")}
+            lab.champion, lab.generation, lab.publish = {"id": "g1-a", "digest": "aa"}, 2, lambda: None
+            lab.track_state = {"mastered": [], "stall": 0, "history": [], "level": 0, "report": {
+                "level": "log-counts", "champion": "g1-a", "solved": 0, "trials": 1, "planned": 5, "seconds": None,
+                "total_tokens": None, "regressions": {}, "failures": ["log-counts: wrong counts"], "cases": []}}
+            metas = {name: {"id": name, "generation": 2, "digest": digest} for name, digest in (("g2-a", "bb"), ("g2-b", "cc"))}
+            for name in metas:
+                (lab.archive_dir / name).mkdir(parents=True)
+            passed = {"tasks": {"log-counts": {"solved": 5, "trials": 5, "total_tokens": 900, "seconds": 5.0, "failures": []}},
+                      "solved": 5, "trials": 5, "total_tokens": 900, "seconds": 5.0}
+
+            def hidden(tokens, repeatable):
+                return {"tasks": {task: {"solved": 3, "trials": 3, "total_tokens": tokens, "seconds": 20.0, "failures": []}
+                                  for task in HOLDOUT_TASKS},
+                        "solved": 12, "trials": 12, "total_tokens": tokens * 4, "seconds": 80.0,
+                        "repeatable": {"total_tokens": repeatable, "seconds": False}}
+            champion = hidden(1000, False)
+            results = {"g2-a": (champion, hidden(990, False)), "g2-b": (champion, hidden(800, True))}
+            plan = [["log-counts", 5]]
+            with patch.object(Lab, "archive", return_value=list(metas.values())), \
+                 patch.object(Lab, "archived_genome", side_effect=lambda name: dict(metas[name])), \
+                 patch.object(Lab, "measure", return_value=(None, passed)), \
+                 patch.object(Lab, "measure_holdout", side_effect=lambda old, new, report: results[new]) as compare:
+                result = lab.measure_generation(plan)
+                self.assertEqual(result["winner"]["id"], "g2-b")  # both passed the check; only g2-b beat the champion
+                self.assertEqual([call.args[:2] for call in compare.call_args_list], [("g1-a", "g2-a"), ("g1-a", "g2-b")])
+                self.assertFalse(result["tested"][0]["holdout"]["improves"])
+
+                lab.champion, results["g2-b"] = {"id": "g1-a", "digest": "aa"}, (champion, hidden(990, False))
+                result = lab.measure_generation(plan)
+            self.assertIsNone(result["winner"])
+            lab.after_generation(lab.level, result, plan)
+            goal = lab.track_goal(lab.level, "Read logs/app.log ...")
+            self.assertIn("2 of them passed the check but did not beat the champion on the hidden tasks: 12 of 12 solved, "
+                          "3,960 tokens and 80 s against the champion's 12 of 12, 4,000 tokens and 80 s", goal)
+            self.assertIn("compared with the current champion on hidden tasks of other kinds than this track, which no "
+                          "organism sees: both get the same 12 inputs, each within 120 seconds", goal)
+            self.assertIn("Leave behind a body that passes the next check and wins this comparison.", goal)
+            for task in HOLDOUT_TASKS:
+                self.assertNotIn(task, goal)
+
+    def test_a_level_the_champion_passes_alone_is_still_contested_on_hidden_tasks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lab = Lab.__new__(Lab)
+            lab.archive_dir, lab.generation = Path(temp) / "archive", 3
+            lab.args = SimpleNamespace(track="data", trials=5, population=2)
+            lab.track, lab.model, lab.effort = TRACKS["data"], "gpt-6-luna", "max"
+            lab.measurement = {**track_spec("data", 5, backend="codex"), "holdout": holdout_spec(3, backend="codex")}
+            lab.champion = {"id": "g2-a", "digest": "aa"}
+            lab.track_state = {"mastered": ["log-counts"], "stall": 0, "history": [], "level": 1, "report": None}
+            plan = [["csv-totals", 5], ["log-counts", 2]]
+            score = {"tasks": {"csv-totals": {"solved": 5, "trials": 5, "total_tokens": 700, "seconds": 9.0, "failures": []},
+                               "log-counts": {"solved": 1, "trials": 1, "total_tokens": 500, "seconds": 4.0, "failures": []}}}
+            lab.note(TRACKS["data"][1], score, "check", plan)
+            contest = lab.track_state["contest"]
+            self.assertEqual((lab.track_state["level"], contest["level"], contest["plan"]), (2, "csv-totals", plan))
+            goal = lab.contest_goal(TRACKS["data"][1], "Read data/sales.csv ...", contest)
+            self.assertIn("level 2 of", goal)
+            self.assertIn("each mastered level (log-counts)", goal)
+            self.assertIn("The current champion passed this check: 5 of 5 inputs solved, median 9 s and 700 tokens", goal)
+            self.assertIn("wins this comparison", goal)
+            lab.after_contest(TRACKS["data"][1], {"winner": None})
+            self.assertNotIn("contest", lab.track_state)
+            self.assertEqual(lab.track_state["history"][-1]["event"], "champion kept")
+            lab.measurement.pop("holdout")
+            lab.note(TRACKS["data"][2], {"tasks": {"csv-dirty": score["tasks"]["csv-totals"]}}, "check", [["csv-dirty", 5]])
+            self.assertNotIn("contest", lab.track_state)  # without hidden tasks a passed level is simply mastered
+
     def test_unsolved_check_inputs_become_reproducible_cases_without_answers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             lab = Lab.__new__(Lab)
             lab.archive_dir, lab.track, lab.level = root / "archive", TRACKS["data"], TRACKS["data"][4]
-            lab.champion, lab.args, lab.measurement = {"id": "seed"}, SimpleNamespace(track="data", trials=5), {"timeout": 60}
+            lab.champion, lab.args = {"id": "seed"}, SimpleNamespace(track="data", trials=5, population=2)
+            lab.measurement, lab.model, lab.effort = {"timeout": 60, "model": "m", "reasoning": "low"}, "g", "max"
             report = root / "measure" / "check-seed-nested-orders-1" / "nested-orders"
             for number, solved in ((1, False), (2, True)):
                 trial = report / f"trial-0{number}"
