@@ -92,6 +92,9 @@ class RelayTests(unittest.TestCase):
                            "max_tokens": 50}).encode()
         sent = json.loads(sandbox._request(body, "deepseek-v4.1-flash", None, "opencode", "max"))
         self.assertEqual((sent["model"], sent["reasoning_effort"]), ("deepseek-v4.1-flash", "max"))
+        unlimited = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+        self.assertEqual(json.loads(sandbox._request(unlimited, "m", None, "opencode", "max", output=65536))["max_tokens"],
+                         65536)
         for key in ("provider", "reasoning", "session_id"):
             self.assertNotIn(key, sent)
 

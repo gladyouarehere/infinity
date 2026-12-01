@@ -36,8 +36,11 @@ MAX_USD = 0.05  # Stop admitting calls once known cost crosses the curriculum bu
 OPENCODE_HOST = "opencode.ai"
 OPENCODE_ENDPOINT = "/inference/go/v1/chat/completions"  # the OpenCode Go subscription, OpenAI-compatible
 # Per trial: the curriculum budget above. A growth organism talks for minutes with a long context.
-GRADING_RELAY = {"calls": MAX_CALLS, "usd": MAX_USD, "request": MAX_REQUEST, "request_bytes": MAX_REQUEST_BYTES}
-GROWTH_RELAY = {"calls": 2000, "usd": 3.0, "request": 4 * MIB, "request_bytes": 2048 * MIB}
+GRADING_RELAY = {"calls": MAX_CALLS, "usd": MAX_USD, "request": MAX_REQUEST, "request_bytes": MAX_REQUEST_BYTES,
+                 "output": MAX_OUTPUT_TOKENS}
+# DeepSeek at max reasoning spends several thousand reasoning tokens before it answers or calls a tool.
+OPENCODE_GRADING_RELAY = {**GRADING_RELAY, "output": 65536}
+GROWTH_RELAY = {"calls": 2000, "usd": 3.0, "request": 4 * MIB, "request_bytes": 2048 * MIB, "output": 65536}
 MAX_RESPONSE = 4 * MIB
 MAX_FILE = 8 * MIB
 MAX_FILES = 4096
@@ -72,7 +75,7 @@ def _json(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
 
 
-def _request(data, model, pin, upstream="openrouter", effort="max", limit=MAX_REQUEST):
+def _request(data, model, pin, upstream="openrouter", effort="max", limit=MAX_REQUEST, output=MAX_OUTPUT_TOKENS):
     if not 0 < len(data) <= limit:
         raise _Rejected("request size")
     try:
@@ -100,10 +103,10 @@ def _request(data, model, pin, upstream="openrouter", effort="max", limit=MAX_RE
             result["reasoning_effort"] = effort
         else:
             result.update(provider={"only": [pin], "allow_fallbacks": False}, reasoning={"effort": "max"})
-        maximum = obj.get("max_tokens", MAX_OUTPUT_TOKENS)
+        maximum = obj.get("max_tokens", output)
         if type(maximum) is not int or maximum <= 0:
             raise ValueError("token limit")
-        result["max_tokens"] = min(maximum, MAX_OUTPUT_TOKENS)
+        result["max_tokens"] = min(maximum, output)
         if "tools" in obj:
             if not isinstance(obj["tools"], list) or any(not _function_tool(tool) for tool in obj["tools"]):
                 raise ValueError("tools")
@@ -373,7 +376,7 @@ class _Post(socketserver.StreamRequestHandler):
         relay = self.server
         try:
             body = _request(_read_post(self.rfile, relay.limits["request"]), relay.model, relay.pin, relay.upstream,
-                            relay.effort, relay.limits["request"])
+                            relay.effort, relay.limits["request"], relay.limits["output"])
         except (_Rejected, OSError):
             start(400)
             return
@@ -602,7 +605,8 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memor
                 socket_target, metric = RELAY_SOCKET, "usd"
                 provider_env += ["--env", "OPENROUTER_API_KEY=grading-relay", "--env", f"OPENROUTER_MODEL={model}",
                                  "--env", "PATH=/usr/local/lib/infinity-grade:/usr/bin:/bin"]
-                provider_relay = (_relay(socket_path, key, model, None, relay_timeout, "opencode", effort)
+                provider_relay = (_relay(socket_path, key, model, None, relay_timeout, "opencode", effort,
+                                         OPENCODE_GRADING_RELAY)
                                   if provider == "opencode" else _relay(socket_path, key, model, pin, relay_timeout))
             with provider_relay as relay:
                 setup = ["--user", "0:0", "--tmpfs", "/work:rw,nosuid,nodev,size=32m,nr_inodes=4096,mode=1777",
