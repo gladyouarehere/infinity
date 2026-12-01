@@ -66,6 +66,13 @@
   .history div:last-child { border-bottom: 0; }
   .history .gen { color: #6e6e73; display: inline-block; min-width: 4.5rem; }
 
+  .meter { padding: .55rem .9rem; border-bottom: 1px solid #26272b; }
+  .meter .big { font-size: 1.05rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .meter .big .paid { color: #4cd07d; }
+  .meter .small { color: #8e8e95; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .meter .cmp { height: 4px; background: #2a2b30; border-radius: 2px; margin-top: .4rem; overflow: hidden; }
+  .meter .cmp span { display: block; height: 100%; background: #ffa94d; transition: width 1s; }
+  .gen-total { margin: -.4rem 0 1rem; color: #c7c7cc; font-variant-numeric: tabular-nums; }
   /* dark theme */
   :root { color-scheme: dark; }
   body { color: #e6e6e9; background: #0f1012; }
@@ -124,6 +131,7 @@
   <div class="evo-head"><span class="evo-phase" id="evo-phase">Waiting for the lab…</span><span class="evo-meta" id="evo-meta"></span></div>
   <div class="timer" id="evo-timer" hidden><span></span></div>
   <div class="levels" id="evo-levels"></div>
+  <div class="gen-total" id="evo-total"></div>
   <div class="grid" id="evo-organisms"></div>
   <h2>What happened</h2>
   <div class="history" id="evo-history"></div>
@@ -306,9 +314,10 @@ function card(o) {
   let c = cards[o.id];
   if (!c) {
     c = cards[o.id] = { node: el("div", { class: "card" }), head: el("div", { class: "card-head" }),
+      meter: el("div", { class: "meter" }, el("span", { class: "small" }, "no model calls yet")),
       changes: el("div", { class: "changes" }), verdict: el("div"), feed: el("div", { class: "feed" }), stick: true };
     c.feed.addEventListener("scroll", () => { c.stick = c.feed.scrollTop + c.feed.clientHeight >= c.feed.scrollHeight - 30; });
-    c.node.append(c.head, c.changes, c.verdict, c.feed);
+    c.node.append(c.head, c.meter, c.changes, c.verdict, c.feed);
   }
   const quiet = o.quiet_seconds !== undefined && o.quiet_seconds !== null ? ` · quiet ${o.quiet_seconds}s` : "";
   c.head.replaceChildren(el("b", {}, o.id), el("span", { class: "muted" }, "from " + (o.parent || "?")),
@@ -329,6 +338,19 @@ function card(o) {
   }
   c.verdict.replaceChildren(verdictView(o.verdict) || "");
   return c;
+}
+
+const compact = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
+const dollars = (n) => "$" + Number(n).toFixed(n < 1 ? 3 : 2);
+function renderMeter(c, u, most) {
+  if (!u || !u.calls) { c.meter.replaceChildren(el("span", { class: "small" }, "no model calls yet")); return; }
+  const price = u.priced ? [" · ", dollars(u.list_usd), " list price · ", el("span", { class: "paid" }, dollars(u.paid_usd) + " paid")] : [];
+  c.meter.replaceChildren(
+    el("div", { class: "big" }, compact(u.total) + " tokens", ...price),
+    el("div", { class: "small" }, `${u.calls} model calls · input ${compact(u.input)} (${compact(u.cached)} from cache) · ` +
+      `output ${compact(u.output)} (${compact(u.reasoning)} reasoning)`),
+    el("div", { class: "cmp", title: "compared with the most expensive organism of this generation" },
+      el("span", { style: `width:${most ? Math.max(2, 100 * (u.priced ? u.list_usd : u.total) / most) : 0}%` })));
 }
 
 function renderFeed(c, data) {
@@ -375,10 +397,18 @@ async function evoPoll() {
     if (wanted.length !== grid.children.length || wanted.some((node, i) => grid.children[i] !== node))
       grid.replaceChildren(...wanted);
     for (const id of Object.keys(cards)) if (!ids.has(id)) delete cards[id];
-    await Promise.all((evo.organisms || []).map(async (o) => {
+    const usages = await Promise.all((evo.organisms || []).map(async (o) => {
       const data = await (await fetch(`/api/feed?id=${o.id}`, { cache: "no-store" })).json();
       renderFeed(cards[o.id], data);
+      return [o.id, data.usage];
     }));
+    const priced = usages.some(([, u]) => u && u.priced);
+    const most = Math.max(0, ...usages.map(([, u]) => u ? (priced ? u.list_usd : u.total) : 0));
+    for (const [id, u] of usages) renderMeter(cards[id], u, most);
+    const sum = (key) => usages.reduce((total, [, u]) => total + (u ? u[key] : 0), 0);
+    document.getElementById("evo-total").textContent = sum("calls") ?
+      `This generation so far: ${compact(sum("total"))} tokens in ${sum("calls")} model calls` +
+      (priced ? ` · ${dollars(sum("list_usd"))} at list price · ${dollars(sum("paid_usd"))} paid from the subscription` : "") : "";
     document.getElementById("evo-history").replaceChildren(...[...(t.history || [])].reverse().map(historyLine));
   } catch (error) {
     document.getElementById("evo-phase").textContent = "The lab is not answering.";

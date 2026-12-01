@@ -54,6 +54,63 @@ def _journal_events(path):
     return events
 
 
+_USAGE_CACHE = {}  # journal path -> (inode, offset, totals): reads only what was appended since the last poll
+_USAGE_LOCK = threading.Lock()
+
+
+def _number(value):
+    return value if type(value) in (int, float) and value >= 0 else 0
+
+
+def usage_totals(workspace):
+    """Model calls and tokens an organism used so far, with OpenCode's list price and what its subscription paid."""
+    path = Path(workspace) / ".infinity" / "journal.jsonl"
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    with _USAGE_LOCK:
+        inode, offset, totals = _USAGE_CACHE.get(path, (None, 0, None))
+        if inode != stat.st_ino or stat.st_size < offset or totals is None:
+            offset, totals = 0, {"calls": 0, "input": 0, "cached": 0, "output": 0, "reasoning": 0, "total": 0,
+                                 "list_usd": 0.0, "paid_usd": 0.0, "priced": False}
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read()
+        except OSError:
+            return totals
+        end = data.rfind(b"\n") + 1  # a line still being written is read next time
+        for line in data[:end].split(b"\n"):
+            if b'"model.usage"' not in line:
+                continue
+            try:
+                usage = json.loads(line).get("usage")
+            except ValueError:
+                continue
+            if not isinstance(usage, dict):
+                continue
+            details = usage.get("prompt_tokens_details") or {}
+            reasoning = usage.get("completion_tokens_details") or {}
+            totals["calls"] += 1
+            totals["input"] += _number(usage.get("prompt_tokens"))
+            totals["cached"] += _number(details.get("cached_tokens") if isinstance(details, dict) else 0)
+            totals["output"] += _number(usage.get("completion_tokens"))
+            totals["reasoning"] += _number(reasoning.get("reasoning_tokens") if isinstance(reasoning, dict) else 0)
+            totals["total"] += _number(usage.get("total_tokens"))
+            billing = usage.get("opencode")
+            if isinstance(billing, dict):
+                totals["list_usd"] += _number(billing.get("list_cost"))
+                totals["paid_usd"] += _number(billing.get("allowance"))
+                totals["priced"] = True
+            elif type(usage.get("cost")) in (int, float):
+                totals["list_usd"] += _number(usage.get("cost"))
+                totals["paid_usd"] += _number(usage.get("cost"))
+                totals["priced"] = True
+        _USAGE_CACHE[path] = (stat.st_ino, offset + end, totals)
+        return dict(totals)
+
+
 def feed(workspace):
     """What an organism did, as display items: tool calls (started and finished merged), replies, turn ends."""
     items, calls, typing = [], {}, []
@@ -87,7 +144,7 @@ def feed(workspace):
             items.append({"kind": "note", "at": at, "text": _short(event.get("text"), 300)})
         elif kind in ("session.opened", "process.revived", "bootstrap.restored"):
             items.append({"kind": "note", "at": at, "text": kind})
-    return {"items": items[-FEED_ITEMS:], "typing": _short("".join(typing), 3000)}
+    return {"items": items[-FEED_ITEMS:], "typing": _short("".join(typing), 3000), "usage": usage_totals(workspace)}
 
 
 def _text_files(root):
