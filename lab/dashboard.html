@@ -65,6 +65,42 @@
   .history div { padding: .25rem 0; border-bottom: 1px solid #f2f2f7; }
   .history div:last-child { border-bottom: 0; }
   .history .gen { color: #6e6e73; display: inline-block; min-width: 4.5rem; }
+
+  /* dark theme */
+  :root { color-scheme: dark; }
+  body { color: #e6e6e9; background: #0f1012; }
+  .muted, th, .evo-meta, .history .gen, .feed .turn { color: #8e8e95; }
+  table { background: #17181b; }
+  th, td { border-bottom-color: #26272b; }
+  tr.organism:hover { background: #1f2024; }
+  .working { color: #4cd07d; } .quota { color: #ffa94d; } .dead, .hung, .error { color: #ff6b81; } .starting { color: #6cb6ff; }
+  .bar { background: #2a2b30; } .bar span { background: #6cb6ff; }
+  a { color: #6cb6ff; }
+  nav.tabs { border-bottom-color: #2a2b30; }
+  nav.tabs a { color: #8e8e95; }
+  nav.tabs a.active { color: #f2f2f5; border-bottom-color: #6cb6ff; }
+  .timer { background: #2a2b30; } .timer span { background: #6cb6ff; }
+  .level { background: #17181b; border-color: #2e2f35; color: #8e8e95; }
+  .level.done { background: #2b6a43; border-color: #2b6a43; color: #e9fff1; }
+  .level.now { border-color: #6cb6ff; color: #6cb6ff; }
+  .level.contest { border-color: #ffa94d; color: #ffa94d; }
+  .card, .history { background: #17181b; border-color: #26272b; }
+  .card-head, .changes, .verdict { border-bottom-color: #26272b; }
+  .pill { background: #26272b; color: #c7c7cc; }
+  .pill.working { background: #173a26; color: #4cd07d; } .pill.dead, .pill.hung { background: #44161f; color: #ff6b81; }
+  .changes .file:hover { background: #1f2024; }
+  .plus { color: #4cd07d; } .minus { color: #ff6b81; }
+  .core { background: #e8590c; }
+  .diff, .feed details pre { background: #0b0c0e; border-color: #26272b; color: #d4d4d8; }
+  .feed .t { color: #5c5d63; }
+  .feed .sum { color: #c7c7cc; }
+  .feed .running .tool::after { color: #6cb6ff; }
+  .feed .err, .feed .turn.failed { color: #ff6b81; }
+  .feed .say { background: #22242a; color: #e6e6e9; }
+  .feed .typing { background: #17181b; border-color: #4a4b52; }
+  .history div { border-bottom-color: #222327; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: #33353b; border-radius: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
 </style>
 </head>
 <body>
