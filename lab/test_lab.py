@@ -144,6 +144,86 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(lab.champion["id"], winner["id"])
         self.assertFalse(lab.pending_grade.exists())
 
+    def test_interrupted_track_grading_commits_progress_once(self):
+        root = self.lab.archive_dir.parent
+        for saved, wins, contest in ((False, True, False), (False, False, False),
+                                     (True, False, False), (True, False, True)):
+            with self.subTest(saved=saved, wins=wins, contest=contest):
+                lab = self.lab
+                lab.archive_dir = root / f"{saved}-{wins}-{contest}" / "archive"
+                seed = self.archive("seed", 0, "seed")
+                self.archive("g1-a", 1, "child")
+                lab.track = TRACKS["data"]
+                lab.args = SimpleNamespace(track="data", trials=5, generations=1, patience=5, exam=False,
+                                           from_seed=False, from_genome=None)
+                lab.measurement = track_spec("data", 5, backend="codex")
+                lab.save_champion(seed)
+                lab.generation, lab.bred = 0, 0
+                lab.load_track_state()
+                plan = [["log-counts", 5]]
+                if contest:
+                    lab.track_state.update(level=1, mastered=["log-counts"],
+                                           contest={"level": "log-counts", "plan": plan})
+                else:
+                    lab.track_state["report"] = {"level": "log-counts"}
+                lab.save_track_state()
+                stats = {"solved": 5 if wins else 4, "trials": 5, "total_tokens": 30, "seconds": 1,
+                         "failures": [] if wins else ["failed fixture"]}
+                candidate = {**stats, "tasks": {"log-counts": stats}}
+                lab.track_goal = lab.contest_goal = lambda *args: "growth goal"
+                lab.grow_generation = lambda parent: None
+                save_track_state = lab.save_track_state
+
+                def stop_at_save():
+                    if saved:
+                        save_track_state()
+                    raise KeyboardInterrupt
+
+                with patch.object(lab, "measure", return_value=(None, candidate)) as measure, \
+                     patch.object(lab, "save_track_state", side_effect=stop_at_save):
+                    with self.assertRaises(KeyboardInterrupt):
+                        lab.run_track(None)
+                measure.assert_called_once()
+                pending = json.loads(lab.pending_grade.read_text())
+                lab.load_champion(seed)
+                with patch.object(lab, "measure", return_value=(None, candidate)) as resumed, \
+                     patch.object(lab, "grow_generation", side_effect=AssertionError("generation already grew")):
+                    lab.run_track(pending)
+                if saved or wins:
+                    resumed.assert_not_called()
+                else:
+                    self.assertEqual(resumed.call_args_list, measure.call_args_list)
+                history = [event["event"] for event in lab.track_state["history"]]
+                expected = (["promoted", "mastered"] if wins else ["champion kept"] if contest else ["no winner"])
+                self.assertEqual(history, [*expected, "stopped"])
+                self.assertEqual(lab.track_state["mastered"], ["log-counts"] if wins or contest else [])
+                self.assertEqual(lab.track_state["stall"], int(not wins and not contest))
+                self.assertNotIn("contest", lab.track_state)
+                self.assertFalse(lab.pending_grade.exists())
+
+    def test_hidden_grading_outage_records_the_pause_and_resumes_the_same_comparison(self):
+        lab = self.lab
+        lab.track = TRACKS["data"]
+        lab.measurement = {**track_spec("data", 5, backend="codex"), "holdout": holdout_spec(3, backend="codex")}
+        lab.generation = 1
+        self.archive("g1-a", 1, "child")
+        plan = [["log-counts", 5]]
+        passed = {"tasks": {"log-counts": {"solved": 5}}}
+        with patch.object(lab, "measure", return_value=(None, passed)) as measure, \
+             patch.object(lab, "hidden_comparison", side_effect=[RuntimeError("relay offline"), {"qualified": False}]) as hidden:
+            with self.assertRaisesRegex(RuntimeError, "relay offline"):
+                lab.measure_generation(plan)
+            self.assertEqual(lab.phase, "grading paused: g1-a")
+            failed = lab.archived_genome("g1-a")
+            self.assertIsNone(failed["qualified"])
+            self.assertEqual(failed["measure_error"], "relay offline")
+            pending = json.loads(lab.pending_grade.read_text())
+            result = lab.measure_generation(pending=pending)
+        self.assertEqual(measure.call_args_list[0], measure.call_args_list[1])
+        self.assertEqual(hidden.call_args_list[0], hidden.call_args_list[1])
+        self.assertIsNone(result["winner"])
+        self.assertNotIn("measure_error", lab.archived_genome("g1-a"))
+
     def test_adding_csv_keeps_the_incumbent_without_resetting_the_lineage(self):
         winner = self.archive("g1-a", 1, "log champion")
         self.lab.save_champion(winner)
@@ -302,6 +382,14 @@ class OrganismTests(unittest.TestCase):
         self.write(event="assistant.completed", task_id="foreground", turn_id="u1")
         self.step()
         self.assertEqual((self.organism.goal_index, self.posted), (1, ["first goal", "second goal"]))
+
+    def test_retirement_keeps_a_hang_distinct_from_the_growth_deadline(self):
+        lab = Lab.__new__(Lab)
+        for before, after in (("hung", "hung"), ("working", "stopped"), ("done", "done"), ("dead", "dead")):
+            with self.subTest(before=before):
+                self.organism.status = before
+                lab.retire(self.organism)
+                self.assertEqual(self.organism.status, after)
 
     def test_a_refused_turn_keeps_its_goal_and_blocks_until_the_window_resets(self):
         self.step()
@@ -606,7 +694,7 @@ class TrackTests(unittest.TestCase):
 
         def measure_generation(plan=None, pending=None):
             plans.append(plan)
-            return next(generations)
+            return {**next(generations), "run": len(plans)}
 
         lab.measure, lab.measure_generation = measure, measure_generation
         lab.grow_generation = lambda parent: goals.append((parent, lab.goals[0]))

@@ -246,7 +246,7 @@ def evolution(state_dir, snapshot):
     growing = snapshot.get("phase") in ("growing", "subscription paused: no new goals")
     view = []
     for organism in organisms:
-        if not growing and organism.get("status") in ("working", "starting", "idle", "hung", "quota"):
+        if not growing and organism.get("status") in ("working", "starting", "idle", "quota"):
             organism = {**organism, "status": "stopped"}  # its growth phase is over; nothing runs any more
         oid = organism.get("id")
         if not isinstance(oid, str) or not ORGANISM_ID.fullmatch(oid):

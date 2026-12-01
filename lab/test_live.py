@@ -7,6 +7,13 @@ import live
 
 
 class LiveViewTests(unittest.TestCase):
+    def test_evolution_keeps_hangs_distinct_from_organisms_stopped_after_growth(self):
+        with tempfile.TemporaryDirectory() as temp:
+            snapshot = {"phase": "retiring", "organisms": [{"id": "g1-a", "status": "hung"},
+                                                            {"id": "g1-b", "status": "working"}]}
+            view = live.evolution(temp, snapshot)
+            self.assertEqual([body["status"] for body in view["organisms"]], ["hung", "stopped"])
+
     def test_feed_prices_only_matching_turns_and_keeps_reused_call_ids_separate(self):
         with tempfile.TemporaryDirectory() as temp:
             journal = Path(temp) / ".infinity" / "journal.jsonl"

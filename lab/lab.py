@@ -585,8 +585,9 @@ class Lab:
         incumbent = pending["incumbent"]
         champion = self.champion
         if champion["id"] == pending.get("winner") and champion["digest"] == pending["bodies"][champion["id"]]:
-            self.pending_grade.unlink()
-            return {"winner": champion, "baseline": None, "tested": []}
+            if not self.track:
+                self.pending_grade.unlink()
+            return {"winner": champion, "baseline": None, "tested": [], "run": pending["run"]}
         if (champion["id"], champion["digest"]) != (incumbent, pending["incumbent_digest"]):
             raise ValueError("saved champion changed during pending grading")
         cohort = [self.archived_genome(name) for name in sorted(pending["bodies"])]
@@ -610,6 +611,12 @@ class Lab:
             try:
                 baseline, candidate = self.measure(opponent, meta["id"], pending["cases"], pending["variants"],
                                                    report=report, required=required)
+                qualified = meets(candidate, required) if required else improves(candidate, baseline)
+                if qualified and required and self.measurement.get("holdout"):
+                    self.phase = f"comparing {meta['id']} with {incumbent} on hidden tasks"
+                    self.publish()
+                    meta["holdout"] = self.hidden_comparison(incumbent, meta["id"], f"{report}-hidden")
+                    meta["holdout"]["improves"] = qualified = meta["holdout"]["qualified"]
             except (Exception, KeyboardInterrupt) as error:
                 meta.update(qualified=None, measure_error=excerpt(str(error) or "interrupted", 500))
                 self.save_meta(meta)
@@ -617,12 +624,6 @@ class Lab:
                 self.publish()
                 raise
             champion_score = champion_score or baseline
-            qualified = meets(candidate, required) if required else improves(candidate, baseline)
-            if qualified and required and self.measurement.get("holdout"):
-                self.phase = f"comparing {meta['id']} with {incumbent} on hidden tasks"
-                self.publish()
-                meta["holdout"] = self.hidden_comparison(incumbent, meta["id"], f"{report}-hidden")
-                meta["holdout"]["improves"] = qualified = meta["holdout"]["qualified"]
             meta.update(score=candidate, baseline=baseline, qualified=qualified)
             meta.pop("measure_error", None)
             self.save_meta(meta)
@@ -638,8 +639,9 @@ class Lab:
         if winner:
             atomic_write_json(self.pending_grade, {**pending, "winner": winner["id"]})
             self.save_champion(winner)
-        self.pending_grade.unlink()
-        return {"winner": winner, "baseline": champion_score, "tested": tested}
+        if not self.track:
+            self.pending_grade.unlink()
+        return {"winner": winner, "baseline": champion_score, "tested": tested, "run": pending["run"]}
 
     # tracks
     @property
@@ -826,6 +828,19 @@ class Lab:
         state["history"].append(event)
         self.save_track_state()
 
+    def grade_track_generation(self, level, plan, pending=None):
+        """Keep the grading record until track progress is on disk, including after a promotion."""
+        state = self.track_state
+        if pending is None or state.get("last_graded_run") != pending["run"]:
+            result = self.measure_generation(plan, pending=pending)
+            state["last_graded_run"] = result["run"]
+            if state.get("contest"):
+                self.after_contest(level, result)
+            else:
+                self.after_generation(level, result, plan)
+        self.pending_grade.unlink(missing_ok=True)
+        self.bred += 1
+
     def run_track(self, pending):
         self.load_track_state()
         state = self.track_state
@@ -834,13 +849,9 @@ class Lab:
             self.final_exam(state["history"][-1]["reason"])
             return
         if pending is not None:
-            level = next(level for level in self.track if level.name == pending["cases"][0][0])
-            result = self.measure_generation(pending=pending)
-            if state.get("contest"):
-                self.after_contest(level, result)
-            else:
-                self.after_generation(level, result, pending["cases"])
-            self.bred += 1
+            plan = pending["cases"]
+            self.level = next(level for level in self.track if level.name == plan[0][0])
+            self.grade_track_generation(self.level, plan, pending)
         while ((state.get("contest") or state["level"] < len(self.track)) and state["stall"] < self.args.patience
                and (not self.args.generations or self.bred < self.args.generations)):
             contest = state.get("contest")
@@ -851,8 +862,7 @@ class Lab:
                     example = level.make(Path(temp), f"growth-{self.generation}")["prompt"]
                 self.goals = [f"{INHERITANCE_FACT}\n\n{self.contest_goal(level, example, contest)}"]
                 self.grow_generation(self.champion["id"])
-                self.after_contest(level, self.measure_generation(contest["plan"]))
-                self.bred += 1
+                self.grade_track_generation(level, contest["plan"])
                 continue
             level = self.level = self.track[state["level"]]
             plan = self.case_plan(level)
@@ -868,8 +878,7 @@ class Lab:
                 example = level.make(Path(temp), f"growth-{self.generation}")["prompt"]
             self.goals = [f"{INHERITANCE_FACT}\n\n{self.track_goal(level, example)}"]
             self.grow_generation(self.champion["id"])
-            self.after_generation(level, self.measure_generation(plan), plan)
-            self.bred += 1
+            self.grade_track_generation(level, plan)
         reason = ("track complete" if state["level"] >= len(self.track) else
                   f"no progress for {state['stall']} generations" if state["stall"] >= self.args.patience else
                   "generation limit of this run")
@@ -1077,7 +1086,7 @@ class Lab:
             (organism.orgdir / "container.log").write_text(logs.stdout + logs.stderr, encoding="utf-8")
             docker("rm", "-f", organism.container, check=True)
             organism.created = False
-        if organism.status not in ("done", "dead"):
+        if organism.status not in ("done", "dead", "hung"):
             organism.status = "stopped"  # growth time ran out while it was still busy
 
     def archive_organism(self, organism):
