@@ -703,7 +703,8 @@ def holdout_spec(trials, *, backend):
     """Settings of the paired comparison on hidden tasks; part of a track lineage's measurement."""
     if trials < 2:
         raise ValueError("a repeatable gain needs at least two paired trials per hidden task")
-    return {"protocol": "holdout-v1", "tasks": list(HOLDOUT_TASKS), "trials": trials, "timeout": HOLDOUT_TIMEOUT,
+    # v2: a single miss is rechecked before it decides.
+    return {"protocol": "holdout-v2", "tasks": list(HOLDOUT_TASKS), "trials": trials, "timeout": HOLDOUT_TIMEOUT,
             **grading_settings(backend)}
 
 

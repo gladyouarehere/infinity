@@ -11,7 +11,7 @@ from unittest.mock import patch
 from genome import copy_genome, export_genome, import_genome
 from claude_relay import ClaudeQuotaError, ClaudeRelayError
 from codex_relay import CodexQuotaError
-from lab import CodexRelayError, Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, main, prepare_state, quota_block, rank_key
+from lab import hidden_verdict, CodexRelayError, Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, main, prepare_state, quota_block, rank_key
 from tracks import HOLDOUT_TASKS, TRACKS, holdout_spec, track_spec
 
 
@@ -701,6 +701,39 @@ class TrackTests(unittest.TestCase):
             self.assertIn("Leave behind a body that passes the next check and wins this comparison.", goal)
             for task in HOLDOUT_TASKS:
                 self.assertNotIn(task, goal)
+
+    def test_a_single_hidden_miss_is_rechecked_before_it_decides_anything(self):
+        def side(solved, usd, seconds, repeatable=(False, False)):
+            tasks = {task: {"solved": 3, "trials": 3, "usd": usd / 4, "seconds": seconds / 4} for task in HOLDOUT_TASKS}
+            for task, count in solved.items():
+                tasks[task]["solved"] = count
+            return {"tasks": tasks, "solved": sum(t["solved"] for t in tasks.values()), "trials": 12, "usd": usd,
+                    "seconds": seconds, "repeatable": {"usd": repeatable[0], "seconds": repeatable[1]}}
+
+        def again(misses):
+            return {"tasks": {"ledger-cents": {"solved": 3 - misses, "trials": 3}}}
+        # Generation 16: g16-a "won" only by the champion's one miss, which the second round does not repeat.
+        self.assertEqual(hidden_verdict(side({"ledger-cents": 2}, 0.0081, 83), side({}, 0.0072, 68), (again(0), again(0))),
+                         {"qualified": False, "reason": "not repeatably cheaper or faster"})
+        # g16-b's one miss no longer disqualifies it; a repeated 15% saving would now win.
+        self.assertTrue(hidden_verdict(side({}, 0.0080, 70), side({"ledger-cents": 2}, 0.0068, 66, (True, False)),
+                                       (again(0), again(0)))["qualified"])
+        self.assertEqual(hidden_verdict(side({}, 0.008, 70), side({"ledger-cents": 2}, 0.005, 40, (True, True)),
+                                        (again(0), again(1))), {"qualified": False, "reason": "fails ledger-cents"})
+        self.assertEqual(hidden_verdict(side({"ledger-cents": 1}, 0.008, 70), side({}, 0.009, 80), (again(1), again(0))),
+                         {"qualified": True, "reason": "passes ledger-cents, which the champion fails"})
+
+    def test_the_hidden_comparison_repeats_only_tasks_with_a_miss(self):
+        lab = Lab.__new__(Lab)
+        first = ({"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 2, "trials": 3}},
+                  "usd": 1.0, "seconds": 10.0},
+                 {"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 3, "trials": 3}},
+                  "usd": 1.0, "seconds": 10.0, "repeatable": {"usd": False, "seconds": False}})
+        second = ({"tasks": {"ledger-cents": {"solved": 3, "trials": 3}}}, {"tasks": {"ledger-cents": {"solved": 3, "trials": 3}}})
+        with patch.object(Lab, "measure_holdout", side_effect=[first, second]) as measure:
+            result = lab.hidden_comparison("g1-a", "g2-a", "r")
+        self.assertEqual(measure.call_args_list[1].args, ("g1-a", "g2-a", "r-retry", ["ledger-cents"]))
+        self.assertEqual((result["qualified"], result["retry"]["champion"]), (False, second[0]))
 
     def test_a_level_the_champion_passes_alone_is_still_contested_on_hidden_tasks(self):
         with tempfile.TemporaryDirectory() as temp:

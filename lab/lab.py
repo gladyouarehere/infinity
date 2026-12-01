@@ -310,6 +310,35 @@ def improves(candidate, baseline):
             and candidate["seconds"] <= 0.9 * baseline["seconds"] and used <= old)
 
 
+def hidden_verdict(champion, body, retry=None):
+    """Decide a paired comparison on the hidden tasks. A task where either side left an input unsolved ran a second
+    time (RETRY: champion and body scores of that round). A side fails a task only if it left more than one of all
+    its inputs unsolved, so a single flaky miss decides nothing. The body qualifies if it fails no task the champion
+    passes and either passes a task the champion fails, or is cheaper or faster with the gain repeated."""
+    def failed(side, again, task):
+        misses = side["tasks"][task]["trials"] - side["tasks"][task]["solved"]
+        if again and task in again["tasks"]:
+            misses += again["tasks"][task]["trials"] - again["tasks"][task]["solved"]
+        return misses > 1
+
+    retry_champion, retry_body = retry or (None, None)
+    tasks = sorted(champion["tasks"])
+    lost = [task for task in tasks if failed(body, retry_body, task) and not failed(champion, retry_champion, task)]
+    won = [task for task in tasks if failed(champion, retry_champion, task) and not failed(body, retry_body, task)]
+    metric = efficiency_metric(body)
+    used, old, repeated = body.get(metric), champion.get(metric), body.get("repeatable") or {}
+    cheaper = bool(repeated.get(metric) and used is not None and old and used <= 0.9 * old)
+    faster = bool(repeated.get("seconds") and body["seconds"] and champion["seconds"]
+                  and body["seconds"] <= 0.9 * champion["seconds"] and used is not None and old is not None and used <= old)
+    if lost:
+        return {"qualified": False, "reason": "fails " + ", ".join(lost)}
+    if won:
+        return {"qualified": True, "reason": "passes " + ", ".join(won) + ", which the champion fails"}
+    if cheaper or faster:
+        return {"qualified": True, "reason": "repeatably " + ("cheaper" if cheaper else "faster")}
+    return {"qualified": False, "reason": "not repeatably cheaper or faster"}
+
+
 def _budget(value, metric):
     return "no budget figure" if value is None else f"{value:,.0f} tokens" if metric == "total_tokens" else f"${value:.5f}"
 
@@ -517,14 +546,25 @@ class Lab:
             spec=self.measurement, memory=self.args.grade_memory, cpus=self.args.grade_cpus, variants=variants,
             resume=report is not None, parallel=self.args.parallel, required=required, login=self.login)
 
-    def measure_holdout(self, incumbent, candidate, report):
-        """Pair two bodies on the hidden tasks. Fixed fixtures, so an interrupted comparison resumes by report name."""
+    def measure_holdout(self, incumbent, candidate, report, tasks=None):
+        """Pair two bodies on the hidden tasks (or TASKS of them). Fixed fixtures, so an interrupted comparison
+        resumes by report name."""
         spec = self.measurement["holdout"]
+        cases = [case for case in holdout_cases(spec["trials"]) if tasks is None or case[0] in tasks]
         return compare_genomes(
             self.archive_dir / incumbent, self.archive_dir / candidate, self.archive_dir.parent / "measure" / report,
-            key=self.opencode_key, cases=holdout_cases(spec["trials"]), spec=spec, memory=self.args.grade_memory,
+            key=self.opencode_key, cases=cases, spec=spec, memory=self.args.grade_memory,
             cpus=self.args.grade_cpus,
             variants=[0] * spec["trials"], resume=True, parallel=self.args.parallel, login=self.login)
+
+    def hidden_comparison(self, incumbent, candidate, report):
+        """Both bodies on the hidden tasks; every task with an unsolved input runs once more on both."""
+        champion, body = self.measure_holdout(incumbent, candidate, report)
+        again = [task for task in sorted(champion["tasks"]) if any(
+            side["tasks"][task]["solved"] < side["tasks"][task]["trials"] for side in (champion, body))]
+        retry = self.measure_holdout(incumbent, candidate, f"{report}-retry", again) if again else None
+        return {"champion": champion, "score": body, **({"retry": {"champion": retry[0], "score": retry[1]}} if retry else {}),
+                **hidden_verdict(champion, body, retry)}
 
     def measure_generation(self, plan=None, pending=None):
         """Grade this generation's distinct bodies. Suite mode pairs each with the champion; a track grades each
@@ -579,9 +619,8 @@ class Lab:
             if qualified and required and self.measurement.get("holdout"):
                 self.phase = f"comparing {meta['id']} with {incumbent} on hidden tasks"
                 self.publish()
-                hidden_champion, hidden = self.measure_holdout(incumbent, meta["id"], f"{report}-hidden")
-                qualified = improves(hidden, hidden_champion)
-                meta["holdout"] = {"champion": hidden_champion, "score": hidden, "improves": qualified}
+                meta["holdout"] = self.hidden_comparison(incumbent, meta["id"], f"{report}-hidden")
+                meta["holdout"]["improves"] = qualified = meta["holdout"]["qualified"]
             meta.update(score=candidate, baseline=baseline, qualified=qualified)
             meta.pop("measure_error", None)
             self.save_meta(meta)
@@ -760,9 +799,11 @@ class Lab:
             lines.append(
                 "A body that passes the check is then compared with the current champion on hidden tasks of other kinds "
                 f"than this track, which no organism sees: both get the same {len(hidden['tasks']) * hidden['trials']} "
-                f"inputs, each within {hidden['timeout']} seconds. The body qualifies only if it solves all of them and "
-                "either solves more than the champion, uses at least 10% less model budget, or takes at least 10% less "
-                "time without more budget, with the gain repeated on most inputs of one task. Of the qualifying bodies, "
+                f"inputs, each within {hidden['timeout']} seconds. Every hidden task on which either body leaves an input "
+                "unsolved runs once more on both; a body fails a task only if it leaves more than one of these inputs "
+                "unsolved. The body qualifies if it fails no hidden task the champion passes and either passes one the "
+                "champion fails, uses at least 10% less model budget, or takes at least 10% less time without more "
+                "budget, with the gain repeated on most inputs of one task. Of the qualifying bodies, "
                 "the one with the least model budget on the hidden tasks becomes champion. If none qualifies, the "
                 "champion stays.")
             lines.append("Leave behind a body that passes the next check and wins this comparison.")
@@ -880,11 +921,11 @@ class Lab:
         if self.measurement.get("holdout") and reference != champion:
             self.phase = "final exam: hidden tasks"
             self.publish()
-            hidden_reference, hidden_champion = self.measure_holdout(reference, champion, f"exam-{reference}-{champion}-hidden")
-            hidden = {"improves": improves(hidden_champion, hidden_reference),
+            comparison = self.hidden_comparison(reference, champion, f"exam-{reference}-{champion}-hidden")
+            hidden = {"improves": comparison["qualified"], "reason": comparison["reason"],
                       **{body: {task: {key: stats[key] for key in ("solved", "trials", "seconds", efficiency_metric(stats))}
                                 for task, stats in score["tasks"].items()}
-                         for body, score in ((reference, hidden_reference), ("champion", hidden_champion))}}
+                         for body, score in ((reference, comparison["champion"]), ("champion", comparison["score"]))}}
         atomic_write_json(self.archive_dir.parent / "track-report.json", {
             "track": self.args.track, "reference": reference, "champion": champion, "generation": self.generation,
             "stopped": reason,

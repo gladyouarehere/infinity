@@ -193,7 +193,8 @@ def _verdict(meta):
     hidden = meta.get("holdout")
     if hidden:
         metric = "total_tokens" if "total_tokens" in hidden["score"] else "usd"
-        result["hidden"] = {"improves": hidden["improves"], "metric": metric,
+        result["hidden"] = {"improves": hidden["improves"], "metric": metric, "reason": hidden.get("reason"),
+                            "rechecked": sorted((hidden.get("retry") or {}).get("score", {}).get("tasks", {})),
                             **{side: {"solved": hidden[key]["solved"], "trials": hidden[key]["trials"],
                                       "used": hidden[key].get(metric), "seconds": hidden[key].get("seconds")}
                                for side, key in (("body", "score"), ("champion", "champion"))}}

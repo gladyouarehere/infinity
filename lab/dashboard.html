@@ -290,7 +290,8 @@ function verdictView(v) {
     const h = v.hidden;
     parts.push(`hidden tasks: ${h.body.solved}/${h.body.trials}, ${fmtUsed(h.body.used, h.metric)}, ${Math.round(h.body.seconds)} s` +
       ` vs champion ${h.champion.solved}/${h.champion.trials}, ${fmtUsed(h.champion.used, h.metric)}, ${Math.round(h.champion.seconds)} s` +
-      (h.improves ? " — beat the champion" : " — not better"));
+      (h.rechecked && h.rechecked.length ? `; rechecked ${h.rechecked.join(", ")} on both` : "") +
+      (h.improves ? " — beat the champion" : " — not better") + (h.reason ? ` (${h.reason})` : ""));
   }
   if (v.measure_error) parts.push("grading error: " + v.measure_error);
   if (v.qualified === true) parts.push("QUALIFIED");
