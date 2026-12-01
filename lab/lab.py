@@ -13,7 +13,6 @@ import argparse
 from contextlib import ExitStack
 import fcntl
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -41,6 +40,7 @@ from genome import checked_id, copy_genome, copy_verified, export_genome, import
 from measurement import (compare_genomes, csv_fixture, failure_note, measurement_spec, meets, seed_growth_goal,
                          suite_cases)
 from track_measure import measure_track
+import live
 from tracks import TRACKS, holdout_cases, holdout_spec, track_spec, track_stages
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
 
@@ -1225,31 +1225,10 @@ def stop_containers(label):
 
 
 def serve(lab, port):
-    page = (HERE / "dashboard.html").read_bytes()
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path in ("/", "/index.html"):
-                body, kind = page, "text/html; charset=utf-8"
-            elif self.path == "/api/lab":
-                with lab.lock:
-                    body, kind = json.dumps(lab.snapshot).encode(), "application/json"
-            else:
-                self.send_error(404)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+    def snapshot():
+        with lab.lock:
+            return lab.snapshot
+    return live.serve(lab.state_dir, port, snapshot)
 
 
 def main():
@@ -1297,6 +1276,8 @@ def main():
     run.add_argument("--parallel", type=int, default=4, help="graded pairs running at once")
     run.add_argument("--port", type=int, default=8199, help="dashboard port")
     commands.add_parser("status", help="print the dashboard's JSON")
+    view = commands.add_parser("view", help="serve the dashboard of a running or finished lab from its files, read-only")
+    view.add_argument("--port", type=int, default=8299)
     commands.add_parser("stop", help="remove leftover lab containers")
     archive = commands.add_parser("archive", help="export selected local genomes for review and Git backup")
     archive.add_argument("genomes", metavar="ID", nargs="+")
@@ -1308,6 +1289,10 @@ def main():
         path = args.state_dir / "state.json"
         print(path.read_text(encoding="utf-8") if path.exists() else "{}")
         return
+    if args.command == "view":  # needs no lock: it only reads what the lab writes
+        live.serve(args.state_dir, args.port, lambda: live._read_json(args.state_dir / "state.json", {}) or {})
+        print(f"Lab view: http://127.0.0.1:{args.port}/", flush=True)
+        threading.Event().wait()
     if args.command == "run" and not (1 <= args.population <= 26 and args.trials > 0 and args.parallel > 0
                                       and args.patience > 0 and args.generations >= 0
                                       and 0 < args.minutes < float("inf") and 0 < args.hang_minutes < float("inf")

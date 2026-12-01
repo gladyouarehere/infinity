@@ -20,10 +20,57 @@
   .error { color: #c41e3a; }
   .bar { display: inline-block; width: 120px; height: 8px; background: #e5e5ea; border-radius: 4px; vertical-align: middle; }
   .bar span { display: block; height: 100%; background: #0058b0; border-radius: 4px; }
+
+  nav.tabs { display: flex; gap: .25rem; margin: .6rem 0 1rem; border-bottom: 1px solid #d2d2d7; }
+  nav.tabs a { padding: .45rem .9rem; color: #6e6e73; text-decoration: none; font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  nav.tabs a.active { color: #1d1d1f; border-bottom-color: #1d1d1f; }
+  .evo-head { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+  .evo-phase { font-size: 1.35rem; font-weight: 650; }
+  .evo-meta { color: #6e6e73; }
+  .timer { height: 4px; background: #e5e5ea; border-radius: 2px; margin: .5rem 0 1rem; overflow: hidden; }
+  .timer span { display: block; height: 100%; background: #1d1d1f; transition: width 1s linear; }
+  .levels { display: flex; gap: 4px; flex-wrap: wrap; margin: .2rem 0 1.2rem; }
+  .level { font-size: 12px; padding: .2rem .5rem; border-radius: 4px; background: #fff; border: 1px solid #d2d2d7; color: #6e6e73; }
+  .level.done { background: #1d1d1f; border-color: #1d1d1f; color: #fff; }
+  .level.now { border: 2px solid #0058b0; color: #0058b0; font-weight: 650; }
+  .level.contest { border: 2px dashed #b25000; color: #b25000; font-weight: 650; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 1rem; }
+  .card { background: #fff; border: 1px solid #e5e5ea; border-radius: 8px; display: flex; flex-direction: column; min-width: 0; }
+  .card-head { padding: .7rem .9rem; border-bottom: 1px solid #e5e5ea; display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+  .card-head b { font-size: 1.05rem; }
+  .pill { font-size: 12px; font-weight: 650; padding: .1rem .45rem; border-radius: 999px; background: #f2f2f7; }
+  .pill.working { background: #e3f5e8; color: #0a7d2c; } .pill.dead, .pill.hung { background: #fde8eb; color: #c41e3a; }
+  .changes { padding: .5rem .9rem; border-bottom: 1px solid #e5e5ea; font: 12px/1.6 ui-monospace, monospace; }
+  .changes .file { cursor: pointer; display: flex; gap: .6rem; }
+  .changes .file:hover { background: #f2f2f7; }
+  .plus { color: #0a7d2c; } .minus { color: #c41e3a; }
+  .core { font: 600 10px system-ui; color: #fff; background: #b25000; border-radius: 3px; padding: 0 .3rem; align-self: center; }
+  .diff { margin: .4rem 0; max-height: 360px; overflow: auto; background: #fbfbfd; border: 1px solid #e5e5ea; padding: .4rem; white-space: pre; }
+  .diff .plus, .diff .minus { display: block; }
+  .verdict { padding: .5rem .9rem; border-bottom: 1px solid #e5e5ea; font-size: 13px; }
+  .feed { height: 460px; overflow-y: auto; padding: .4rem .9rem .8rem; font: 12px/1.5 ui-monospace, monospace; }
+  .feed .row { display: flex; gap: .6rem; padding: 1px 0; }
+  .feed .t { color: #aeaeb2; flex: none; }
+  .feed .tool { flex: none; font-weight: 650; min-width: 5.5rem; }
+  .feed .sum { color: #3a3a3c; overflow-wrap: anywhere; }
+  .feed .running .tool::after { content: " …"; color: #0058b0; }
+  .feed .err { color: #c41e3a; overflow-wrap: anywhere; padding-left: 7.4rem; }
+  .feed .say { font: 13px/1.5 system-ui, sans-serif; background: #f2f2f7; border-radius: 6px; padding: .45rem .6rem; margin: .35rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .feed .typing { border: 1px dashed #aeaeb2; background: #fff; }
+  .feed .turn { color: #6e6e73; margin: .3rem 0; }
+  .feed .turn.failed { color: #c41e3a; }
+  .feed details { margin: .2rem 0 .5rem; font-family: system-ui, sans-serif; }
+  .feed details pre { white-space: pre-wrap; font: 12px/1.45 ui-monospace, monospace; background: #fbfbfd; padding: .5rem; border: 1px solid #e5e5ea; }
+  .history { background: #fff; border: 1px solid #e5e5ea; border-radius: 8px; padding: .5rem .9rem; }
+  .history div { padding: .25rem 0; border-bottom: 1px solid #f2f2f7; }
+  .history div:last-child { border-bottom: 0; }
+  .history .gen { color: #6e6e73; display: inline-block; min-width: 4.5rem; }
 </style>
 </head>
 <body>
 <h1>Infinity lab</h1>
+<nav class="tabs"><a href="#lab" id="nav-lab">Lab</a><a href="#evolution" id="nav-evo">Evolution</a></nav>
+<section id="tab-lab">
 <div id="summary" class="muted">Waiting for the lab…</div>
 <div id="windows"></div>
 <h2>Organisms</h2>
@@ -36,6 +83,15 @@
   <thead><tr><th>Genome</th><th>Parent</th><th>Gen.</th><th>Solved</th><th>Budget</th><th>Time</th><th>Life</th></tr></thead>
   <tbody id="archive"></tbody>
 </table>
+</section>
+<section id="tab-evo" hidden>
+  <div class="evo-head"><span class="evo-phase" id="evo-phase">Waiting for the lab…</span><span class="evo-meta" id="evo-meta"></span></div>
+  <div class="timer" id="evo-timer" hidden><span></span></div>
+  <div class="levels" id="evo-levels"></div>
+  <div class="grid" id="evo-organisms"></div>
+  <h2>What happened</h2>
+  <div class="history" id="evo-history"></div>
+</section>
 <script>
 // Everything shown here was written by the organisms themselves: set text, never HTML.
 const open = new Set();
@@ -146,6 +202,147 @@ async function poll() {
   setTimeout(poll, 2000);
 }
 poll();
+
+// ---- Evolution tab: what the organisms do right now, from their own journals and src/ trees.
+let evo = null, evoTimer = null;
+const feeds = {}, openDiff = {}, cards = {};
+const clock = (t) => t ? new Date(t * 1000).toLocaleTimeString([], { hour12: false }) : "";
+function fmtUsed(used, metric) {
+  if (used === null || used === undefined) return "–";
+  return metric === "total_tokens" ? Number(used).toLocaleString() + " tok" : "$" + Number(used).toFixed(4);
+}
+function showTab() {
+  const isEvo = location.hash === "#evolution";
+  document.getElementById("tab-lab").hidden = isEvo;
+  document.getElementById("tab-evo").hidden = !isEvo;
+  document.getElementById("nav-lab").className = isEvo ? "" : "active";
+  document.getElementById("nav-evo").className = isEvo ? "active" : "";
+  clearTimeout(evoTimer);
+  if (isEvo) evoPoll();
+}
+window.addEventListener("hashchange", showTab);
+
+function historyLine(e) {
+  const gen = el("span", { class: "gen" }, e.generation !== undefined ? "gen " + e.generation : "");
+  let text;
+  if (e.event === "mastered" || e.event === "not yet")
+    text = `${e.champion} ${e.event === "mastered" ? "passed" : "failed"} ${e.level}: ${e.solved}/${e.trials} solved` +
+      (e.source === "promotion" ? " (as promoted challenger)" : "");
+  else if (e.event === "promoted") text = `${e.champion} became champion` + (e.contest ? ` by beating the champion on hidden tasks (${e.level} contest)` : ` on ${e.level}`);
+  else if (e.event === "champion kept") text = `contest on ${e.level}: no body beat the champion, champion stays`;
+  else if (e.event === "no winner") text = `${e.level}: ${e.bodies} changed bodies, none qualified`;
+  else if (e.event === "no distinct body") text = `${e.level}: no organism changed its body`;
+  else if (e.event === "stopped") text = `stopped: ${e.reason}`;
+  else text = JSON.stringify(e);
+  return el("div", {}, gen, text);
+}
+
+function verdictView(v) {
+  if (!v) return null;
+  const parts = [];
+  if (v.duplicate_of) parts.push(`body unchanged (same as ${v.duplicate_of})`);
+  if (v.check) parts.push("check " + Object.entries(v.check).map(([t, [a, b]]) => `${t} ${a}/${b}`).join(", "));
+  if (v.hidden) {
+    const h = v.hidden;
+    parts.push(`hidden tasks: ${h.body.solved}/${h.body.trials}, ${fmtUsed(h.body.used, h.metric)}, ${Math.round(h.body.seconds)} s` +
+      ` vs champion ${h.champion.solved}/${h.champion.trials}, ${fmtUsed(h.champion.used, h.metric)}, ${Math.round(h.champion.seconds)} s` +
+      (h.improves ? " — beat the champion" : " — not better"));
+  }
+  if (v.measure_error) parts.push("grading error: " + v.measure_error);
+  if (v.qualified === true) parts.push("QUALIFIED");
+  else if (v.qualified === false && !v.duplicate_of) parts.push("did not qualify");
+  return parts.length ? el("div", { class: "verdict" }, parts.join(" · ")) : null;
+}
+
+async function toggleDiff(o, path, holder) {
+  const key = o.id + ":" + path;
+  if (openDiff[key]) { delete openDiff[key]; holder.replaceChildren(); return; }
+  openDiff[key] = true;
+  const response = await fetch(`/api/diff?id=${o.id}&parent=${o.parent}`, { cache: "no-store" });
+  const change = (await response.json()).find((c) => c.path === path);
+  const box = el("div", { class: "diff" });
+  for (const line of (change && change.diff || "no difference").split("\n"))
+    box.append(el("span", { class: line.startsWith("+") ? "plus" : line.startsWith("-") ? "minus" : "" }, line + "\n"));
+  holder.replaceChildren(box);
+}
+
+function card(o) {
+  let c = cards[o.id];
+  if (!c) {
+    c = cards[o.id] = { node: el("div", { class: "card" }), head: el("div", { class: "card-head" }),
+      changes: el("div", { class: "changes" }), verdict: el("div"), feed: el("div", { class: "feed" }), stick: true };
+    c.feed.addEventListener("scroll", () => { c.stick = c.feed.scrollTop + c.feed.clientHeight >= c.feed.scrollHeight - 30; });
+    c.node.append(c.head, c.changes, c.verdict, c.feed);
+  }
+  const quiet = o.quiet_seconds !== undefined && o.quiet_seconds !== null ? ` · quiet ${o.quiet_seconds}s` : "";
+  c.head.replaceChildren(el("b", {}, o.id), el("span", { class: "muted" }, "from " + (o.parent || "?")),
+    el("span", { class: "pill " + (o.status || "") }, o.status || "?"),
+    el("span", { class: "muted" }, `${o.calls ?? 0} calls · ${o.errors ?? 0} errors${quiet}`),
+    o.model ? el("span", { class: "muted" }, o.model) : null);
+  const files = (o.changes || []).map((ch) => {
+    const holder = el("div");
+    const row = el("div", { class: "file", onclick: () => toggleDiff(o, ch.path, holder) },
+      el("span", { class: "plus" }, "+" + ch.added), el("span", { class: "minus" }, "−" + ch.removed),
+      el("span", {}, ch.path + (ch.status !== "modified" ? ` (${ch.status})` : "")), ch.core ? el("span", { class: "core" }, "CORE") : null);
+    return el("div", {}, row, holder);
+  });
+  if (!files.length || Object.keys(openDiff).every((k) => !k.startsWith(o.id + ":")))
+    c.changes.replaceChildren(files.length ? el("div", { class: "muted" }, "Changed in its body (click for the diff):") : el("span", { class: "muted" }, "No change to its body yet."), ...files);
+  c.verdict.replaceChildren(verdictView(o.verdict) || "");
+  return c;
+}
+
+function renderFeed(c, data) {
+  const rows = [];
+  for (const item of data.items) {
+    if (item.kind === "call") {
+      rows.push(el("div", { class: "row " + item.status }, el("span", { class: "t" }, clock(item.at)),
+        el("span", { class: "tool" }, item.tool + (item.op ? ":" + item.op : "")), el("span", { class: "sum" }, item.summary)));
+      if (item.error) rows.push(el("div", { class: "err" }, item.error));
+    } else if (item.kind === "say") rows.push(el("div", { class: "say" }, item.text));
+    else if (item.kind === "goal") rows.push(el("details", {}, el("summary", {}, `${clock(item.at)} goal from the lab`), el("pre", {}, item.text)));
+    else if (item.kind === "turn") rows.push(el("div", { class: "turn " + item.status }, `${clock(item.at)} turn ${item.status}` + (item.error ? ": " + item.error : "")));
+    else if (item.kind === "note") rows.push(el("div", { class: "turn" }, `${clock(item.at)} ${item.text}`));
+  }
+  if (data.typing) rows.push(el("div", { class: "say typing" }, data.typing));
+  const opened = [...c.feed.querySelectorAll("details")].map((d) => d.open);
+  c.feed.replaceChildren(...rows);
+  [...c.feed.querySelectorAll("details")].forEach((d, i) => { d.open = !!opened[i]; });
+  if (c.stick) c.feed.scrollTop = c.feed.scrollHeight;
+}
+
+async function evoPoll() {
+  try {
+    evo = await (await fetch("/api/evolution", { cache: "no-store" })).json();
+    const t = evo.track || {}, s = evo.settings || {};
+    document.getElementById("evo-phase").textContent = evo.phase || "–";
+    const level = t.levels && t.levels[t.level];
+    document.getElementById("evo-meta").textContent = [
+      `generation ${evo.generation ?? "–"}`, `champion ${evo.champion || "–"}`,
+      level ? `level ${t.level + 1}/${t.levels.length}: ${level.title}` : t.levels && t.levels.length ? "track complete" : null,
+      s.model ? `grows with ${s.model} (${s.effort})` : null, s.grader ? `graded by ${s.grader}` : null].filter(Boolean).join(" · ");
+    const timer = document.getElementById("evo-timer");
+    timer.hidden = !(evo.phase === "growing" && evo.minutes);
+    if (!timer.hidden) timer.firstChild.style.width = Math.min(100, 100 * (evo.grown_seconds || 0) / (evo.minutes * 60)) + "%";
+    document.getElementById("evo-levels").replaceChildren(...(t.levels || []).map((lv, i) => el("span", {
+      class: "level " + (t.contest && t.contest.level === lv.name ? "contest" : (t.mastered || []).includes(lv.name) ? "done" : i === t.level ? "now" : ""),
+      title: lv.title }, lv.name)));
+    const ids = new Set();
+    const grid = document.getElementById("evo-organisms");
+    const nodes = (evo.organisms || []).map((o) => { ids.add(o.id); return card(o).node; });
+    grid.replaceChildren(...(nodes.length ? nodes : [el("div", { class: "muted" }, "No organisms yet.")]));
+    for (const id of Object.keys(cards)) if (!ids.has(id)) delete cards[id];
+    await Promise.all((evo.organisms || []).map(async (o) => {
+      const data = await (await fetch(`/api/feed?id=${o.id}`, { cache: "no-store" })).json();
+      renderFeed(cards[o.id], data);
+    }));
+    document.getElementById("evo-history").replaceChildren(...[...(t.history || [])].reverse().map(historyLine));
+  } catch (error) {
+    document.getElementById("evo-phase").textContent = "The lab is not answering.";
+  }
+  if (location.hash === "#evolution") evoTimer = setTimeout(evoPoll, 2000);
+}
+showTab();
 </script>
 </body>
 </html>

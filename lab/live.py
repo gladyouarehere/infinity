@@ -1,0 +1,228 @@
+"""Read-only live view of a lab state directory for the dashboard's Evolution tab.
+
+Everything here reads files the lab already writes: state.json, track.json, archive metas and each organism's
+journal and src/ tree. Nothing is sent to an organism, and only 127.0.0.1 is served.
+"""
+import difflib
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import re
+import threading
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+ORGANISM_ID = re.compile(r"g[0-9]{1,6}-[a-z]")
+JOURNAL_TAIL = 3 * 1024 * 1024
+FEED_ITEMS = 250
+DIFF_LINES = 400
+DIFF_BYTES = 256 * 1024
+
+
+def _read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _short(value, limit):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) if value is not None else ""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _journal_events(path):
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            handle.seek(max(0, size - JOURNAL_TAIL))
+            data = handle.read()
+    except OSError:
+        return []
+    lines = data.split(b"\n")
+    if size > JOURNAL_TAIL:
+        lines = lines[1:]  # the first line is cut
+    events = []
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def feed(workspace):
+    """What an organism did, as display items: tool calls (started and finished merged), replies, turn ends."""
+    items, calls, typing = [], {}, []
+    for event in _journal_events(Path(workspace) / ".infinity" / "journal.jsonl"):
+        kind, at = event.get("event"), event.get("timestamp")
+        if kind == "assistant.delta":
+            typing.append(event.get("text") or "")
+            continue
+        if kind == "command.started":
+            typing.clear()
+            item = {"kind": "call", "at": at, "tool": event.get("command") or "?", "op": event.get("op") or "",
+                    "summary": _short(event.get("summary") or event.get("arguments") or "", 240), "status": "running"}
+            calls[event.get("call_id")] = item
+            items.append(item)
+        elif kind == "command.finished":
+            item = calls.get(event.get("call_id"))
+            if item is not None:
+                item["status"] = event.get("status") or "ok"
+                item["ms"] = event.get("elapsed_ms")
+                if item["status"] != "ok":
+                    item["error"] = _short(event.get("result"), 300)
+        elif kind == "assistant.completed":
+            typing.clear()
+            items.append({"kind": "say", "at": at, "text": _short(event.get("text"), 4000)})
+        elif kind == "prompt.accepted":
+            items.append({"kind": "goal", "at": at, "text": _short(event.get("text"), 6000)})
+        elif kind == "task.status" and event.get("status") not in (None, "running"):
+            items.append({"kind": "turn", "at": at, "status": event.get("status"),
+                          "error": _short(event.get("error"), 300)})
+        elif kind == "watcher.observation":
+            items.append({"kind": "note", "at": at, "text": _short(event.get("text"), 300)})
+        elif kind in ("session.opened", "process.revived", "bootstrap.restored"):
+            items.append({"kind": "note", "at": at, "text": kind})
+    return {"items": items[-FEED_ITEMS:], "typing": _short("".join(typing), 3000)}
+
+
+def _text_files(root):
+    files = {}
+    if root.is_dir():
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                try:
+                    files[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    files[path.relative_to(root).as_posix()] = None
+    return files
+
+
+def source_changes(old_src, new_src, with_diff=False):
+    """Files of NEW_SRC that differ from OLD_SRC, with added and removed line counts and optionally the diff."""
+    old, new = _text_files(Path(old_src)), _text_files(Path(new_src))
+    changes, budget = [], DIFF_BYTES
+    for name in sorted(set(old) | set(new)):
+        before, after = old.get(name), new.get(name)
+        if before == after:
+            continue
+        status = "added" if name not in old else "deleted" if name not in new else "modified"
+        a, b = (before or "").splitlines(), (after or "").splitlines()
+        lines = list(difflib.unified_diff(a, b, f"a/{name}", f"b/{name}", lineterm="", n=2))
+        added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+        removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+        change = {"path": name, "status": status, "added": added, "removed": removed,
+                  "core": not name.startswith("extensions/") and name != "notes.md"}
+        if with_diff:
+            text = "\n".join(lines[:DIFF_LINES]) + ("\n… (diff cut)" if len(lines) > DIFF_LINES else "")
+            change["diff"] = text[:budget]
+            budget = max(0, budget - len(text))
+        changes.append(change)
+    return changes
+
+
+def _verdict(meta):
+    if not meta:
+        return None
+    result = {"qualified": meta.get("qualified"), "duplicate_of": meta.get("duplicate_of"),
+              "measure_error": _short(meta.get("measure_error"), 300) if meta.get("measure_error") else None}
+    score = meta.get("score")
+    if score:
+        result["check"] = {task: [stats["solved"], stats["trials"]] for task, stats in score["tasks"].items()}
+    hidden = meta.get("holdout")
+    if hidden:
+        metric = "total_tokens" if "total_tokens" in hidden["score"] else "usd"
+        result["hidden"] = {"improves": hidden["improves"], "metric": metric,
+                            **{side: {"solved": hidden[key]["solved"], "trials": hidden[key]["trials"],
+                                      "used": hidden[key].get(metric), "seconds": hidden[key].get("seconds")}
+                               for side, key in (("body", "score"), ("champion", "champion"))}}
+    return result
+
+
+def evolution(state_dir, snapshot):
+    """Everything the Evolution tab shows, from the lab's own files."""
+    state_dir = Path(state_dir)
+    track = _read_json(state_dir / "track.json", {}) or {}
+    organisms = list(snapshot.get("organisms") or [])
+    if not organisms:  # between growth phases: the latest generation's organisms from disk
+        found = [path.name for path in (state_dir / "organisms").glob("g*-*") if ORGANISM_ID.fullmatch(path.name)]
+        latest = max((int(name[1:].split("-")[0]) for name in found), default=None)
+        for name in sorted(found):
+            if int(name[1:].split("-")[0]) == latest:
+                meta = _read_json(state_dir / "archive" / name / "meta.json", {}) or {}
+                organisms.append({"id": name, "parent": meta.get("parent"), "generation": latest,
+                                  "status": meta.get("status") or "done", "calls": meta.get("calls"),
+                                  "errors": meta.get("errors"), "deaths": meta.get("deaths")})
+    view = []
+    for organism in organisms:
+        oid = organism.get("id")
+        if not isinstance(oid, str) or not ORGANISM_ID.fullmatch(oid):
+            continue
+        workspace = state_dir / "organisms" / oid / "workspace"
+        parent = organism.get("parent")
+        changes = (source_changes(state_dir / "archive" / parent / "src", workspace / "src")
+                   if isinstance(parent, str) and (ORGANISM_ID.fullmatch(parent) or parent == "seed") else [])
+        view.append({key: organism.get(key) for key in ("id", "parent", "generation", "status", "calls", "errors",
+                                                        "deaths", "quiet_seconds", "model", "usage", "stats")}
+                    | {"changes": changes, "verdict": _verdict(_read_json(state_dir / "archive" / oid / "meta.json"))})
+    try:
+        from tracks import TRACKS  # noqa: PLC0415  (the lab directory is on the path)
+        levels = [{"name": level.name, "title": level.title} for level in TRACKS.get(track.get("track"), ())]
+    except ImportError:
+        levels = []
+    return {"phase": snapshot.get("phase"), "generation": snapshot.get("generation"),
+            "champion": snapshot.get("champion"), "settings": snapshot.get("settings"),
+            "subscription": snapshot.get("subscription"), "updated": snapshot.get("updated"),
+            "minutes": snapshot.get("minutes"), "grown_seconds": snapshot.get("grown_seconds"),
+            "track": {"name": track.get("track"), "levels": levels, "level": track.get("level"),
+                      "mastered": track.get("mastered") or [], "contest": track.get("contest"),
+                      "start": track.get("start"), "history": (track.get("history") or [])[-40:]},
+            "organisms": view}
+
+
+def serve(state_dir, port, snapshot):
+    """The dashboard and its JSON on 127.0.0.1. SNAPSHOT returns the lab's current state as a dict."""
+    page = (HERE / "dashboard.html").read_bytes()
+    state_dir = Path(state_dir)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urlparse(self.path)
+            query = {key: values[0] for key, values in parse_qs(url.query).items()}
+            oid = query.get("id", "")
+            body, kind = None, "application/json"
+            if url.path in ("/", "/index.html"):
+                body, kind = page, "text/html; charset=utf-8"
+            elif url.path == "/api/lab":
+                body = json.dumps(snapshot()).encode()
+            elif url.path == "/api/evolution":
+                body = json.dumps(evolution(state_dir, snapshot())).encode()
+            elif url.path == "/api/feed" and ORGANISM_ID.fullmatch(oid):
+                body = json.dumps(feed(state_dir / "organisms" / oid / "workspace")).encode()
+            elif url.path == "/api/diff" and ORGANISM_ID.fullmatch(oid):
+                meta = _read_json(state_dir / "archive" / oid / "meta.json", {}) or {}
+                parent = query.get("parent") or meta.get("parent") or ""
+                if ORGANISM_ID.fullmatch(parent) or parent == "seed":
+                    body = json.dumps(source_changes(state_dir / "archive" / parent / "src",
+                                                     state_dir / "organisms" / oid / "workspace" / "src",
+                                                     with_diff=True)).encode()
+            if body is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
