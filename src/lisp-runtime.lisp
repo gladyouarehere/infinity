@@ -485,8 +485,7 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
                (format out "        (assert (hash-table-p (capabilities-json)))~%")
                (format out "        (assert (hash-table-p (json-decode (json-encode (jobj \"ok\" :true)))))~%")
                (format out "        (assert (plusp (length (tool-prefixes))))~%")
-               ;; The candidate's own end-to-end check of the turn path, when it defines one.
-               (format out "        (when (fboundp 'infinity-core-smoke-test) (funcall 'infinity-core-smoke-test))~%")
+               (lisp-write-core-smoke-test out)
                (when (and (stringp test-code) (plusp (length (string-trim '(#\Space #\Tab #\Return #\Newline) test-code))))
                  (format out "        (let ((eof (gensym)) (last-val t))~%")
                  (format out "          (with-input-from-string (in ~S)~%" test-code)
@@ -565,49 +564,49 @@ Returns (values ok-p exit-code stdout stderr elapsed-ms timed-out)."
       (when script-path (ignore-errors (sb-posix:unlink script-path)))
       (when stage-dir (ignore-errors (lisp-delete-tree stage-dir))))))
 
-(defun infinity-core-smoke-test ()
-  "Drive one scripted foreground turn through the real agent loop in a scratch session.
-Validation runs this inside every candidate, so an edit that still compiles but breaks
-request building, tool-call parsing, dispatch, journaling or completion is rejected
-before it reaches the live image. A deliberate change to that protocol must update
-this test in the same activation."
-  (let ((dir (sb-posix:mkdtemp "/tmp/infinity-smoke-XXXXXX")))
-    (unwind-protect
-         (let ((session (open-session (sb-ext:parse-native-namestring (concatenate 'string dir "/"))))
-               (requests '()))
-           (unwind-protect
-                (let* ((prompt (accept-prompt session "smoke/model"
-                                              "Smoke test: read the first line of src/load.lisp."))
-                       (result (run-model-step
-                                session prompt
-                                (lambda (request emit)
-                                  (push (copy-seq (gethash "messages" request)) requests)
-                                  (funcall emit :text
-                                           (if (= 1 (length requests))
-                                               "[[file]]{\"op\":\"read\",\"path\":\"src/load.lisp\",\"start_line\":1,\"end_line\":1}"
-                                               "Smoke reply."))
-                                  (funcall emit :done nil))
-                                (lambda (chunk) (declare (ignore chunk)))))
-                       (tool-reply (when (= 2 (length requests))
-                                     (let ((messages (first requests)))
-                                       (gethash "content" (aref messages (1- (length messages))))))))
-                  (unless (and (hash-table-p result)
-                               (equal "assistant.completed" (gethash "event" result))
-                               (equal "Smoke reply." (gethash "text" result)))
-                    (error "Core smoke test: the scripted turn did not complete (~A)."
-                           (if (hash-table-p result)
-                               (or (gethash "error" result) (gethash "event" result))
-                               result)))
-                  (unless (and (stringp tool-reply) (search "\"version\"" tool-reply))
-                    (error "Core smoke test: the file tool result did not reach the follow-up request."))
-                  (unless (find-if (lambda (event)
-                                     (and (equal "command.finished" (gethash "event" event))
-                                          (equal "ok" (gethash "status" event))))
-                                   (session-events session))
-                    (error "Core smoke test: the tool call was not journaled as finished."))
-                  t)
-             (close-session session)))
-      (lisp-delete-tree dir))))
+(defun lisp-write-core-smoke-test (stream)
+  "Write the running validator's turn check for execution against the child candidate."
+  (with-standard-io-syntax
+    (write
+     '(let ((dir (sb-posix:mkdtemp "/tmp/infinity-smoke-XXXXXX")))
+        (unwind-protect
+             (let ((session (open-session (sb-ext:parse-native-namestring (concatenate 'string dir "/"))))
+                   (requests '()))
+               (unwind-protect
+                    (let* ((prompt (accept-prompt session "smoke/model"
+                                                  "Smoke test: read the first line of src/load.lisp."))
+                           (result (run-model-step
+                                    session prompt
+                                    (lambda (request emit)
+                                      (push (copy-seq (gethash "messages" request)) requests)
+                                      (funcall emit :text
+                                               (if (= 1 (length requests))
+                                                   "[[file]]{\"op\":\"read\",\"path\":\"src/load.lisp\",\"start_line\":1,\"end_line\":1}"
+                                                   "Smoke reply."))
+                                      (funcall emit :done nil))
+                                    (lambda (chunk) (declare (ignore chunk)))))
+                           (tool-reply (when (= 2 (length requests))
+                                         (let ((messages (first requests)))
+                                           (gethash "content" (aref messages (1- (length messages))))))))
+                      (unless (and (hash-table-p result)
+                                   (equal "assistant.completed" (gethash "event" result))
+                                   (equal "Smoke reply." (gethash "text" result)))
+                        (error "Core smoke test: the scripted turn did not complete (~A)."
+                               (if (hash-table-p result)
+                                   (or (gethash "error" result) (gethash "event" result))
+                                   result)))
+                      (unless (and (stringp tool-reply) (search "\"version\"" tool-reply))
+                        (error "Core smoke test: the file tool result did not reach the follow-up request."))
+                      (unless (find-if (lambda (event)
+                                         (and (equal "command.finished" (gethash "event" event))
+                                              (equal "ok" (gethash "status" event))))
+                                       (session-events session))
+                        (error "Core smoke test: the tool call was not journaled as finished."))
+                      t)
+                 (close-session session)))
+          (lisp-delete-tree dir)))
+     :stream stream :readably t :pretty t)
+    (terpri stream)))
 
 ;;; --- Live image eval, inspect, activate, rollback ---
 

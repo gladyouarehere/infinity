@@ -648,6 +648,26 @@
                                       (eq original (fdefinition 'excerpt))
                                       (not (fboundp 'partial-live-fn))
                                       (null (find-command "partial_live_cmd"))))))
+                      (let ((path "src/extensions/broken-loop.lisp")
+                            (original (fdefinition 'run-model-step)))
+                        (lisp-write-raw-octets
+                         path (sb-ext:string-to-octets
+                               "(in-package #:cl-user)
+(defun infinity-core-smoke-test () t)
+(defun run-model-step (session prompt transport display-chunk)
+  (declare (ignore session prompt transport display-chunk))
+  (error \"simulated broken agent loop\"))
+" :external-format :utf-8))
+                        (let ((checked (lisp-test-call (jobj "op" "check" "paths" (vector path))))
+                              (activated (lisp-test-call (jobj "op" "activate" "paths" (vector path)))))
+                          (check "a candidate cannot accidentally replace the running validator's turn check"
+                                 (and (eq :false (gethash "ok" checked))
+                                      (search "simulated broken agent loop" (gethash "stderr" checked))
+                                      (eq :false (gethash "activated" activated))
+                                      (search "simulated broken agent loop" (gethash "error" activated))
+                                      (equal "r2" *body-revision*)
+                                      (equal "r2" (lisp-read-current-revision))
+                                      (eq original (fdefinition 'run-model-step))))))
                       ;; Interrupted partial revision dir r99 (no manifest.json) is ignored and next activate uses r100
                       (sb-posix:mkdir ".infinity/revisions/r99" #o755)
                       (check "interrupted partial revision without manifest is ignored by lisp-list-revisions"

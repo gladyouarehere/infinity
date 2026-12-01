@@ -7,6 +7,7 @@ from pathlib import Path
 from time import monotonic
 
 root = Path(__file__).resolve().parent
+limits = {"lisp-runtime": 60, "live-file-agent": 120}
 rows = []
 for path in sorted((root / "tests").glob("*.lisp")):
     if path.stem == "run":
@@ -14,7 +15,7 @@ for path in sorted((root / "tests").glob("*.lisp")):
     args = [path] if path.stem == "live-file-agent" else [root / "tests/run.lisp", path.stem]
     print(f"Running {path.stem}…", flush=True)
     start = monotonic()
-    limit = 120 if path.stem == "live-file-agent" else 45
+    limit = limits.get(path.stem, 45)
     with tempfile.TemporaryFile(mode="w+t") as output:
         result = subprocess.run(["timeout", "--kill-after=2", str(limit), "sbcl", "--script", *args],
                                 cwd=root, stdout=output, stderr=subprocess.STDOUT)

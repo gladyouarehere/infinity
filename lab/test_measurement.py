@@ -15,6 +15,7 @@ else:
     import measurement
 
 from codex_relay import CodexQuotaError
+from lab import hidden_verdict
 
 
 class MeasurementTests(unittest.TestCase):
@@ -170,6 +171,24 @@ class MeasurementTests(unittest.TestCase):
         self.assertNotEqual(inputs[0], inputs[2])
         self.assertNotEqual(inputs[0].splitlines()[0], inputs[2].splitlines()[0])
         self.assertEqual(candidate["repeatable"], {"usd": True, "seconds": False})
+
+    def test_hidden_efficiency_does_not_count_an_unmatched_expensive_solve(self):
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            trial = int(directory.parent.name.removeprefix("trial-")) - 1
+            candidate = genome == self.genomes[1]
+            if directory.parent.parent.name == "reuse":
+                prices = (.009, .029, .040) if candidate else (.010, .030, .090)
+                return {"solved": not candidate or trial != 2, "seconds": 10, "usd": prices[trial]}
+            return {"solved": True, "seconds": 10, "usd": .009 if candidate else .010}
+
+        with patch.object(measurement, "run_trial", side_effect=run_trial):
+            champion, candidate = self.compare("5-reuse", 3, csv_holdout=True, variants=[130, 131, 132])
+        retry = ({"tasks": {"reuse": {"solved": 3, "trials": 3}}},) * 2
+        self.assertEqual((champion["usd"], candidate["usd"]), (.040, .028))
+        self.assertTrue(candidate["repeatable"]["usd"])
+        self.assertFalse(hidden_verdict(champion, candidate, retry)["qualified"])
+        self.assertEqual(champion["paired"], {"trials": 5, "usd": .030, "seconds": 20})
+        self.assertEqual(candidate["paired"], {"trials": 5, "usd": .028, "seconds": 20})
 
     def test_resume_reuses_complete_pairs_and_repeats_both_sides_of_a_partial_pair(self):
         calls = []

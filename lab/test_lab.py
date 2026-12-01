@@ -676,6 +676,7 @@ class TrackTests(unittest.TestCase):
                 return {"tasks": {task: {"solved": 3, "trials": 3, "total_tokens": tokens, "seconds": 20.0, "failures": []}
                                   for task in HOLDOUT_TASKS},
                         "solved": 12, "trials": 12, "total_tokens": tokens * 4, "seconds": 80.0,
+                        "paired": {"trials": 12, "total_tokens": tokens * 4, "seconds": 80.0},
                         "repeatable": {"total_tokens": repeatable, "seconds": False}}
             champion = hidden(1000, False)
             results = {"g2-a": (champion, hidden(990, False)), "g2-b": (champion, hidden(800, True))}
@@ -708,7 +709,8 @@ class TrackTests(unittest.TestCase):
             for task, count in solved.items():
                 tasks[task]["solved"] = count
             return {"tasks": tasks, "solved": sum(t["solved"] for t in tasks.values()), "trials": 12, "usd": usd,
-                    "seconds": seconds, "repeatable": {"usd": repeatable[0], "seconds": repeatable[1]}}
+                    "seconds": seconds, "paired": {"usd": usd, "seconds": seconds},
+                    "repeatable": {"usd": repeatable[0], "seconds": repeatable[1]}}
 
         def again(misses):
             return {"tasks": {"ledger-cents": {"solved": 3 - misses, "trials": 3}}}
@@ -725,10 +727,11 @@ class TrackTests(unittest.TestCase):
 
     def test_the_hidden_comparison_repeats_only_tasks_with_a_miss(self):
         lab = Lab.__new__(Lab)
+        paired = {"usd": 1.0, "seconds": 10.0}
         first = ({"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 2, "trials": 3}},
-                  "usd": 1.0, "seconds": 10.0},
+                  "paired": paired},
                  {"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 3, "trials": 3}},
-                  "usd": 1.0, "seconds": 10.0, "repeatable": {"usd": False, "seconds": False}})
+                  "paired": paired, "repeatable": {"usd": False, "seconds": False}})
         second = ({"tasks": {"ledger-cents": {"solved": 3, "trials": 3}}}, {"tasks": {"ledger-cents": {"solved": 3, "trials": 3}}})
         with patch.object(Lab, "measure_holdout", side_effect=[first, second]) as measure:
             result = lab.hidden_comparison("g1-a", "g2-a", "r")

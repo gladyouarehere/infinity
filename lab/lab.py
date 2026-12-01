@@ -325,15 +325,16 @@ def hidden_verdict(champion, body, retry=None):
     tasks = sorted(champion["tasks"])
     lost = [task for task in tasks if failed(body, retry_body, task) and not failed(champion, retry_champion, task)]
     won = [task for task in tasks if failed(champion, retry_champion, task) and not failed(body, retry_body, task)]
-    metric = efficiency_metric(body)
-    used, old, repeated = body.get(metric), champion.get(metric), body.get("repeatable") or {}
-    cheaper = bool(repeated.get(metric) and used is not None and old and used <= 0.9 * old)
-    faster = bool(repeated.get("seconds") and body["seconds"] and champion["seconds"]
-                  and body["seconds"] <= 0.9 * champion["seconds"] and used is not None and old is not None and used <= old)
     if lost:
         return {"qualified": False, "reason": "fails " + ", ".join(lost)}
     if won:
         return {"qualified": True, "reason": "passes " + ", ".join(won) + ", which the champion fails"}
+    metric = efficiency_metric(body)
+    paired, previous, repeated = body["paired"], champion["paired"], body["repeatable"]
+    used, old = paired[metric], previous[metric]
+    cheaper = repeated[metric] and old > 0 and used <= 0.9 * old
+    faster = (repeated["seconds"] and previous["seconds"] > 0
+              and paired["seconds"] <= 0.9 * previous["seconds"] and used <= old)
     if cheaper or faster:
         return {"qualified": True, "reason": "repeatably " + ("cheaper" if cheaper else "faster")}
     return {"qualified": False, "reason": "not repeatably cheaper or faster"}
@@ -347,9 +348,10 @@ def _hidden_entry(holdout):
     """One body's hidden-task result next to the champion's, without task names or inputs."""
     score, champion = holdout["score"], holdout["champion"]
     metric = efficiency_metric(score)
-    return {"solved": score["solved"], "trials": score["trials"], "metric": metric, "used": score[metric],
-            "seconds": score["seconds"], "champion_solved": champion["solved"], "champion_used": champion[metric],
-            "champion_seconds": champion["seconds"]}
+    paired, previous = score["paired"], champion["paired"]
+    return {"solved": score["solved"], "trials": score["trials"], "metric": metric, "used": paired[metric],
+            "seconds": paired["seconds"], "champion_solved": champion["solved"], "champion_used": previous[metric],
+            "champion_seconds": previous["seconds"], "paired_trials": paired["trials"]}
 
 
 def rank_key(meta):
@@ -766,7 +768,10 @@ class Lab:
                              f"{entry['solved']} of {entry['trials']} solved, {_budget(entry['used'], entry['metric'])} "
                              f"and {entry['seconds']:.0f} s against the champion's {entry['champion_solved']} of "
                              f"{entry['trials']}, {_budget(entry['champion_used'], entry['metric'])} and "
-                             f"{entry['champion_seconds']:.0f} s" for entry in last["holdout"]) + ".")
+                             f"{entry['champion_seconds']:.0f} s"
+                             + (f" (budget and time on {entry['paired_trials']} inputs both solved)"
+                                if "paired_trials" in entry and entry["paired_trials"] < entry["trials"] else "")
+                             for entry in last["holdout"]) + ".")
         return "\n".join(lines + self.competition_facts())
 
     def check_facts(self, level, example, mastered):
@@ -803,8 +808,8 @@ class Lab:
                 "unsolved runs once more on both; a body fails a task only if it leaves more than one of these inputs "
                 "unsolved. The body qualifies if it fails no hidden task the champion passes and either passes one the "
                 "champion fails, uses at least 10% less model budget, or takes at least 10% less time without more "
-                "budget, with the gain repeated on most inputs of one task. Of the qualifying bodies, "
-                "the one with the least model budget on the hidden tasks becomes champion. If none qualifies, the "
+                "budget. Efficiency uses first-round inputs both bodies solved, with the gain repeated on most inputs "
+                "of one task. Qualifying bodies rank by first-round solves, then model budget, then time. If none qualifies, the "
                 "champion stays.")
             lines.append("Leave behind a body that passes the next check and wins this comparison.")
         else:

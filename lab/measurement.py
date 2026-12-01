@@ -472,17 +472,24 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
     metric = spec.get("efficiency_metric", "usd")
     summary = {role: score(scores, metric) for role, scores in results.items()}
     if "incumbent" in summary:
-        # A median can move on one outlier. Check for repeated gains within the same fixtures too.
+        # Compare efficiency on inputs both bodies solved. A median can still move on one outlier,
+        # so check for repeated gains within individual pairs too.
         repeated = {metric: False, "seconds": False}
+        matched = {role: {task: [] for task, _, _ in cases} for role in genomes}
         for task, count, _ in cases:
             usage_wins = time_wins = 0
             for left, right in zip(results["incumbent"][task], results["candidate"][task]):
                 if left["solved"] and right["solved"]:
+                    matched["incumbent"][task].append(left)
+                    matched["candidate"][task].append(right)
                     usage_wins += 0 < left[metric] and right[metric] <= .9 * left[metric]
                     time_wins += (0 < left["seconds"] and right["seconds"] <= .9 * left["seconds"]
                                   and right[metric] <= left[metric])
             repeated[metric] |= usage_wins >= max(2, count // 2 + 1)
             repeated["seconds"] |= time_wins >= max(2, count // 2 + 1)
         summary["candidate"]["repeatable"] = repeated
+        for role, trials in matched.items():
+            paired = score(trials, metric)
+            summary[role]["paired"] = {key: paired[key] for key in ("trials", metric, "seconds")}
     atomic_write_json(output / "summary.json", summary)
     return summary.get("incumbent"), summary["candidate"]
