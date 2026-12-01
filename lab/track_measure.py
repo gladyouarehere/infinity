@@ -18,6 +18,7 @@ def measure_track(lab, incumbent, plan, label, required=None):
         raise ValueError('resume the interrupted track measurement before changing its cases or champion')
     result = lab.measure(incumbent, champion['id'], plan, pending['variants'], report=pending['report'],
                          required=required)
+    lab.last_report = pending['report']
     # The caller commits removal with the verdict, never before it.
     del state['pending_measurement']
     return result

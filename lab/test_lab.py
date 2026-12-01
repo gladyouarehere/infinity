@@ -511,10 +511,12 @@ class BackendTests(unittest.TestCase):
              patch("lab.dotenv", side_effect=AssertionError("Claude must not read OpenRouter settings")), \
              patch("lab.claude_binary", return_value="/opt/claude"):
             directory = Path(temp)
-            args = SimpleNamespace(track="data", levels="", trials=5, backend="claude", model=None, effort="low",
+            args = SimpleNamespace(track="data", levels="", trials=5, backend="claude", model=None, effort=None,
                                    state_dir=directory, grade_memory="1g", grade_cpus=1, parallel=1, reserve=10)
             lab = Lab(args)
-            self.assertEqual((lab.backend, lab.model, lab.effort), ("claude", "claude-haiku-5-5", "low"))
+            # Organisms grow with the stronger model; every child is graded with the fixed preset.
+            self.assertEqual((lab.backend, lab.model, lab.effort), ("claude", "claude-sonnet-5-5", "medium"))
+            self.assertEqual((lab.measurement["model"], lab.measurement["reasoning"]), ("claude-haiku-5-5", "low"))
             self.assertEqual((lab.login.binary, lab.login.model), ("/opt/claude", "claude-haiku-5-5"))
             self.assertNotIn("OPENROUTER_API_KEY", lab.env)
             self.assertEqual(lab.measurement["efficiency_metric"], "usd")
@@ -523,17 +525,22 @@ class BackendTests(unittest.TestCase):
             self.assertIsNone(compare.call_args.kwargs["key"])
             self.assertIs(compare.call_args.kwargs["login"], lab.login)
             self.assertEqual(compare.call_args.kwargs["spec"]["provider"], "claude")
-            with self.assertRaisesRegex(ValueError, "preset uses --model claude-haiku-5-5"):
-                Lab(SimpleNamespace(**{**vars(args), "model": "claude-opus-5-5"}))
+            self.assertEqual(compare.call_args.kwargs["spec"]["model"], "claude-haiku-5-5")
+            chosen = Lab(SimpleNamespace(**{**vars(args), "model": "claude-opus-5-5", "effort": "high"}))
+            self.assertEqual((chosen.model, chosen.effort, chosen.measurement), ("claude-opus-5-5", "high", lab.measurement))
+            for model, effort in (("opus", None), ("claude-sonnet-5-5", "extreme")):
+                with self.assertRaisesRegex(ValueError, "full Claude model ID"):
+                    Lab(SimpleNamespace(**{**vars(args), "model": model, "effort": effort}))
 
     def test_claude_growth_starts_a_networkless_body_with_only_the_shim_and_socket(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack, \
              patch("lab.claude_binary", return_value="/opt/claude"):
             directory = Path(temp)
-            args = SimpleNamespace(track="data", levels="", trials=5, backend="claude", model=None, effort="low",
+            args = SimpleNamespace(track="data", levels="", trials=5, backend="claude", model=None, effort=None,
                                    state_dir=directory, minutes=1, memory="1g", cpus=1, turn_usd=10, reserve=10)
             lab = Lab(args)
             lab.level = SimpleNamespace(make=lambda *_: None)
+            lab.track_state = {"report": None, "last_generation": None}
             (directory / "base").mkdir()
             (lab.archive_dir / "seed/src").mkdir(parents=True)
             (lab.archive_dir / "seed/src/load.lisp").write_text("; seed")
@@ -542,14 +549,14 @@ class BackendTests(unittest.TestCase):
                  patch("lab.docker", return_value=SimpleNamespace(returncode=0)) as docker, \
                  patch("lab.open_organism_proxy", return_value=9124), patch("lab.subprocess.Popen"):
                 lab.spawn(0, "seed", stack)
-            self.assertEqual(bridge.call_args.args[1:4], ("claude-haiku-5-5", "low", 180))
+            self.assertEqual(bridge.call_args.args[1:4], ("claude-sonnet-5-5", "medium", 180))
             self.assertIs(bridge.call_args.kwargs["login"], lab.login)
             self.assertEqual([call.args[0] for call in docker.call_args_list], ["create", "start"])  # no login copied
             create = docker.call_args_list[0].args
             self.assertEqual(create[create.index("--network") + 1], "none")
             self.assertNotIn("-p", create)
             self.assertIn("INFINITY_PROVIDER=claude", create)
-            self.assertIn("INFINITY_CLAUDE_MODEL=claude-haiku-5-5", create)
+            self.assertIn("INFINITY_CLAUDE_MODEL=claude-sonnet-5-5", create)
             self.assertIn(f"{bridge.call_args.args[0] / 'relay.sock'}:/claude-relay.sock:ro", create)
             self.assertTrue(any(flag.endswith("/claude_relay.py:/usr/local/bin/claude:ro") for flag in create))
             self.assertFalse(any(".credentials" in str(flag) or "/opt/claude" in str(flag) for flag in create))
@@ -623,6 +630,65 @@ class TrackTests(unittest.TestCase):
         self.assertEqual([event["event"] for event in report["history"]],
                          ["mastered", "not yet", "no winner", "no distinct body", "stopped"])
         self.assertEqual(report["exam"]["sessions"]["champion"]["total_tokens"], 1600)
+
+    def test_restarting_a_finished_lineage_does_not_examine_the_same_champion_again(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lab = Lab.__new__(Lab)
+            lab.archive_dir, lab.track, lab.bred, lab.generation = Path(temp) / "archive", TRACKS["data"], 0, 11
+            lab.publish = lambda: None
+            lab.args = SimpleNamespace(track="data", patience=5, generations=20, exam=True, from_seed=False, from_genome=None)
+            lab.champion = {"id": "g11-b", "digest": "d11"}
+            Path(temp, "track.json").write_text(json.dumps({"track": "data", "start": "seed", "level": 11, "mastered": [],
+                "report": None, "stall": 0, "history": [{"event": "stopped", "reason": "track complete"}]}))
+            Path(temp, "track-report.json").write_text(json.dumps({"champion_digest": "d11", "stopped": "track complete"}))
+            with patch.object(Lab, "final_exam", side_effect=AssertionError("examined twice")):
+                lab.run_track(None)
+            self.assertEqual(len(lab.track_state["history"]), 1)
+            lab.champion = {"id": "g12-a", "digest": "d12"}  # a different champion is examined
+            with patch.object(Lab, "final_exam") as exam:
+                lab.run_track(None)
+            exam.assert_called_once_with("track complete")
+
+    def test_unsolved_check_inputs_become_reproducible_cases_without_answers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lab = Lab.__new__(Lab)
+            lab.archive_dir, lab.track, lab.level = root / "archive", TRACKS["data"], TRACKS["data"][4]
+            lab.champion, lab.args, lab.measurement = {"id": "seed"}, SimpleNamespace(track="data", trials=5), {"timeout": 60}
+            report = root / "measure" / "check-seed-nested-orders-1" / "nested-orders"
+            for number, solved in ((1, False), (2, True)):
+                trial = report / f"trial-0{number}"
+                (trial / "candidate" / "single").mkdir(parents=True)
+                (trial / "pair.json").write_text(json.dumps({"order": ["candidate"], "variant": 776 + number, "complete": "."}))
+                (trial / "candidate" / "outcome.json").write_text(json.dumps({
+                    "ok": True, "solved": solved, "wrong_outputs": ["summary.json"],
+                    "differences": {"summary.json": "paid_units_by_sku.A-100 differs"}}))
+                (trial / "candidate" / "single" / "summary.json").write_text('{"wrong": 1}')
+            (report / "trial-03").mkdir()
+            (report / "trial-03" / "pair.json").write_text(json.dumps({"order": ["candidate"], "variant": 1}))  # unfinished
+            cases = lab.failed_cases("check-seed-nested-orders-1")
+            self.assertEqual(cases, [{"task": "nested-orders", "variant": 777, "note": "summary.json: paid_units_by_sku.A-100 differs",
+                                      "outputs": "measure/check-seed-nested-orders-1/nested-orders/trial-01/candidate/single"}])
+            lab.track_state = {"level": 4, "mastered": ["log-counts"], "last_generation": None, "report": {
+                "level": "nested-orders", "solved": 0, "trials": 1, "planned": 5, "seconds": None, "usd": None,
+                "regressions": {}, "failures": ["nested-orders: summary.json: paid_units_by_sku.A-100 differs"], "cases": cases}}
+            workspace = root / "workspace"
+            workspace.mkdir()
+            lab.write_failures(workspace)
+            case = workspace / "lab-failures" / "1-nested-orders"
+            fresh = root / "fresh"
+            fresh.mkdir()
+            spec = TRACKS["data"][4].make(fresh, 777)
+            self.assertEqual((case / "data/orders.json").read_text(), (fresh / "data/orders.json").read_text())
+            self.assertEqual((case / "body-output/summary.json").read_text(), '{"wrong": 1}')
+            text = (case / "lab-failure.txt").read_text()
+            self.assertIn(spec["prompt"], text)
+            self.assertIn("paid_units_by_sku.A-100 differs", text)
+            answer = json.dumps(spec["expected"]["summary.json"])
+            self.assertFalse(any(answer in path.read_text() for path in case.rglob("*") if path.is_file()))
+            goal = lab.track_goal(lab.level, "Read data/orders.json ...")
+            self.assertIn("lab-failures/ in this workspace holds 1 of these unsolved inputs", goal)
+            self.assertIn("The expected results are not given.", goal)
 
     def test_track_generation_grades_children_alone_and_prefers_the_leaner_qualifier(self):
         directory = tempfile.TemporaryDirectory()

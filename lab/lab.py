@@ -37,7 +37,8 @@ sys.path.insert(0, str(ROOT / "watcher"))
 from claude_relay import GROWTH_LIMITS, SUBSCRIPTION, ClaudeLogin, ClaudeQuotaError, ClaudeRelayError, claude_socket
 from codex_relay import CodexQuotaError, CodexRelayError, codex_socket, quota_reset
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
-from measurement import compare_genomes, csv_fixture, measurement_spec, meets, seed_growth_goal, suite_cases
+from measurement import (compare_genomes, csv_fixture, failure_note, measurement_spec, meets, seed_growth_goal,
+                         suite_cases)
 from track_measure import measure_track
 from tracks import TRACKS, track_spec, track_stages
 from watcher import LOCAL_HTTP, dotenv, excerpt, follow, turn_key
@@ -55,6 +56,9 @@ MAX_QUOTA_WAIT_MINUTES = 300  # sleep through the short subscription window; a l
 TRACK_TRIALS = 5              # inputs of the current level; failures end a check early, so passing is the costly case
 REGRESSION_TRIALS = 2         # inputs of each mastered level; one must pass, the second only runs after a failure
 INHERITANCE_FACT = "In this lab your children inherit only your src/ tree. They start with a fresh workspace and journal."
+CLAUDE_GROWTH = ("claude-sonnet-5-5", "medium")  # organisms change the body; grading keeps the measured preset
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+FAILURE_CASES = 4  # unsolved check inputs handed to the next generation as reproducible cases
 
 
 def atomic_write_json(path, value):
@@ -354,14 +358,20 @@ class Lab:
             self.goals[0] = f"{INHERITANCE_FACT}\n\n{self.goals[0]}"
             self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout,
                                                 backend=self.backend)
-        if self.backend in ("codex", "claude"):
+        if self.backend == "codex":
             self.model, self.effort = self.measurement["model"], self.measurement["reasoning"]
-            if args.model not in (None, self.model) or args.effort != self.effort:
-                raise ValueError(f"the {self.backend} subscription preset uses --model {self.model} --effort {self.effort}")
+            if args.model not in (None, self.model) or args.effort not in (None, self.effort):
+                raise ValueError(f"the codex subscription preset uses --model {self.model} --effort {self.effort}")
+        elif self.backend == "claude":
+            # Growth may use a stronger model; every child is graded with the fixed preset of the measurement.
+            self.model, self.effort = args.model or CLAUDE_GROWTH[0], args.effort or CLAUDE_GROWTH[1]
+            if not re.fullmatch(r"claude-[a-z0-9.-]{1,64}", self.model) or self.effort not in CLAUDE_EFFORTS:
+                raise ValueError(f"growth needs a full Claude model ID and one of the efforts {', '.join(CLAUDE_EFFORTS)}")
         else:
-            self.model, self.effort = args.model or "sonnet", args.effort
+            self.model, self.effort = args.model or "sonnet", args.effort or "low"
         # Claude: the host's own login; containers get only a socket to the official binary on the host.
-        self.login = ClaudeLogin(claude_binary(), self.model, self.effort) if self.backend == "claude" else None
+        self.login = (ClaudeLogin(claude_binary(), self.measurement["model"], self.measurement["reasoning"])
+                      if self.backend == "claude" else None)
         SUBSCRIPTION.reserve = getattr(args, "reserve", 10) / 100
         self.track_state = None
         self.level = None
@@ -555,7 +565,49 @@ class Lab:
     def save_track_state(self):
         atomic_write_json(self.track_path, self.track_state)
 
-    def note(self, level, score, source, plan):
+    def failed_cases(self, report):
+        """Unsolved trials of a saved report. Their inputs regenerate from the variant; the body's outputs are kept."""
+        root = self.archive_dir.parent / "measure" / report if report else None
+        cases = []
+        for trial in sorted(root.glob("*/trial-*")) if root and root.is_dir() else ():
+            try:
+                saved = json.loads((trial / "pair.json").read_text(encoding="utf-8"))
+                attempt = trial / saved["complete"] / "candidate"
+                outcome = json.loads((attempt / "outcome.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if not outcome.get("solved") and not outcome.get("skipped"):
+                cases.append({"task": trial.parent.name, "variant": saved["variant"], "note": failure_note(outcome),
+                              "outputs": (attempt / "single").relative_to(self.archive_dir.parent).as_posix()})
+        return cases[:FAILURE_CASES]
+
+    def failure_cases(self):
+        """The current champion's unsolved check inputs on this level, its own first, then its last children's."""
+        state, level = self.track_state or {}, self.level
+        cases = list((state.get("report") or {}).get("cases") or [])
+        last = state.get("last_generation")
+        if last and last["level"] == level.name and last["champion"] == self.champion["id"]:
+            cases += last.get("cases") or []
+        return cases[:FAILURE_CASES]
+
+    def write_failures(self, workspace):
+        """Reproducible cases for growth: inputs, the prompt, the result line and the body's output, no answers."""
+        levels = {level.name: level for level in self.track}
+        for number, case in enumerate(self.failure_cases(), 1):
+            target = workspace / "lab-failures" / f"{number}-{case['task']}"
+            target.mkdir(parents=True)
+            spec = levels[case["task"]].make(target, case["variant"])
+            outputs = self.archive_dir.parent / case["outputs"]
+            if outputs.is_dir():
+                (target / "body-output").mkdir()
+                for item in outputs.iterdir():
+                    if item.is_file() and not item.is_symlink():
+                        shutil.copyfile(item, target / "body-output" / item.name)
+            (target / "lab-failure.txt").write_text(
+                f"Prompt the fresh instance got, run in this directory:\n{spec['prompt']}\n\nResult: {case['note']}\n"
+                "body-output/ holds what it wrote, if anything. The expected result is not given.\n", encoding="utf-8")
+
+    def note(self, level, score, source, plan, cases=()):
         """Advance only when the champion passes the whole check: this level and every mastered one."""
         state, tasks, required = self.track_state, score["tasks"], self.required(plan)
         task = tasks[level.name]
@@ -567,6 +619,7 @@ class Lab:
             "planned": required[level.name], "seconds": task["seconds"], metric: task[metric],
             "regressions": regressions,
             "failures": [f"{name}: {note}" for name, stats in tasks.items() for note in stats["failures"]][:6],
+            "cases": list(cases),
         }
         mastered = meets(score, required)
         state["history"].append({"generation": self.generation, "champion": self.champion["id"], "level": level.name,
@@ -610,6 +663,11 @@ class Lab:
                 f"{name}: {solved} of {trials} solved" for name, (solved, trials) in report["regressions"].items()) + ".")
         if report["failures"]:
             lines.append("Unsolved: " + "; ".join(report["failures"]) + ".")
+        cases = self.failure_cases()
+        if cases:
+            lines.append(f"lab-failures/ in this workspace holds {len(cases)} of these unsolved inputs, one directory each: "
+                         "the inputs, the prompt the fresh instance got, its result line and what it wrote in "
+                         "body-output/. The expected results are not given.")
         lines.append("Leave behind a body that passes the next check with as little time and model budget as possible.")
         return "\n".join(lines)
 
@@ -633,7 +691,7 @@ class Lab:
                 self.publish()
                 _, score = measure_track(self, None, plan, f"check-{self.champion['id']}-{level.name}",
                                          self.required(plan))
-                self.note(level, score, "check", plan)
+                self.note(level, score, "check", plan, self.failed_cases(getattr(self, "last_report", None)))
                 continue
             self.generation += 1
             with tempfile.TemporaryDirectory() as temp:
@@ -645,10 +703,21 @@ class Lab:
         reason = ("track complete" if state["level"] >= len(self.track) else
                   f"no progress for {state['stall']} generations" if state["stall"] >= self.args.patience else
                   "generation limit of this run")
+        if not self.bred and self.examined(reason):
+            self.phase = f"{reason}; the exam of champion {self.champion['id']} is in track-report.json"
+            return  # nothing changed since the last stop: no second exam of the same body
         state["history"].append({"generation": self.generation, "event": "stopped", "reason": reason})
         self.save_track_state()
         if self.args.exam:
             self.final_exam(reason)
+
+    def examined(self, reason):
+        """Whether this lineage already stopped for REASON and examined the current champion."""
+        history, path = self.track_state["history"], self.archive_dir.parent / "track-report.json"
+        if not history or history[-1].get("event") != "stopped" or history[-1].get("reason") != reason or not path.exists():
+            return False
+        report = json.loads(path.read_text(encoding="utf-8"))
+        return report.get("champion_digest") == self.champion["digest"] and report.get("stopped") == reason
 
     def after_generation(self, level, result, plan):
         state = self.track_state
@@ -666,6 +735,7 @@ class Lab:
             "best": max((meta["score"]["tasks"][level.name]["solved"] for meta in tested), default=0),
             "failures": [f"{name}: {note}" for meta in tested
                          for name, stats in meta["score"]["tasks"].items() for note in stats["failures"]][:6],
+            "cases": [case for meta in tested for case in self.failed_cases(meta.get("report"))][:FAILURE_CASES],
         }
         state["history"].append({"generation": self.generation, "level": level.name, "bodies": len(tested),
                                  "event": "no winner" if tested else "no distinct body"})
@@ -746,6 +816,7 @@ class Lab:
         copy_genome(self.archive_dir / parent / "src", orgdir / "workspace" / "src")
         if self.track:
             self.level.make(orgdir / "workspace", f"growth-{self.generation}")
+            self.write_failures(orgdir / "workspace")
         else:
             seed_growth_goal(orgdir / "workspace", self.generation)
             if self.measurement.get("csv_holdout"):
@@ -905,7 +976,8 @@ class Lab:
             "blocked_until": self.blocked_until,
             "subscription": SUBSCRIPTION.utilization() if self.backend == "claude" else {},
             "settings": {"population": self.args.population, "provider": "codex" if self.backend == "codex" else "claude",
-                         "grader": self.backend, "model": self.model, "effort": self.effort, "trials": self.args.trials,
+                         "grader": f"{self.backend} {self.measurement['model']} ({self.measurement['reasoning']})",
+                         "model": self.model, "effort": self.effort, "trials": self.args.trials,
                          "levels": self.args.track if self.track else (self.levels or "all")},
             "track": self.track_state and {
                 "track": self.args.track, "level": self.track_state["level"], "levels": len(self.track),
@@ -1059,8 +1131,9 @@ def main():
     run.add_argument("--reserve", type=float, default=10,
                      help="Claude backend: percent of each subscription window kept for your own use; the lab waits "
                           "out a five-hour window and stops at the weekly one (default 10)")
-    run.add_argument("--model", help="growth model (legacy default: sonnet; presets: claude-haiku-5-5, gpt-6.1-terra)")
-    run.add_argument("--effort", default="low")
+    run.add_argument("--model", help="growth model (Claude default: claude-sonnet-5-5; Codex preset: gpt-6.1-terra; "
+                                     "legacy default: sonnet). Grading always uses the backend's fixed preset")
+    run.add_argument("--effort", help="growth effort (Claude default: medium; Codex preset and legacy default: low)")
     run.add_argument("--trials", type=int, help=f"trials per task (default 3); track: inputs of the current level "
                                                 f"(default {TRACK_TRIALS})")
     run.add_argument("--levels", default="", help="comma-separated curriculum levels to measure; default all")

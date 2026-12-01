@@ -267,6 +267,20 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(candidate["tasks"]["log-counts"]["skipped"], 1)
         self.assertTrue(measurement.meets(candidate, {"csv-totals": 2, "log-counts": 1, "sessions": 1}))
 
+    def test_failure_notes_name_the_wrong_keys_but_never_the_expected_values(self):
+        work = self.root / "work-notes"
+        work.mkdir()
+        (work / "summary.json").write_text(json.dumps({"by_tier": {"gold": 5, "basic": 2}, "units": {"A": 1}, "x": 0}))
+        (work / "broken.json").write_text("{")
+        expected = {"summary.json": {"by_tier": {"gold": 5, "basic": 3, "silver": 70}, "units": {"A": 1.0}},
+                    "broken.json": {}, "absent.json": {"k": 1}}
+        differences = measurement.output_differences(work, expected)
+        self.assertEqual(differences, {"summary.json": "by_tier.basic differs; by_tier.silver missing; units.A differs; x unexpected",
+                                       "broken.json": "not valid JSON", "absent.json": "missing"})
+        self.assertNotIn("70", differences["summary.json"])
+        note = measurement.failure_note({"ok": True, "wrong_outputs": ["summary.json"], "differences": differences})
+        self.assertTrue(note.startswith("summary.json: by_tier.basic differs"))
+
     def test_exhausted_subscription_stops_grading_without_a_retry(self):
         with patch.object(measurement, "run_trial", side_effect=CodexQuotaError("usage limit")) as trial:
             with self.assertRaisesRegex(CodexQuotaError, "usage limit"):

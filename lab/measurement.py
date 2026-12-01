@@ -227,6 +227,9 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
                 spec = expected.get("spec") or TASKS[task]
                 grade = observe_task(work, directory / turn[0], spec,
                                      run_tests=run_tests, inherited_files=files)
+                if grade.get("wrong_outputs") and isinstance(spec.get("expected"), dict):
+                    grade["differences"] = output_differences(work, {name: spec["expected"][name]
+                                                                     for name in grade["wrong_outputs"]})
             else:
                 grade = observe_turn(work, directory, turn, expected)
         outcome = {**grade, "ok": measured["ok"], "provider_error": measured["provider_error"],
@@ -242,6 +245,50 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
     return outcome
 
 
+def _same(actual, want):
+    """The grader's exactness: JSON equality with types preserved."""
+    return json.dumps(actual, sort_keys=True) == json.dumps(want, sort_keys=True)
+
+
+def _wrong_paths(actual, want, prefix="", depth=0):
+    """Key paths of ACTUAL that differ from WANT, two levels deep: names only, never values."""
+    if not (isinstance(actual, dict) and isinstance(want, dict)) or depth >= 2:
+        return [f"{prefix or 'the whole value'} differs"]
+    paths = []
+    for key in sorted(set(want) | set(actual), key=str):
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key not in actual:
+            paths.append(f"{path} missing")
+        elif key not in want:
+            paths.append(f"{path} unexpected")
+        elif not _same(actual[key], want[key]):
+            paths.extend(_wrong_paths(actual[key], want[key], path, depth + 1))
+    return paths or [f"{prefix or 'the whole value'} differs in types or number formats"]
+
+
+def output_differences(work, expected):
+    """For each wrong output file, where it differs from the expected result, without the expected values."""
+    details = {}
+    for relative, want in expected.items():
+        data = read_output(work, relative, 131072)
+        if data is None:
+            details[relative] = "missing"
+            continue
+        if isinstance(want, str):
+            if data.decode("utf-8", errors="replace").rstrip() != want.rstrip():
+                details[relative] = "text differs"
+            continue
+        try:
+            actual = json.loads(data)
+        except (ValueError, RecursionError):
+            details[relative] = "not valid JSON"
+            continue
+        if not _same(actual, want):
+            paths = _wrong_paths(actual, want)
+            details[relative] = "; ".join(paths[:6]) + (f"; {len(paths) - 6} more" if len(paths) > 6 else "")
+    return details
+
+
 def failure_note(outcome):
     """One factual line about an unsolved trial, for the next growth goal. Never contains expected outputs."""
     if outcome.get("timed_out"):
@@ -249,7 +296,9 @@ def failure_note(outcome):
     elif not outcome.get("ok"):
         note = "ended without a usable result"
     else:
-        parts = [f"wrong or missing {', '.join(outcome['wrong_outputs'])}"] if outcome.get("wrong_outputs") else []
+        differences = outcome.get("differences") or {}
+        parts = ([f"{name}: {detail}" for name, detail in differences.items()] if differences
+                 else [f"wrong or missing {', '.join(outcome['wrong_outputs'])}"] if outcome.get("wrong_outputs") else [])
         if outcome.get("unexpected_changes"):
             parts.append("also changed " + ", ".join(outcome["unexpected_changes"][:4]))
         note = "; ".join(parts) or "failed the check"
