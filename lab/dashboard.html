@@ -100,6 +100,9 @@
   .core { background: #e8590c; }
   .diff, .feed details pre { background: #0b0c0e; border-color: #26272b; color: #d4d4d8; }
   .feed .t { color: #5c5d63; }
+  .feed .cost { flex: none; width: 4.6rem; text-align: right; color: #8e8e95; font-variant-numeric: tabular-nums; }
+  .feed .cost.mid { color: #e0b15c; } .feed .cost.high { color: #ff8a4d; font-weight: 650; }
+  .feed .err { padding-left: 12.4rem; }
   .feed .sum { color: #c7c7cc; }
   .feed .running .tool::after { color: #6cb6ff; }
   .feed .err, .feed .turn.failed { color: #ff6b81; }
@@ -354,14 +357,23 @@ function renderMeter(c, u, most) {
       el("span", { style: `width:${most ? Math.max(2, 100 * (u.priced ? u.list_usd : u.total) / most) : 0}%` })));
 }
 
+function costCell(model) {
+  if (!model || model.shared) return el("span", { class: "cost", title: "same model reply as the call above" }, model ? "·" : "");
+  const usd = model.usd;
+  const level = usd === null || usd === undefined ? "" : usd >= 0.003 ? " high" : usd >= 0.001 ? " mid" : "";
+  return el("span", { class: "cost" + level, title: `model call: ${compact(model.input)} input (${compact(model.cached)} cached), ` +
+    `${compact(model.output)} output` }, usd === null || usd === undefined ? "–" : "$" + usd.toFixed(4));
+}
+
 function renderFeed(c, data) {
   const rows = [];
   for (const item of data.items) {
     if (item.kind === "call") {
-      rows.push(el("div", { class: "row " + item.status }, el("span", { class: "t" }, clock(item.at)),
+      rows.push(el("div", { class: "row " + item.status }, costCell(item.model), el("span", { class: "t" }, clock(item.at)),
         el("span", { class: "tool" }, item.tool + (item.op ? ":" + item.op : "")), el("span", { class: "sum" }, item.summary)));
       if (item.error) rows.push(el("div", { class: "err" }, item.error));
-    } else if (item.kind === "say") rows.push(el("div", { class: "say" }, item.text));
+    } else if (item.kind === "say") rows.push(el("div", { class: "say" },
+      item.model && item.model.usd !== null && item.model.usd !== undefined ? `[$${item.model.usd.toFixed(4)}] ` : "", item.text));
     else if (item.kind === "goal") rows.push(el("details", {}, el("summary", {}, `${clock(item.at)} goal from the lab`), el("pre", {}, item.text)));
     else if (item.kind === "turn") rows.push(el("div", { class: "turn " + item.status }, `${clock(item.at)} turn ${item.status}` + (item.error ? ": " + item.error : "")));
     else if (item.kind === "note") rows.push(el("div", { class: "turn" }, `${clock(item.at)} ${item.text}`));

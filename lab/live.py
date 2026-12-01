@@ -113,9 +113,18 @@ def usage_totals(workspace):
 
 def feed(workspace):
     """What an organism did, as display items: tool calls (started and finished merged), replies, turn ends."""
-    items, calls, typing = [], {}, []
+    items, calls, typing, decided = [], {}, [], None
     for event in _journal_events(Path(workspace) / ".infinity" / "journal.jsonl"):
         kind, at = event.get("event"), event.get("timestamp")
+        if kind == "model.usage":  # logged when a model reply ends, before the tool calls that reply asked for
+            usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+            billing = usage.get("opencode") if isinstance(usage.get("opencode"), dict) else {}
+            details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+            price = billing.get("list_cost") if billing else usage.get("cost")
+            decided = {"usd": price if type(price) in (int, float) else None,
+                       "input": _number(usage.get("prompt_tokens")), "cached": _number(details.get("cached_tokens")),
+                       "output": _number(usage.get("completion_tokens"))}
+            continue
         if kind == "assistant.delta":
             typing.append(event.get("text") or "")
             continue
@@ -123,6 +132,8 @@ def feed(workspace):
             typing.clear()
             item = {"kind": "call", "at": at, "tool": event.get("command") or "?", "op": event.get("op") or "",
                     "summary": _short(event.get("summary") or event.get("arguments") or "", 240), "status": "running"}
+            # The model call that chose this tool call; further calls from the same reply share it.
+            item["model"], decided = decided or {"shared": True}, None
             calls[event.get("call_id")] = item
             items.append(item)
         elif kind == "command.finished":
@@ -134,7 +145,8 @@ def feed(workspace):
                     item["error"] = _short(event.get("result"), 300)
         elif kind == "assistant.completed":
             typing.clear()
-            items.append({"kind": "say", "at": at, "text": _short(event.get("text"), 4000)})
+            items.append({"kind": "say", "at": at, "text": _short(event.get("text"), 4000), "model": decided})
+            decided = None
         elif kind == "prompt.accepted":
             items.append({"kind": "goal", "at": at, "text": _short(event.get("text"), 6000)})
         elif kind == "task.status" and event.get("status") not in (None, "running"):
