@@ -338,3 +338,18 @@ On 1 December 2026, four candidate levels were added to the `data` track, each w
 | | plus scrap from the newest layers | 12/12 | 42–44 s | no |
 
 What it shows: Haiku at low effort writes correct programs from exact rules almost every time. Extra rules mostly add time, and the 60 s limit, not wrong results, is where the champion now fails. A body that brings a reusable solver should both pass more often and finish faster. The two levels that never failed were removed rather than made longer. Calibration used 60 grading trials, about $0.30 at API prices, and moved the five-hour window by a few percent.
+
+### Sonnet growth run from g11-b (in progress)
+
+At 05:20 on 1 December 2026 (commit `b1665c4`), `python3 lab/lab.py --state-dir .lab/haiku run --track data --from-genome g11-b --generations 20` started a new lineage on the thirteen-level track, detached, logging to `.lab/haiku.log`. At the start the five-hour window stood at 43% and the weekly one at 88%. With `--reserve 10`, the run stops at 90% of the week, so it may end long before the exam; it resumes with the same command without `--from-genome`.
+
+| Generation | Champion | Level | Result | Event |
+|---:|---|---|---:|---|
+| 11 | g11-b | `log-counts`, `csv-totals` | 5/5 each | mastered on check |
+| 11 | g11-b | `csv-dirty` | 0/1 | `totals.south` differed; growth |
+| 12 | g12-a | `csv-dirty` | 5/5 | promoted; both challengers passed, g12-a was cheaper |
+| 12 | g12-a | `join-orders` | 5/5 | mastered on check |
+
+The first Sonnet growth phase ran cleanly: growth used `claude-sonnet-5-5` at medium effort and grading `claude-haiku-5-5` at low effort. Both organisms finished the goal in one turn of eight or nine tool calls, about 30 s and $0.08 each at API prices (Haiku growth had cost $0.005), with no deaths. Each wrote `src/extensions/csv-totals-dirty.lisp`, a dedicated solver for the failed level built from the reproducible case in `lab-failures/`, and a line in `notes.md`. g12-a's children solved `csv-dirty` in a median 5.7 s for $0.0006.
+
+The champion that had mastered the track an hour earlier failed an old level on its first fresh input. One unsolved trial in a five-input check is enough, so the earlier levels also still separate bodies sometimes. g12-a is not yet in `lab/genomes/`: the exporter refuses while the lab runs. Export it, and any later champion, after the run with `python3 lab/lab.py --state-dir .lab/haiku archive g12-a`. Then record the rest of the generation table, the exam, and whether the Sonnet solvers help on levels they were not written for.
