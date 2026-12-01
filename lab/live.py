@@ -40,7 +40,7 @@ def _journal_events(path):
             data = handle.read()
     except OSError:
         return []
-    lines = data.split(b"\n")
+    lines = data.split(b"\n")[:-1]  # LF commits an event, including while the journal is being written
     if size > JOURNAL_TAIL:
         lines = lines[1:]  # the first line is cut
     events = []
@@ -85,9 +85,12 @@ def usage_totals(workspace):
             if b'"model.usage"' not in line:
                 continue
             try:
-                usage = json.loads(line).get("usage")
+                event = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(event, dict) or event.get("event") != "model.usage":
+                continue
+            usage = event.get("usage")
             if not isinstance(usage, dict):
                 continue
             details = usage.get("prompt_tokens_details") or {}
@@ -113,50 +116,63 @@ def usage_totals(workspace):
 
 def feed(workspace):
     """What an organism did, as display items: tool calls (started and finished merged), replies, turn ends."""
-    items, calls, typing, decided = [], {}, [], None
+    items, calls, typing, decided = [], {}, {}, {}
     for event in _journal_events(Path(workspace) / ".infinity" / "journal.jsonl"):
-        kind, at = event.get("event"), event.get("timestamp")
-        if kind == "model.usage":  # logged when a model reply ends, before the tool calls that reply asked for
-            usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        kind, at, status = event.get("event"), event.get("timestamp"), event.get("status")
+        scope = (event.get("session_id"), event.get("turn_id"), event.get("task_id") or "foreground")
+        if kind == "model.usage":
+            usage = event.get("usage")
+            if not isinstance(usage, dict):
+                continue
             billing = usage.get("opencode") if isinstance(usage.get("opencode"), dict) else {}
             details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
             price = billing.get("list_cost") if billing else usage.get("cost")
-            decided = {"usd": price if type(price) in (int, float) else None,
-                       "input": _number(usage.get("prompt_tokens")), "cached": _number(details.get("cached_tokens")),
-                       "output": _number(usage.get("completion_tokens"))}
-            continue
-        if kind == "assistant.delta":
-            typing.append(event.get("text") or "")
-            continue
-        if kind == "command.started":
-            typing.clear()
+            decided[scope] = {"usd": price if type(price) in (int, float) else None,
+                              "input": _number(usage.get("prompt_tokens")), "cached": _number(details.get("cached_tokens")),
+                              "output": _number(usage.get("completion_tokens"))}
+        elif kind == "assistant.delta":
+            typing.setdefault(scope, []).append(event.get("text") or "")
+        elif kind == "assistant.reset":
+            typing.pop(scope, None)
+        elif kind == "command.started":
+            typing.pop(scope, None)
+            model = decided.get(scope)
             item = {"kind": "call", "at": at, "tool": event.get("command") or "?", "op": event.get("op") or "",
-                    "summary": _short(event.get("summary") or event.get("arguments") or "", 240), "status": "running"}
-            # The model call that chose this tool call; further calls from the same reply share it.
-            item["model"], decided = decided or {"shared": True}, None
-            calls[event.get("call_id")] = item
+                    "summary": _short(event.get("summary") or event.get("arguments") or "", 240), "status": "running",
+                    "model": model}
+            if model:
+                decided[scope] = {"shared": True}
+            calls[scope, event.get("call_id")] = item
             items.append(item)
         elif kind == "command.finished":
-            item = calls.get(event.get("call_id"))
+            item = calls.pop((scope, event.get("call_id")), None)
             if item is not None:
-                item["status"] = event.get("status") or "ok"
+                item["status"] = status or "ok"
                 item["ms"] = event.get("elapsed_ms")
                 if item["status"] != "ok":
                     item["error"] = _short(event.get("result"), 300)
-        elif kind == "assistant.completed":
-            typing.clear()
-            items.append({"kind": "say", "at": at, "text": _short(event.get("text"), 4000), "model": decided})
-            decided = None
+        elif kind == "assistant.completed" or (kind == "task.status" and status not in (None, "running")):
+            model = None
+            if kind == "assistant.completed" or status in ("completed", "failed", "cancelled"):
+                typing.pop(scope, None)
+                pending = decided.pop(scope, None)
+                if pending and not pending.get("shared"):
+                    model = pending
+            if kind == "assistant.completed":
+                items.append({"kind": "say", "at": at, "text": _short(event.get("text"), 4000), "model": model})
+            else:
+                items.append({"kind": "turn", "at": at, "status": status,
+                              "error": _short(event.get("error"), 300), "model": model})
         elif kind == "prompt.accepted":
             items.append({"kind": "goal", "at": at, "text": _short(event.get("text"), 6000)})
-        elif kind == "task.status" and event.get("status") not in (None, "running"):
-            items.append({"kind": "turn", "at": at, "status": event.get("status"),
-                          "error": _short(event.get("error"), 300)})
         elif kind == "watcher.observation":
             items.append({"kind": "note", "at": at, "text": _short(event.get("text"), 300)})
         elif kind in ("session.opened", "process.revived", "bootstrap.restored"):
+            typing.clear()
+            decided.clear()
             items.append({"kind": "note", "at": at, "text": kind})
-    return {"items": items[-FEED_ITEMS:], "typing": _short("".join(typing), 3000), "usage": usage_totals(workspace)}
+    return {"items": items[-FEED_ITEMS:], "typing": _short("".join(next(reversed(typing.values()), [])), 3000),
+            "usage": usage_totals(workspace)}
 
 
 def _text_files(root):

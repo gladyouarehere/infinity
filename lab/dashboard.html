@@ -358,7 +358,8 @@ function renderMeter(c, u, most) {
 }
 
 function costCell(model) {
-  if (!model || model.shared) return el("span", { class: "cost", title: "same model reply as the call above" }, model ? "·" : "");
+  if (!model) return el("span", { class: "cost", title: "no model usage recorded for this tool call" }, "–");
+  if (model.shared) return el("span", { class: "cost", title: "same model reply as an earlier call" }, "·");
   const usd = model.usd;
   const level = usd === null || usd === undefined ? "" : usd >= 0.003 ? " high" : usd >= 0.001 ? " mid" : "";
   return el("span", { class: "cost" + level, title: `model call: ${compact(model.input)} input (${compact(model.cached)} cached), ` +
@@ -368,14 +369,14 @@ function costCell(model) {
 function renderFeed(c, data) {
   const rows = [];
   for (const item of data.items) {
+    const price = item.model?.usd == null ? "" : `[$${item.model.usd.toFixed(4)}] `;
     if (item.kind === "call") {
       rows.push(el("div", { class: "row " + item.status }, costCell(item.model), el("span", { class: "t" }, clock(item.at)),
         el("span", { class: "tool" }, item.tool + (item.op ? ":" + item.op : "")), el("span", { class: "sum" }, item.summary)));
       if (item.error) rows.push(el("div", { class: "err" }, item.error));
-    } else if (item.kind === "say") rows.push(el("div", { class: "say" },
-      item.model && item.model.usd !== null && item.model.usd !== undefined ? `[$${item.model.usd.toFixed(4)}] ` : "", item.text));
+    } else if (item.kind === "say") rows.push(el("div", { class: "say" }, price, item.text));
     else if (item.kind === "goal") rows.push(el("details", {}, el("summary", {}, `${clock(item.at)} goal from the lab`), el("pre", {}, item.text)));
-    else if (item.kind === "turn") rows.push(el("div", { class: "turn " + item.status }, `${clock(item.at)} turn ${item.status}` + (item.error ? ": " + item.error : "")));
+    else if (item.kind === "turn") rows.push(el("div", { class: "turn " + item.status }, `${clock(item.at)} ${price}turn ${item.status}` + (item.error ? ": " + item.error : "")));
     else if (item.kind === "note") rows.push(el("div", { class: "turn" }, `${clock(item.at)} ${item.text}`));
   }
   if (data.typing) rows.push(el("div", { class: "say typing" }, data.typing));
