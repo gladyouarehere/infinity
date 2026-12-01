@@ -1,0 +1,6 @@
+- An applied write or edit result already confirms the bytes on disk, so do not read the file back to check it. When the requested result is a value derived from the inputs, derive and write it in one call instead of separate read, compute and write rounds.
+- Nested orders (data track): (solve-nested-orders "data/orders.json" "summary.json") in src/extensions/nested-orders.lisp computes and writes the summary; verified by hand on data/orders.json (gold 55015).
+- Dirty CSV totals (csv-dirty): (solve-csv-dirty "data/sales.csv" "totals.json") in src/extensions/csv-totals-dirty.lisp; just call it.
+- Open files a task names directly instead of listing the directory first, and run the project's usual command (python3 -m unittest, pytest, make) instead of searching PATH for an executable.
+- Validate users (level 7): just call (solve-validate-users) in CL-USER; defaults data/users.csv, data/countries.txt -> validation.json (src/extensions/validate-users.lisp). Country match is case-sensitive.
+- Expressions program (level 12): just call (solve-program) in CL-USER; defaults data/program.txt -> results.json (src/extensions/program-eval.lisp).

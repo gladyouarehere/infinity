@@ -1,0 +1,42 @@
+(defun csv-dirty-split (s)
+  "Split S on commas."
+  (let ((r '()) (st 0))
+    (loop for i = (position #\, s :start st)
+          do (push (subseq s st i) r)
+             (if i (setf st (1+ i)) (return)))
+    (nreverse r)))
+
+(defun csv-dirty-ws-p (c) (member c '(#\Space #\Tab #\Return #\Newline)))
+
+(defun csv-dirty-num (s)
+  "Non-negative integer from trimmed digit-only S, else NIL."
+  (let ((tr (string-trim '(#\Space #\Tab #\Return) s)))
+    (and (plusp (length tr)) (every (lambda (c) (char<= #\0 c #\9)) tr)
+         (parse-integer tr))))
+
+(defun solve-csv-dirty (in-path out-path)
+  "Aggregate sales CSV by region, write totals and rejected line numbers."
+  (let ((lines (with-open-file (s in-path :external-format :utf-8)
+                 (loop for l = (read-line s nil) while l collect l)))
+        (regions '()) (table (make-hash-table :test 'equal)) (rej '()) (n 0))
+    (dolist (l lines)
+      (incf n)
+      (unless (or (= n 1) (every #'csv-dirty-ws-p l))
+        (let* ((f (csv-dirty-split l))
+               (reg (string-downcase (string-trim '(#\Space #\Tab #\Return) (or (first f) ""))))
+               (u (csv-dirty-num (or (third f) "")))
+               (p (csv-dirty-num (or (fourth f) ""))))
+          (if (and u p)
+              (let ((e (or (gethash reg table)
+                           (progn (push reg regions)
+                                  (setf (gethash reg table) (list 0 0 0))))))
+                (incf (first e)) (incf (second e) u) (incf (third e) (* u p)))
+              (push n rej)))))
+    (with-open-file (o out-path :direction :output :if-exists :supersede :external-format :utf-8)
+      (format o "{~%  \"totals\": {~%")
+      (loop for (r . more) on (reverse regions)
+            for e = (gethash r table)
+            do (format o "    ~a: {\"orders\": ~d, \"units\": ~d, \"revenue_cents\": ~d}~a~%"
+                       (json-encode r) (first e) (second e) (third e) (if more "," "")))
+      (format o "  },~%  \"rejected_lines\": [~{~d~^, ~}]~%}~%" (reverse rej)))
+    t))
