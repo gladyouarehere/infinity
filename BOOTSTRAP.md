@@ -359,3 +359,13 @@ At 05:20 on 1 December 2026 (commit `b1665c4`), `python3 lab/lab.py --state-dir 
 Every Sonnet growth phase ran cleanly: both organisms finished in one turn of eight or nine tool calls, about 30 s and $0.08 each at API prices (Haiku growth had cost $0.005), with no deaths. Each promotion added one dedicated solver under `src/extensions/` for exactly the level that failed (`csv-totals-dirty.lisp`, `validate-users.lisp`, `program-eval.lisp`) and a line in `notes.md` telling the next child to call it. Nothing in the core changed. g12-a's children solved `csv-dirty` in a median 5.7 s for $0.0006. The champion that had mastered the track an hour earlier failed old levels on fresh inputs (`csv-dirty`, `validate-users`), so a five-input check still separates bodies sometimes.
 
 This is the pattern the [hidden comparison](EVOLUTION-LAB.md#tracks-autonomous-runs) now addresses: a per-level solver passes the check the goal announces but says nothing about whether the body itself got better. g12-a, g13-a and g14-b are in [`lab/genomes/`](lab/genomes/).
+
+### Codex run with the hidden comparison (stopped)
+
+At 05:47 on 1 December 2026 (commit `4e50168`), `python3 lab/lab.py --state-dir .lab/codex run --backend codex --track data --from-genome g14-b --generations 20` started from the Claude lineage's champion. Growth used `gpt-6-luna` at max effort, grading `gpt-6.2-sol` at high effort, both through the Codex CLI; the hidden comparison was on. The Codex windows stood at 24% (five hours) and 43% (week).
+
+- g14-b passed `log-counts` 5/5, so generation 15 contested that level. Neither organism changed its body; both were duplicates of g14-b, the champion was kept, and no grading was spent.
+- Luna did not grow. g15-b solved the workspace's example task in three calls and stopped. g15-a sent the body's `file` tool arguments with trailing text such as `{"op":"read",...}[[/file]]`, an imitation of the body's `[[delegate]]...[[/delegate]]` text convention. The body rejected each call ("JSON at character 35: trailing data"); g15-a repeated it seven times, then wrote the answer into its reply and claimed the session was read-only. Sonnet had understood the same kind of goal and changed the body.
+- Under Sol at high effort, g14-b then failed the `csv-totals` check, so the next generation would have been a real growth generation.
+
+The run was stopped there to change the growth model. The lineage state is intact. Resume it without `--from-genome`; the growth model is not part of the measurement: `python3 lab/lab.py --state-dir .lab/codex run --backend codex --track data --model gpt-6.2-sol --effort high --generations 20`, or with the default Luna.
