@@ -181,6 +181,40 @@ class ArtifactTests(unittest.TestCase):
         self.assertNotIn("usd", outcome)
 
 
+    def test_claude_candidate_mounts_only_the_shim_and_relay_socket_with_no_login(self):
+        staged = self.root / "staged"
+        staged.mkdir()
+        driver = self.root / "driver.lisp"
+        driver.touch()
+        relay = SimpleNamespace(expired=False, quota=None)
+        login = SimpleNamespace(token=lambda seconds: self.assertGreater(seconds, 8) or "access-token")
+
+        @contextlib.contextmanager
+        def claude_socket(directory, model, effort, timeout, *, login, limits):
+            self.assertEqual((model, effort, timeout), ("claude-haiku-5-5", "low", 8 + 3 * sandbox.DOCKER_TIMEOUT))
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(directory / "relay.sock"))
+                yield relay
+
+        relay.disarm, relay.metrics = lambda: None, lambda: (0.0031, False)
+        with patch.object(sandbox, "claude_socket", claude_socket), \
+             patch.object(sandbox, "_relay", side_effect=AssertionError("OpenRouter fallback")), \
+             patch.object(sandbox, "_container", return_value=contextlib.nullcontext("container")) as container, \
+             patch.object(sandbox, "_docker", return_value=0) as docker, \
+             patch.object(sandbox, "_export", return_value=True):
+            outcome = sandbox.run_candidate(staged, self.output, driver, provider="claude", model="claude-haiku-5-5",
+                                            effort="low", memory="256m", cpus=1, timeout=8, login=login)
+        mounts = container.call_args.args[2]
+        self.assertTrue(any(mount.endswith("/relay.sock,dst=/claude-relay.sock,readonly") for mount in mounts))
+        self.assertTrue(any(mount.endswith("/claude,dst=/usr/local/bin/claude,readonly") for mount in mounts))
+        self.assertFalse(any(".credentials" in mount or "/grade-router.sock" in mount for mount in mounts))
+        env = docker.call_args.args
+        self.assertIn("INFINITY_PROVIDER=claude", env)
+        self.assertIn("INFINITY_CLAUDE_RELAY_SOCKET=/claude-relay.sock", env)
+        self.assertFalse(any("TOKEN" in arg or "access-token" in arg or "OPENROUTER" in arg for arg in env))
+        self.assertEqual((outcome["ok"], outcome["usd"], outcome["provider_error"]), (True, 0.0031, False))
+
+
 @unittest.skipUnless(os.environ.get("INFINITY_DOCKER_SMOKE") == "1", "requires the lab Docker image")
 class DockerSmokeTests(unittest.TestCase):
     def setUp(self):

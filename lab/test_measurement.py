@@ -1,6 +1,7 @@
 from collections import Counter
 import csv
 import json
+import time
 from pathlib import Path
 import shutil
 import threading
@@ -214,7 +215,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("retry-", calls[2][2].as_posix())
         self.assertEqual(candidate["solved"], 1)
 
-    def required_run(self, outcomes, cases):
+    def required_run(self, outcomes, cases, parallel=1, delays=None):
         """Grade the candidate alone; OUTCOMES maps (task, trial) to whether that trial is solved."""
         from tracks import track_spec, track_stages
         stages, ran = track_stages("data"), []
@@ -222,14 +223,30 @@ class MeasurementTests(unittest.TestCase):
         def run_trial(genome, files, fixture, directory, turn, expected, **settings):
             task, trial = directory.parent.parent.name, int(directory.parent.name.removeprefix("trial-")) - 1
             ran.append((task, trial))
+            time.sleep((delays or {}).get((task, trial), 0))
             return {"ok": True, "solved": outcomes[task, trial], "seconds": 1, "total_tokens": 10}
 
         with patch.object(measurement, "run_trial", side_effect=run_trial):
             _, candidate = measurement.compare_genomes(
-                None, self.genomes[1], self.root / f"report-{len(cases)}",
+                None, self.genomes[1], self.root / f"report-{len(cases)}-{len(list(self.root.glob('report-*')))}",
                 cases=[(task, count, stages[task]) for task, count in cases], spec=track_spec("data", 3, backend="codex"),
-                memory="256m", cpus=1, required={cases[0][0]: cases[0][1], **{t: 1 for t, _ in cases[1:]}})
+                memory="256m", cpus=1, required={cases[0][0]: cases[0][1], **{t: 1 for t, _ in cases[1:]}},
+                parallel=parallel)
         return ran, candidate
+
+    def test_parallel_checks_probe_the_first_input_alone_and_spares_wait_for_their_first(self):
+        cases = [["csv-totals", 5], ["log-counts", 2], ["sessions", 2]]
+        failing = {**{("csv-totals", n): False for n in range(5)}, **{(t, n): True for t in ("log-counts", "sessions")
+                                                                     for n in range(2)}}
+        ran, candidate = self.required_run(failing, cases, parallel=4)
+        self.assertEqual(ran, [("csv-totals", 0)])  # nothing else starts once the first input failed
+        self.assertFalse(measurement.meets(candidate, {"csv-totals": 5, "log-counts": 1, "sessions": 1}))
+        passing = {key: True for key in failing}
+        ran, candidate = self.required_run(passing, cases, parallel=4, delays={("log-counts", 0): 0.3})
+        self.assertNotIn(("log-counts", 1), ran)  # an idle worker does not run the spare of a slow, passing first
+        self.assertNotIn(("sessions", 1), ran)
+        self.assertEqual(sorted(ran), sorted([("csv-totals", n) for n in range(5)] + [("log-counts", 0), ("sessions", 0)]))
+        self.assertTrue(measurement.meets(candidate, {"csv-totals": 5, "log-counts": 1, "sessions": 1}))
 
     def test_required_grading_stops_once_the_body_cannot_pass(self):
         cases = [["csv-totals", 3], ["log-counts", 2]]

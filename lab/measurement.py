@@ -41,9 +41,15 @@ PAIR_RETRIES = 3  # provider outages are usually brief; a lasting one still paus
 RETRY_SECONDS = 60
 CODEX_MODEL = "gpt-6.1-terra"
 CODEX_REASONING = "low"
+CLAUDE_MODEL = "claude-haiku-5-5"
+CLAUDE_REASONING = "low"
 
 
 def grading_settings(backend):
+    if backend == "claude":
+        # The Claude subscription through the official Claude Code binary; cost is its API-price equivalent.
+        return {"provider": "claude", "model": CLAUDE_MODEL, "reasoning": CLAUDE_REASONING,
+                "efficiency_metric": "usd"}
     if backend == "codex":
         return {"provider": "codex", "model": CODEX_MODEL, "reasoning": CODEX_REASONING,
                 "efficiency_metric": "total_tokens"}
@@ -196,7 +202,7 @@ def valid_metric(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
 
-def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory, cpus, spec):
+def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory, cpus, spec, login=None):
     directory.mkdir(parents=True, exist_ok=True)
     run_tests = partial(sandbox.run_check, memory=memory, cpus=cpus)
     with TemporaryDirectory(prefix="infinity-measure-") as temporary:
@@ -206,7 +212,8 @@ def run_trial(genome, files, fixture, directory, turn, expected, *, key, memory,
         shutil.copytree(genome / "src", staged / "src", symlinks=True)
         measured = sandbox.run_candidate(staged, work, EVALUATION / "bench-agent.lisp", key=key,
                                          provider=spec["provider"], model=spec["model"], pin=spec.get("pin"),
-                                         effort=spec["reasoning"], memory=memory, cpus=cpus, timeout=spec["timeout"])
+                                         effort=spec["reasoning"], memory=memory, cpus=cpus, timeout=spec["timeout"],
+                                         login=login)
         timed_out = measured.get("timed_out", False)
         metric = spec.get("efficiency_metric", "usd")
         usage = measured.get(metric)
@@ -274,7 +281,8 @@ def meets(summary, required):
 
 
 def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None = None, cases, spec: dict, memory: str,
-                    cpus: float, variants=None, resume=False, parallel=1, required=None) -> tuple[dict | None, dict]:
+                    cpus: float, variants=None, resume=False, parallel=1, required=None,
+                    login=None) -> tuple[dict | None, dict]:
     """Return (champion score, challenger score), or reject the match as incomparable.
 
     CASES are (task, trials, stage) with stage(work, variant) -> (turn, expected). With INCUMBENT None only the
@@ -293,7 +301,7 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
         agent["routing"] = {"only": [spec["pin"]], "allow_fallbacks": False}
     config = build_agent_config({"orchestrator": agent}, max_usd=spec.get("max_usd", 0.0))
     config["trace_tool_arguments"] = True
-    run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus, spec=spec)
+    run_trial_with_limits = partial(run_trial, key=key, memory=memory, cpus=cpus, spec=spec, login=login)
     if variants is None:
         variants = [secrets.randbits(64) for _ in range(max(count for _, count, _ in cases))]
     settings = {**spec, "memory": memory, "cpus": cpus, "variants": list(variants),
@@ -309,7 +317,8 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
     else:
         atomic_write_json(settings_path, settings)
     counts = {task: count for task, count, _ in cases}
-    tally_lock, solved, failed = threading.Lock(), Counter(), Counter()
+    tally_lock = threading.Condition()
+    solved, failed, finished = Counter(), Counter(), Counter()
     hopeless = threading.Event()
 
     def tally(task, outcome):
@@ -325,7 +334,21 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
         with tally_lock:
             return hopeless.is_set() or solved[task] >= required.get(task, counts[task] + 1)
 
+    def spare(task, trial):
+        return trial > 0 and required.get(task, counts[task]) < counts[task]
+
+    def done(task):
+        with tally_lock:
+            finished[task] += 1
+            tally_lock.notify_all()
+
     def run_pair(index, task, trial, stage):
+        try:
+            attempt_pair(index, task, trial, stage)
+        finally:
+            done(task)
+
+    def attempt_pair(index, task, trial, stage):
         directory = output / task / f"trial-{trial + 1:02d}"
         order = tuple(genomes) if index % 2 == 0 else tuple(reversed(genomes))
         plan = {"order": list(order), "variant": variants[trial]}
@@ -344,6 +367,9 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
                     tally(task, results["candidate"][task][trial])
                 return
             attempt = directory / f"retry-{time.time_ns()}"
+        if required and spare(task, trial):
+            with tally_lock:  # a spare input runs only once the earlier ones of its task have failed
+                tally_lock.wait_for(lambda: finished[task] >= trial or hopeless.is_set())
         if required and decided(task):
             results["candidate"][task][trial] = {"solved": False, "skipped": True}
             return
@@ -370,11 +396,16 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
         if required:
             tally(task, results["candidate"][task][trial])
 
-    # Spare trials of a task that needs fewer solves than it has trials wait until every first trial is queued.
+    # Spare trials of a task that needs fewer solves than it has trials queue last and wait for their task's
+    # earlier trials. With required solves, the first input of the first task runs alone: when every input of that
+    # task must pass, its failure decides the check before anything else starts.
     jobs = sorted(((task, trial, stage) for task, count, stage in cases for trial in range(count)),
-                  key=lambda job: job[1] > 0 and required.get(job[0], counts[job[0]]) < counts[job[0]])
+                  key=lambda job: spare(job[0], job[1]))
+    if required and jobs and required.get(jobs[0][0]) == counts[jobs[0][0]]:
+        run_pair(0, *jobs[0])
+        jobs = jobs[1:]
     pool = ThreadPoolExecutor(max_workers=parallel)
-    futures = [pool.submit(run_pair, index, *job) for index, job in enumerate(jobs)]
+    futures = [pool.submit(run_pair, index + 1 if required else index, *job) for index, job in enumerate(jobs)]
     try:
         for future in futures:
             future.result()

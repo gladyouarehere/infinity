@@ -18,8 +18,10 @@ import time
 import uuid
 
 if __package__:
+    from .claude_relay import GRADING_LIMITS, SUBSCRIPTION, ClaudeQuotaError, ClaudeRelayError, claude_socket
     from .codex_relay import CodexQuotaError, CodexRelayError, codex_socket
 else:
+    from claude_relay import GRADING_LIMITS, SUBSCRIPTION, ClaudeQuotaError, ClaudeRelayError, claude_socket
     from codex_relay import CodexQuotaError, CodexRelayError, codex_socket
 
 IMAGE = "infinity-organism"
@@ -528,12 +530,12 @@ _QUIET = ["/bin/sh", "-c", 'exec "$@" </dev/null >/dev/null 2>&1', "grade"]
 
 def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memory: str, cpus: float, timeout: int,
                   provider: str = "openrouter", key: str | None = None, pin: str | None = None,
-                  effort: str | None = None) -> dict:
+                  effort: str | None = None, login=None) -> dict:
     """Run the untrusted source, keeping provider credentials and accounting on the host."""
     if provider == "openrouter":
         if not key or not key.isascii() or not key.isprintable() or " " in key or not model or not _slug(pin):
             raise SandboxError("grading needs an OpenRouter key, model and provider pin")
-    elif provider != "codex" or not model or not effort:
+    elif provider not in ("codex", "claude") or not model or not effort or (provider == "claude" and login is None):
         raise SandboxError("grading needs a supported provider, model and reasoning effort")
     if os.path.lexists(output):
         raise SandboxError("grading artifact destination already exists")
@@ -557,6 +559,21 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memor
                                  "--env", f"INFINITY_CODEX_RELAY_SOCKET={socket_target}",
                                  "--env", "PATH=/usr/local/bin:/usr/bin:/bin"]
                 provider_relay = codex_socket(path, model, effort, relay_timeout)
+            elif provider == "claude":
+                # Only the client shim and its socket are visible; the login stays with the host's Claude Code.
+                shim = path / "claude"
+                shutil.copyfile(Path(__file__).with_name("claude_relay.py"), shim)
+                shim.chmod(0o555)
+                shim_mount = _bind(shim, "/usr/local/bin/claude")
+                socket_target, metric = "/claude-relay.sock", "usd"
+                provider_env += ["--env", f"INFINITY_CLAUDE_MODEL={model}",
+                                 "--env", f"INFINITY_CLAUDE_RELAY_SOCKET={socket_target}",
+                                 "--env", "PATH=/usr/local/bin:/usr/bin:/bin"]
+                spent = SUBSCRIPTION.limit()
+                if spent:
+                    raise spent
+                login.token(relay_timeout + 60)  # renew before the trial's clock starts, never during it
+                provider_relay = claude_socket(path, model, effort, relay_timeout, login=login, limits=GRADING_LIMITS)
             else:
                 socket_target, metric = RELAY_SOCKET, "usd"
                 provider_env += ["--env", "OPENROUTER_API_KEY=grading-relay", "--env", f"OPENROUTER_MODEL={model}",
@@ -585,10 +602,14 @@ def run_candidate(staged: Path, output: Path, driver: Path, *, model: str, memor
                     timed_out = code is None or relay.expired
                     if provider == "codex" and relay.quota:
                         raise CodexQuotaError(relay.quota)
-    except CodexQuotaError:
+                    if provider == "claude" and relay.quota:
+                        raise relay.quota
+    except (CodexQuotaError, ClaudeQuotaError):
         raise
     except CodexRelayError as exc:
         raise SandboxError(f"cannot start Codex grading relay: {exc}") from exc
+    except ClaudeRelayError as exc:
+        raise SandboxError(f"cannot start Claude grading relay: {exc}") from exc
     except OSError as exc:
         raise SandboxError("cannot prepare grading sandbox") from exc
     return {"ok": ok, "seconds": seconds, metric: usage, "provider_error": provider_error, "timed_out": timed_out}

@@ -112,6 +112,7 @@ function render() {
     `updated ${new Date(state.updated * 1000).toLocaleTimeString()}`);
   const windows = {};
   for (const o of state.organisms) Object.assign(windows, o.window || {});
+  Object.assign(windows, state.subscription || {});  // the Claude relay's trusted reading wins over bodies' reports
   document.getElementById("windows").replaceChildren(...Object.entries(windows).map(([name, used]) =>
     el("div", {}, `Subscription ${name.replace("_", " ")} window: `, bar(used), ` ${Math.round((used || 0) * 100)} %`)));
   document.getElementById("organisms").replaceChildren(...state.organisms.flatMap(organismRows));

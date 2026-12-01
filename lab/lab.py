@@ -4,7 +4,7 @@
 Only src/ is inherited. Journals and other workspace files start fresh. This program
 dispatches goals, watches progress and runs isolated, paired grading trials.
 
-    python3 lab/lab.py --state-dir .lab/data-codex run --track data --generations 20
+    python3 lab/lab.py --state-dir .lab/haiku run --track data --generations 20   # Claude subscription, Haiku 5.5
     python3 lab/lab.py run [--population 2] [--minutes 30]    # manual suite mode; dashboard on http://127.0.0.1:8199/
     python3 lab/lab.py status                                 # the dashboard's JSON
     python3 lab/lab.py stop                                   # remove leftover lab containers
@@ -34,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
 sys.path.insert(0, str(ROOT / "watcher"))
+from claude_relay import GROWTH_LIMITS, SUBSCRIPTION, ClaudeLogin, ClaudeQuotaError, ClaudeRelayError, claude_socket
 from codex_relay import CodexQuotaError, CodexRelayError, codex_socket, quota_reset
 from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
 from measurement import compare_genomes, csv_fixture, measurement_spec, meets, seed_growth_goal, suite_cases
@@ -248,7 +249,11 @@ class Organism:
                        else "idle" if idle else "working")
 
     def usage(self):
-        return {"total_tokens": self.relay.metrics()[0]} if self.relay else self.view.usage
+        if self.relay is None:
+            return self.view.usage
+        if hasattr(self.relay, "spent"):  # Claude: the body's own counts, with the relay's trusted cost
+            return {**self.view.usage, "cost": self.relay.spent()}
+        return {"total_tokens": self.relay.metrics()[0]}
 
     def snapshot(self, goals, now, grown_seconds):
         view = self.view
@@ -329,6 +334,8 @@ def claude_binary():
 # ---------------------------------------------------------------- the lab
 
 class Lab:
+    login = None  # the host's Claude Code login, for the Claude backend only
+
     def __init__(self, args):
         self.args = args
         self.track = TRACKS[args.track] if args.track else None
@@ -347,12 +354,15 @@ class Lab:
             self.goals[0] = f"{INHERITANCE_FACT}\n\n{self.goals[0]}"
             self.measurement = measurement_spec(self.levels, args.trials, csv_holdout=args.csv_holdout,
                                                 backend=self.backend)
-        if self.backend == "codex":
+        if self.backend in ("codex", "claude"):
             self.model, self.effort = self.measurement["model"], self.measurement["reasoning"]
             if args.model not in (None, self.model) or args.effort != self.effort:
-                raise ValueError(f"the Codex subscription preset uses --model {self.model} --effort {self.effort}")
+                raise ValueError(f"the {self.backend} subscription preset uses --model {self.model} --effort {self.effort}")
         else:
             self.model, self.effort = args.model or "sonnet", args.effort
+        # Claude: the host's own login; containers get only a socket to the official binary on the host.
+        self.login = ClaudeLogin(claude_binary(), self.model, self.effort) if self.backend == "claude" else None
+        SUBSCRIPTION.reserve = getattr(args, "reserve", 10) / 100
         self.track_state = None
         self.level = None
         self.archive_dir = self.state_dir / "archive"
@@ -367,9 +377,9 @@ class Lab:
         self.blocked_until = None
         self.lock = threading.Lock()
         self.snapshot = {}
-        # A Codex run's watcher uses only local detectors, never an OpenRouter reviewer.
+        # A subscription run's watcher uses only local detectors, never an OpenRouter reviewer.
         self.env = ({key: value for key, value in os.environ.items() if key != "OPENROUTER_API_KEY"}
-                    if self.backend == "codex" else {**dotenv(ROOT), **os.environ})
+                    if self.backend in ("codex", "claude") else {**dotenv(ROOT), **os.environ})
 
     # archive
     def archive(self):
@@ -461,7 +471,7 @@ class Lab:
             self.archive_dir / incumbent if incumbent else None, self.archive_dir / candidate, out,
             key=key, cases=[(task, count, stages[task]) for task, count in plan],
             spec=self.measurement, memory=self.args.grade_memory, cpus=self.args.grade_cpus, variants=variants,
-            resume=report is not None, parallel=self.args.parallel, required=required)
+            resume=report is not None, parallel=self.args.parallel, required=required, login=self.login)
 
     def measure_generation(self, plan=None, pending=None):
         """Grade this generation's distinct bodies. Suite mode pairs each with the champion; a track grades each
@@ -703,6 +713,13 @@ class Lab:
     def grow_generation(self, parent):
         if self.backend == "openrouter":
             self.ensure_claude()
+        if self.backend == "claude":
+            spent = SUBSCRIPTION.limit()
+            if spent:
+                raise spent
+            self.phase = "checking the Claude login"
+            self.publish()
+            self.login.token(self.args.minutes * 60 + 300)  # one access token outlasts the whole growth phase
         self.organisms = []
         with ExitStack() as stack:
             for i in range(self.args.population):
@@ -713,7 +730,7 @@ class Lab:
             for organism in self.organisms:
                 if organism.relay:
                     organism.relay.disarm()
-                    if organism.relay.metrics()[1]:
+                    if self.backend == "codex" and organism.relay.metrics()[1]:
                         raise CodexRelayError(f"Codex subscription failed during growth of {organism.id}")
             for organism in self.organisms:
                 self.retire(organism)
@@ -743,6 +760,16 @@ class Lab:
                      "-v", f"{HERE / 'codex_relay.py'}:/usr/local/bin/codex:ro",
                      "-e", "INFINITY_CODEX_RELAY_SOCKET=/codex-relay.sock",
                      "-e", "INFINITY_PROVIDER=codex", "-e", f"INFINITY_CODEX_MODEL={self.model}"]
+        elif self.backend == "claude":
+            relay_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="infinity-grow-")))
+            organism.relay = stack.enter_context(claude_socket(relay_dir, self.model, self.effort,
+                                                                self.args.minutes * 60 + 120, login=self.login,
+                                                                limits=GROWTH_LIMITS))
+            setup = ["--network", "none", "-v", f"{relay_dir / 'relay.sock'}:/claude-relay.sock:ro",
+                     "-v", f"{HERE / 'claude_relay.py'}:/usr/local/bin/claude:ro",
+                     "-e", "INFINITY_CLAUDE_RELAY_SOCKET=/claude-relay.sock",
+                     "-e", "INFINITY_PROVIDER=claude", "-e", f"INFINITY_CLAUDE_MODEL={self.model}",
+                     "-e", f"INFINITY_TURN_USD={self.args.turn_usd}"]
         else:
             setup = ["-p", f"127.0.0.1:{organism.port}:{CONTAINER_PORT}",
                      "-v", f"{self.claude_bin}:/usr/local/bin/claude:ro",
@@ -838,8 +865,10 @@ class Lab:
             now_wall, now = time.time(), time.monotonic()
             for organism in self.organisms:
                 if organism.relay and organism.relay.quota:
-                    raise CodexQuotaError(organism.relay.quota)
-                if organism.relay and organism.relay.metrics()[1]:
+                    quota = organism.relay.quota
+                    raise quota if isinstance(quota, ClaudeQuotaError) else CodexQuotaError(quota)
+                # One failed Claude API call only fails that body's turn, as it would outside the lab.
+                if self.backend == "codex" and organism.relay and organism.relay.metrics()[1]:
                     raise CodexRelayError(f"Codex subscription failed during growth of {organism.id}")
             changed = [o for o in self.organisms if o.status not in ("dead", "hung") and o.view.poll()]
             blocks = [quota_block(o.view, now_wall) for o in self.organisms if not o.relay]
@@ -874,6 +903,7 @@ class Lab:
             "grown_seconds": int(self.grown_seconds), "minutes": self.args.minutes,
             "champion": self.champion["id"] if self.champion else None,
             "blocked_until": self.blocked_until,
+            "subscription": SUBSCRIPTION.utilization() if self.backend == "claude" else {},
             "settings": {"population": self.args.population, "provider": "codex" if self.backend == "codex" else "claude",
                          "grader": self.backend, "model": self.model, "effort": self.effort, "trials": self.args.trials,
                          "levels": self.args.track if self.track else (self.levels or "all")},
@@ -891,11 +921,18 @@ class Lab:
 
     def wait_for_subscription(self, error):
         """Sleep through an exhausted short window; stop on a longer one, which the user's own work shares."""
-        reset = quota_reset(self.model, self.effort)
-        until, minutes = reset or (time.time() + 60, 0)
-        if minutes > MAX_QUOTA_WAIT_MINUTES:
-            raise CodexRelayError(f"{error} The {minutes // 1440}-day window resets "
-                                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}; run the same command then.")
+        if isinstance(error, ClaudeQuotaError):
+            until = error.resets_at
+            if until is None or str(error.window).startswith("seven_day") or until - time.time() > MAX_QUOTA_WAIT_MINUTES * 60:
+                when = (f" It resets {time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}; run the same command "
+                        "then, or lower --reserve." if until else "")
+                raise ClaudeRelayError(f"{error}{when}")
+        else:
+            reset = quota_reset(self.model, self.effort)
+            until, minutes = reset or (time.time() + 60, 0)
+            if minutes > MAX_QUOTA_WAIT_MINUTES:
+                raise CodexRelayError(f"{error} The {minutes // 1440}-day window resets "
+                                      f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}; run the same command then.")
         self.stop_all()
         self.organisms = []
         self.blocked_until = until
@@ -1016,9 +1053,13 @@ def main():
     run.add_argument("--patience", type=int, default=5, help="track mode: stop after this many generations without progress")
     run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
                      help="track mode: end with an exam of the lineage's first body against its final champion")
-    run.add_argument("--backend", choices=("codex", "openrouter"), default="codex",
-                     help="Codex for both phases (default), or legacy Claude growth and OpenRouter grading")
-    run.add_argument("--model", help="growth model (legacy default: sonnet; Codex preset: gpt-6.1-terra)")
+    run.add_argument("--backend", choices=("claude", "codex", "openrouter"), default="claude",
+                     help="Claude subscription for both phases (default), the Codex subscription, or legacy Claude "
+                          "growth with OpenRouter grading")
+    run.add_argument("--reserve", type=float, default=10,
+                     help="Claude backend: percent of each subscription window kept for your own use; the lab waits "
+                          "out a five-hour window and stops at the weekly one (default 10)")
+    run.add_argument("--model", help="growth model (legacy default: sonnet; presets: claude-haiku-5-5, gpt-6.1-terra)")
     run.add_argument("--effort", default="low")
     run.add_argument("--trials", type=int, help=f"trials per task (default 3); track: inputs of the current level "
                                                 f"(default {TRACK_TRIALS})")
@@ -1047,9 +1088,10 @@ def main():
     if args.command == "run" and not (1 <= args.population <= 26 and args.trials > 0 and args.parallel > 0
                                       and args.patience > 0 and args.generations >= 0
                                       and 0 < args.minutes < float("inf") and 0 < args.hang_minutes < float("inf")
-                                      and 0 < args.cpus < float("inf") and 0 < args.grade_cpus < float("inf")):
-        parser.error("invalid lab limits: population 1–26, positive trials/parallel/patience/minutes/hang time/CPUs "
-                     "and nonnegative generations")
+                                      and 0 < args.cpus < float("inf") and 0 < args.grade_cpus < float("inf")
+                                      and 0 <= args.reserve < 100):
+        parser.error("invalid lab limits: population 1–26, positive trials/parallel/patience/minutes/hang time/CPUs, "
+                     "nonnegative generations and a reserve from 0 to under 100 percent")
     if args.command == "run" and args.repair and args.generations != 1:
         parser.error("--repair needs exactly one generation")
     if args.command == "run" and args.track and (args.repair or args.levels or args.csv_holdout):
@@ -1093,11 +1135,11 @@ def main():
                 try:
                     lab.run()
                     break
-                except CodexQuotaError as error:
+                except (CodexQuotaError, ClaudeQuotaError) as error:
                     lab.wait_for_subscription(error)
         except KeyboardInterrupt:
             pass
-        except (OSError, ValueError, CodexRelayError) as error:
+        except (OSError, ValueError, CodexRelayError, ClaudeRelayError) as error:
             # A provider stop is not a usage mistake; keep the message, drop the usage block.
             print(f"lab stopped: {error}", file=sys.stderr)
             raise SystemExit(1) from None

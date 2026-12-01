@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from genome import copy_genome, export_genome, import_genome
+from claude_relay import ClaudeQuotaError, ClaudeRelayError
 from codex_relay import CodexQuotaError
 from lab import CodexRelayError, Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, main, prepare_state, quota_block, rank_key
 from tracks import TRACKS, track_spec
@@ -346,6 +347,7 @@ class OrganismTests(unittest.TestCase):
         other = Organism("g1-b", "seed", 1, 8201, self.dir / "other")
         other.view.handle({"event": "prompt.accepted", "task_id": "foreground", "turn_id": "u2"})
         lab = Lab.__new__(Lab)
+        lab.backend = "openrouter"
         lab.args = SimpleNamespace(minutes=30, hang_minutes=1)
         lab.organisms = [self.organism, other]
         lab.goals, lab.blocked_until = self.goals, None
@@ -370,10 +372,11 @@ class OrganismTests(unittest.TestCase):
 
 
 class BackendTests(unittest.TestCase):
-    def test_cli_defaults_to_codex_and_can_explicitly_run_legacy(self):
+    def test_cli_defaults_to_the_claude_subscription_and_can_explicitly_run_the_others(self):
         with tempfile.TemporaryDirectory() as temp, patch("lab.Lab") as lab, patch("lab.serve"), \
              patch("lab.stop_containers"), patch("lab.signal.signal"), patch("sys.stdout"):
-            for options, backend in (([], "codex"), (["--backend", "openrouter"], "openrouter")):
+            for options, backend in (([], "claude"), (["--backend", "codex"], "codex"),
+                                     (["--backend", "openrouter"], "openrouter")):
                 with patch("sys.argv", ["lab.py", "--state-dir", temp, "run", *options]):
                     main()
                 self.assertEqual(lab.call_args.args[0].backend, backend)
@@ -415,6 +418,19 @@ class BackendTests(unittest.TestCase):
              self.assertRaisesRegex(CodexRelayError, "7-day window resets"):
             lab.wait_for_subscription(CodexQuotaError("usage limit"))
 
+    def test_a_claude_five_hour_limit_is_waited_out_and_the_weekly_reserve_stops_the_run(self):
+        lab = Lab.__new__(Lab)
+        lab.model, lab.effort, lab.organisms = "claude-haiku-5-5", "low", []
+        lab.args = SimpleNamespace(from_seed=True, from_genome=None)
+        lab.stop_all, lab.publish = lambda: None, lambda: None
+        with patch("lab.time.time", return_value=1000), patch("lab.time.sleep") as sleep, \
+             patch("lab.quota_reset", side_effect=AssertionError("Codex limits are not consulted")):
+            lab.wait_for_subscription(ClaudeQuotaError("five-hour window refuses", 4600, "five_hour"))
+            sleep.assert_called_once_with(3660)
+            self.assertFalse(lab.args.from_seed)
+            with self.assertRaisesRegex(ClaudeRelayError, "seven-day.*run the same command then"):
+                lab.wait_for_subscription(ClaudeQuotaError("seven-day window at 90%", 900000, "seven_day"))
+
     def test_state_directory_refuses_to_adopt_unrelated_files(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -433,6 +449,7 @@ class BackendTests(unittest.TestCase):
 
     def test_growth_stops_before_posting_on_a_trusted_provider_failure(self):
         lab = Lab.__new__(Lab)
+        lab.backend = "codex"
         lab.organisms = [SimpleNamespace(relay=SimpleNamespace(quota=None, metrics=lambda: (None, True)), id="g1-a")]
         with self.assertRaisesRegex(CodexRelayError, "failed during growth of g1-a"):
             lab.grow()
@@ -487,6 +504,56 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(any(flag.endswith("/codex_relay.py:/usr/local/bin/codex:ro") for flag in create))
             self.assertEqual(lab.organisms[0].port, 9123)
             self.assertEqual(lab.organisms[0].usage(), {"total_tokens": 321})
+
+
+    def test_claude_track_keeps_the_login_on_the_host_and_no_openrouter_key(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"OPENROUTER_API_KEY": "keep-on-host"}), \
+             patch("lab.dotenv", side_effect=AssertionError("Claude must not read OpenRouter settings")), \
+             patch("lab.claude_binary", return_value="/opt/claude"):
+            directory = Path(temp)
+            args = SimpleNamespace(track="data", levels="", trials=5, backend="claude", model=None, effort="low",
+                                   state_dir=directory, grade_memory="1g", grade_cpus=1, parallel=1, reserve=10)
+            lab = Lab(args)
+            self.assertEqual((lab.backend, lab.model, lab.effort), ("claude", "claude-haiku-5-5", "low"))
+            self.assertEqual((lab.login.binary, lab.login.model), ("/opt/claude", "claude-haiku-5-5"))
+            self.assertNotIn("OPENROUTER_API_KEY", lab.env)
+            self.assertEqual(lab.measurement["efficiency_metric"], "usd")
+            with patch("lab.compare_genomes") as compare:
+                lab.measure(None, "seed", [["log-counts", 5]])
+            self.assertIsNone(compare.call_args.kwargs["key"])
+            self.assertIs(compare.call_args.kwargs["login"], lab.login)
+            self.assertEqual(compare.call_args.kwargs["spec"]["provider"], "claude")
+            with self.assertRaisesRegex(ValueError, "preset uses --model claude-haiku-5-5"):
+                Lab(SimpleNamespace(**{**vars(args), "model": "claude-opus-5-5"}))
+
+    def test_claude_growth_starts_a_networkless_body_with_only_the_shim_and_socket(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack, \
+             patch("lab.claude_binary", return_value="/opt/claude"):
+            directory = Path(temp)
+            args = SimpleNamespace(track="data", levels="", trials=5, backend="claude", model=None, effort="low",
+                                   state_dir=directory, minutes=1, memory="1g", cpus=1, turn_usd=10, reserve=10)
+            lab = Lab(args)
+            lab.level = SimpleNamespace(make=lambda *_: None)
+            (directory / "base").mkdir()
+            (lab.archive_dir / "seed/src").mkdir(parents=True)
+            (lab.archive_dir / "seed/src/load.lisp").write_text("; seed")
+            relay = SimpleNamespace(spent=lambda: 0.0123)
+            with patch("lab.claude_socket", return_value=nullcontext(relay)) as bridge, \
+                 patch("lab.docker", return_value=SimpleNamespace(returncode=0)) as docker, \
+                 patch("lab.open_organism_proxy", return_value=9124), patch("lab.subprocess.Popen"):
+                lab.spawn(0, "seed", stack)
+            self.assertEqual(bridge.call_args.args[1:4], ("claude-haiku-5-5", "low", 180))
+            self.assertIs(bridge.call_args.kwargs["login"], lab.login)
+            self.assertEqual([call.args[0] for call in docker.call_args_list], ["create", "start"])  # no login copied
+            create = docker.call_args_list[0].args
+            self.assertEqual(create[create.index("--network") + 1], "none")
+            self.assertNotIn("-p", create)
+            self.assertIn("INFINITY_PROVIDER=claude", create)
+            self.assertIn("INFINITY_CLAUDE_MODEL=claude-haiku-5-5", create)
+            self.assertIn(f"{bridge.call_args.args[0] / 'relay.sock'}:/claude-relay.sock:ro", create)
+            self.assertTrue(any(flag.endswith("/claude_relay.py:/usr/local/bin/claude:ro") for flag in create))
+            self.assertFalse(any(".credentials" in str(flag) or "/opt/claude" in str(flag) for flag in create))
+            self.assertEqual(lab.organisms[0].usage()["cost"], 0.0123)
 
 
 class TrackTests(unittest.TestCase):
