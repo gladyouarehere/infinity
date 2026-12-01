@@ -318,3 +318,23 @@ Roles in the default Claude backend: **growth** runs the organisms, Infinity bod
 5. **Record the result here.** Include the generation table, the exam, what each promotion changed in `src/`, and whether Sonnet growth produced solvers that also help on levels they were not written for.
 
 Open questions for later: whether dedicated per-level solvers generalize (a second track of another category would test transfer), and whether a full Codex generation works (its backend is verified only up to the provider answering).
+
+### Harder levels: calibration
+
+On 1 December 2026, four candidate levels were added to the `data` track, each with an independent reference implementation in `lab/test_tracks.py`. Each was calibrated against the champion g11-b with the lab's own grader (`compare_genomes` on one body: networkless Docker, the host relay, `claude-haiku-5-5` at low effort, 60 s per trial, 1 GB and one CPU). The first rounds ran two trials at once, the last one four, as in a real check. When the champion solved every trial, the level got another requirement.
+
+| Level | Version | g11-b solved | Median time | Kept |
+|---|---|---:|---:|---|
+| `expressions` | precedence, truncating `/` and `%`, first error per line | 4/4 | 34 s | |
+| | plus parameterized functions that shadow variables, "unknown function", "wrong argument count" | 11/12, one time-out | 43–50 s, up to 57 s | yes |
+| `rate-limit` | token buckets with exact fractional refill | 4/4 | 19 s | |
+| | plus plan changes over time | 4/4 | 34 s | |
+| | plus one bucket shared by all users, so ties across users decide | 11/12, one time-out | 31–39 s | yes |
+| `json-patch` | RFC 6902 subset with pointer escapes, rejected operations skipped | 0/4 | | |
+| | same, prompt names the output first (all four children had written `data/patched.json`) | 12/12 | 12–17 s | |
+| | plus `-` and digits as object member names, more operations | 12/12 | 14–17 s | no |
+| `fifo-inventory` | FIFO layers, transfers, rejected oversales | 4/4 | 23 s | |
+| | plus returns of earlier shipments | 4/4 | 30 s | |
+| | plus scrap from the newest layers | 12/12 | 42–44 s | no |
+
+What it shows: Haiku at low effort writes correct programs from exact rules almost every time. Extra rules mostly add time, and the 60 s limit, not wrong results, is where the champion now fails. A body that brings a reusable solver should both pass more often and finish faster. The two levels that never failed were removed rather than made longer. Calibration used 60 grading trials, about $0.30 at API prices, and moved the five-hour window by a few percent.

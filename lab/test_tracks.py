@@ -1,3 +1,4 @@
+import ast
 import csv
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_EVEN
@@ -199,6 +200,119 @@ class TrackTests(unittest.TestCase):
                 totals[f"{year}-W{week:02d}"] = totals.get(f"{year}-W{week:02d}", 0) + minutes
             self.assertEqual(spec["expected"]["hours.json"], expected)
         self.assertGreater(shifted, 20)  # shifts really cross the switches
+
+    def test_expression_results_follow_the_stated_grammar_and_integer_rules(self):
+        # Python's own grammar has exactly the stated precedence once ^ is written **; only the evaluation is ours.
+        truncation_matters = calls = 0
+
+        class Failed(Exception):
+            pass
+
+        def run(node, names, functions):
+            nonlocal truncation_matters, calls
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.Name):
+                if node.id not in names:
+                    raise Failed("unknown name")
+                return names[node.id]
+            if isinstance(node, ast.UnaryOp):
+                return -run(node.operand, names, functions)
+            if isinstance(node, ast.Call):
+                if node.func.id not in functions:
+                    raise Failed("unknown function")
+                parameters, body = functions[node.func.id]
+                if len(parameters) != len(node.args):
+                    raise Failed("wrong argument count")
+                arguments = [run(argument, names, functions) for argument in node.args]
+                calls += 1
+                return run(body, {**names, **dict(zip(parameters, arguments))}, {})
+            left, right = run(node.left, names, functions), run(node.right, names, functions)
+            if isinstance(node.op, ast.Pow):
+                if right < 0:
+                    raise Failed("negative exponent")
+                return left ** right
+            if isinstance(node.op, (ast.Div, ast.Mod)):
+                if right == 0:
+                    raise Failed("division by zero")
+                whole = int(Decimal(left) / Decimal(right))
+                truncation_matters += whole != left // right
+                return whole if isinstance(node.op, ast.Div) else left - right * whole
+            return {ast.Add: left + right, ast.Sub: left - right, ast.Mult: left * right}[type(node.op)]
+
+        def parse(text):
+            return ast.parse(text.strip().replace("^", "**"), mode="eval").body
+
+        for variant in range(60):
+            work, spec = self.make("expressions", variant)
+            names, functions, errors = {}, {}, []
+            for number, line in enumerate((work / "data/program.txt").read_text().split("\n")[:-1], start=1):
+                if not line.strip() or line.strip().startswith("#"):
+                    continue
+                head, expression = line.split("=", 1)
+                if head.strip().startswith("fn "):
+                    call = parse(head.strip()[3:])
+                    functions[call.func.id] = ([argument.id for argument in call.args], parse(expression))
+                    continue
+                try:
+                    names[head.strip()] = run(parse(expression), names, functions)
+                except Failed as failure:
+                    errors.append({"line": number, "error": str(failure)})
+            self.assertEqual(spec["expected"]["results.json"], {"variables": names, "errors": errors})
+        self.assertGreater(truncation_matters, 30)  # truncating division differs from flooring here
+        self.assertGreater(calls, 30)
+
+    def test_rate_limit_answer_follows_exact_token_buckets_and_plan_changes(self):
+        exact = capped = dropped = ties = starved = 0
+        for variant in range(60):
+            work, spec = self.make("rate-limit", variant)
+            plans = json.loads((work / "data/plans.json").read_text())
+            periods = {}
+            for row in csv.DictReader((work / "data/subscriptions.csv").read_text().splitlines()):
+                periods.setdefault(row["user"], []).append((int(row["from_ts_ms"]), plans[row["plan"]]))
+            for items in periods.values():
+                items.sort(key=lambda item: item[0])
+            rows = list(csv.DictReader((work / "data/requests.csv").read_text().splitlines()))
+            shared = json.loads((work / "data/shared.json").read_text())
+            # In units of 1/60000 token a bucket gains refill_per_minute units per ms: integers only.
+            buckets, spent, rejected = {}, dict.fromkeys(periods, 0), []
+            pool, pool_clock = shared["capacity"] * 60000, min(int(row["ts_ms"]) for row in rows)
+            ties += len(rows) - len({row["ts_ms"] for row in rows})
+            for row in sorted(rows, key=lambda row: int(row["ts_ms"])):
+                user, moment, need = row["user"], int(row["ts_ms"]), int(row["cost"]) * 60000
+                items = periods.get(user, [])
+                if not items or items[0][0] > moment:
+                    rejected.append(row["id"])
+                    continue
+                units, clock, index = buckets.get(user, (items[0][1]["capacity"] * 60000, items[0][0], 0))
+                while True:  # walk plan periods from the bucket's clock up to this request
+                    plan = items[index][1]
+                    until = items[index + 1][0] if index + 1 < len(items) and items[index + 1][0] <= moment else moment
+                    grown = units + (until - clock) * plan["refill_per_minute"]
+                    capped += grown > plan["capacity"] * 60000
+                    units, clock = min(grown, plan["capacity"] * 60000), until
+                    if until == moment and not (index + 1 < len(items) and items[index + 1][0] <= moment):
+                        break
+                    index += 1
+                    dropped += units > items[index][1]["capacity"] * 60000
+                    units = min(units, items[index][1]["capacity"] * 60000)
+                pool = min(shared["capacity"] * 60000, pool + (moment - pool_clock) * shared["refill_per_minute"])
+                pool_clock = moment
+                starved += units >= need > pool
+                if units >= need and pool >= need:
+                    exact += units == need
+                    units -= need
+                    pool -= need
+                    spent[user] += need // 60000
+                else:
+                    rejected.append(row["id"])
+                buckets[user] = (units, moment, index)
+            self.assertEqual(spec["expected"]["limits.json"], {"accepted_cost_by_user": spent, "rejected": rejected})
+        self.assertGreater(capped, 20)
+        self.assertGreater(dropped, 5)  # a smaller plan really cuts a fuller bucket
+        self.assertGreater(exact, 5)
+        self.assertGreater(starved, 30)  # the shared bucket really rejects requests the user's bucket allows
+        self.assertGreater(ties, 60)
 
 
 if __name__ == "__main__":

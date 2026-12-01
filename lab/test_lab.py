@@ -614,7 +614,7 @@ class TrackTests(unittest.TestCase):
                                        ([["csv-totals", 5], ["log-counts", 2]], {"csv-totals": 5, "log-counts": 1})])
         self.assertEqual(plans, [[["csv-totals", 5], ["log-counts", 2]]] * 2)
         first, second = (goal for _, goal in goals)
-        self.assertIn("level 2 of 11", first)
+        self.assertIn(f"level 2 of {len(TRACKS['data'])}", first)
         self.assertIn("up to 2 new inputs of each mastered level (log-counts)", first)
         self.assertIn("5 of 5 inputs solved, median 5 s and 1,600 tokens", first)
         self.assertIn("Regressions on mastered levels: log-counts: 0 of 2 solved", first)
@@ -638,7 +638,7 @@ class TrackTests(unittest.TestCase):
             lab.publish = lambda: None
             lab.args = SimpleNamespace(track="data", patience=5, generations=20, exam=True, from_seed=False, from_genome=None)
             lab.champion = {"id": "g11-b", "digest": "d11"}
-            Path(temp, "track.json").write_text(json.dumps({"track": "data", "start": "seed", "level": 11, "mastered": [],
+            Path(temp, "track.json").write_text(json.dumps({"track": "data", "start": "seed", "level": len(TRACKS["data"]), "mastered": [],
                 "report": None, "stall": 0, "history": [{"event": "stopped", "reason": "track complete"}]}))
             Path(temp, "track-report.json").write_text(json.dumps({"champion_digest": "d11", "stopped": "track complete"}))
             with patch.object(Lab, "final_exam", side_effect=AssertionError("examined twice")):

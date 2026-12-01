@@ -5,6 +5,7 @@ A level is a generator `make(work, variant)` that writes small input files into 
 """
 from collections import namedtuple
 from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
 import heapq
 import json
 import random
@@ -377,6 +378,289 @@ def dst_shifts(work, variant):
                  {"hours.json": expected})
 
 
+class _Rejected(Exception):
+    """An expression line that the task's rules reject, with the error kind as its message."""
+
+
+class _TooBig(Exception):
+    """A generated expression whose values would leave the small range the generator keeps to."""
+
+
+_FUNCTION_NAMES = ("f", "g", "sq", "mix", "h", "avg")
+
+
+def _expression_tokens(rng, known, names, depth, functions=None):
+    """Tokens of one expression from the grammar the prompt states; unary minus never follows ^. With FUNCTIONS
+    (name to parameter count), some atoms are calls, a few of them to undefined names or with a wrong count."""
+    def atom(level):
+        roll = rng.random()
+        if functions and level > 0 and roll < .18:
+            name = rng.choice(sorted(functions)) if rng.random() < .9 else rng.choice(_FUNCTION_NAMES)
+            count = functions.get(name, rng.randint(0, 2))
+            count = max(0, count + rng.choice((-1, 1))) if rng.random() < .1 else count
+            arguments = [expr(level - 1) for _ in range(count)]
+            return [name, "(", *[token for index, argument in enumerate(arguments)
+                                 for token in ([","] if index else []) + argument], ")"]
+        if level > 0 and roll < .35:
+            return ["(", *expr(level - 1), ")"]
+        if roll < .7 or not known:
+            return [str(rng.choice((0, 1, 2, 2, 3, 3, 4, 5, 7, 9, 10, 12)))]
+        return [rng.choice(sorted(known) if rng.random() < .93 else names)]
+
+    def power(level):
+        tokens = atom(level)
+        return tokens + ["^", *power(level - 1)] if rng.random() < .15 else tokens
+
+    def unary(level):
+        return ["-", *power(level)] if rng.random() < .2 else power(level)
+
+    def term(level):
+        tokens = unary(level)
+        for _ in range(rng.choice((0, 0, 1, 1, 2))):
+            tokens += [rng.choice("*/%"), *unary(level)]
+        return tokens
+
+    def expr(level):
+        tokens = term(level)
+        for _ in range(rng.choice((0, 1, 1, 2))):
+            tokens += [rng.choice("+-"), *term(level)]
+        return tokens
+    return expr(depth)
+
+
+def _evaluate(tokens, values, functions=None, lenient=False):
+    """Parse TOKENS by the stated precedence and evaluate left operands first. Raises _Rejected with the error kind;
+    LENIENT evaluates past every error instead, so the generator can keep all intermediate values small."""
+    position = 0
+
+    def fail(kind, value):
+        if not lenient:
+            raise _Rejected(kind)
+        return value
+
+    def peek():
+        return tokens[position] if position < len(tokens) else None
+
+    def take():
+        nonlocal position
+        position += 1
+        return tokens[position - 1]
+
+    def check(value):
+        if abs(value) > 10 ** 12:
+            raise _TooBig
+        return value
+
+    def atom():
+        token = take()
+        if token == "(":
+            value = expr()
+            take()
+            return value
+        if token.isdigit():
+            return int(token)
+        if peek() != "(":
+            return values[token] if token in values else fail("unknown name", 1)
+        take()
+        depth, count = 0, 0 if peek() == ")" else 1
+        for later in tokens[position:]:
+            depth += (later == "(") - (later == ")")
+            if depth < 0:
+                break
+            count += later == "," and depth == 0
+        parameters, body = (functions or {}).get(token, ((), None))
+        problem = "unknown function" if body is None else "wrong argument count" if count != len(parameters) else None
+        if problem:
+            fail(problem, 1)
+        arguments = [] if peek() == ")" else [expr()]
+        while peek() == ",":
+            take()
+            arguments.append(expr())
+        take()
+        return 1 if problem else check(_evaluate(body, {**values, **dict(zip(parameters, arguments))}, None, lenient))
+
+    def power():
+        base = atom()
+        if peek() != "^":
+            return base
+        take()
+        exponent = power()
+        if exponent < 0:
+            return fail("negative exponent", 0)
+        if exponent > 40:
+            raise _TooBig
+        return check(base ** exponent)
+
+    def unary():
+        if peek() == "-":
+            take()
+            return -power()
+        return power()
+
+    def term():
+        value = unary()
+        while peek() in ("*", "/", "%"):
+            operator, right = take(), unary()
+            if operator == "*":
+                value = check(value * right)
+                continue
+            if right == 0:
+                value = fail("division by zero", 0)
+                continue
+            quotient = abs(value) // abs(right) * (1 if (value < 0) == (right < 0) else -1)
+            value = quotient if operator == "/" else value - right * quotient
+        return value
+
+    def expr():
+        value = term()
+        while peek() in ("+", "-"):
+            value = check(value + term() if take() == "+" else value - term())
+        return value
+    return expr()
+
+
+def expressions(work, variant):
+    rng = random.Random(variant)
+    names = rng.sample(("a", "b", "c", "n", "x", "y", "z", "total", "rate_2", "q1"), 7)
+    lines, values, functions, errors, count = [], {}, {}, [], rng.randint(16, 22)
+
+    def spaced(tokens):
+        return "".join((rng.choice(("", " ", " ", "  ")) + token) for token in tokens).strip()
+
+    while len(lines) < count:
+        if rng.random() < .1:
+            lines.append(rng.choice(("", "   ", "# " + rng.choice(("totals", "next step", "x = 1/0")))))
+            continue
+        if rng.random() < .2:
+            name = rng.choice(_FUNCTION_NAMES[:4])
+            parameters = rng.sample(("p", "q", "x", "n", "a"), rng.choice((0, 1, 1, 2, 2, 3)))
+            body = _expression_tokens(rng, set(parameters) | set(values), [*parameters, *names], 1)
+            functions[name] = (parameters, body)
+            lines.append(f"fn {name}({', '.join(parameters)}){rng.choice(('=', ' = '))}{spaced(body)}")
+            continue
+        target = rng.choice(names)
+        for _ in range(50):
+            tokens = _expression_tokens(rng, values, names, rng.choice((1, 2)),
+                                        {name: len(parameters) for name, (parameters, _) in functions.items()})
+            try:
+                _evaluate(tokens, values, functions, lenient=True)
+                result = _evaluate(tokens, values, functions)
+            except _TooBig:
+                continue
+            except _Rejected as error:
+                result = error
+            break
+        else:
+            continue
+        lines.append(f"{rng.choice(('', ' '))}{target}{rng.choice(('=', ' = ', ' ='))}{spaced(tokens)}")
+        if isinstance(result, _Rejected):
+            errors.append({"line": len(lines), "error": str(result)})
+        else:
+            values[target] = result
+    prompt = ('Read data/program.txt and write results.json. Every line that is not empty, not only whitespace and '
+              'whose first non-space character is not # is either an assignment "name = expression" or a function '
+              'definition "fn name(parameter, ...) = expression" with zero or more distinct parameter names. Names '
+              'consist of lowercase letters, digits and underscores and start with a letter; numbers are '
+              'non-negative integers written in digits; spaces may appear between any tokens. Expressions contain '
+              'numbers, names, calls "name(expression, ...)", parentheses and these operators, from loosest to '
+              'tightest binding: binary + and - (left-associative); *, / and % (left-associative); unary - (only at '
+              'the start of an expression, after an opening parenthesis or comma, or after a binary operator other '
+              'than ^); ^ for powers (right-associative). So -2^2 is -4, 2^3^2 is 512, 7-2-1 is 4, and 0^0 is 1. / '
+              'divides integers and truncates toward zero; % is the matching remainder, so that (a / b) * b + a % b '
+              'equals a: -7 / 2 is -3 and -7 % 2 is -1. Execute the lines from top to bottom. An assignment gives '
+              'the name a new value. A definition defines or replaces the function of that name; it evaluates '
+              'nothing and never fails. Function names are separate from variable names, and function expressions '
+              'contain no calls. Evaluating left operands before right operands, an assignment fails at the first '
+              'variable that has no value yet ("unknown name"), the first / or % by zero ("division by zero"), the '
+              'first ^ with a negative exponent ("negative exponent"), or the first call of a function not defined '
+              'on an earlier line ("unknown function") or with a number of arguments other than its number of '
+              'parameters ("wrong argument count"). A call checks those two conditions before evaluating its '
+              'arguments from left to right; its value is the function\'s expression with each parameter standing '
+              'for its argument and every other name for that variable\'s value at the time of the call. A failed '
+              'assignment assigns nothing. results.json has "variables", mapping each variable that holds a value at '
+              'the end to that value, and "errors", the list of {"line": int, "error": kind} of failed assignments in '
+              'file order, where line is the 1-based line number in the file.')
+    return _spec(work, prompt, {"data/program.txt": "\n".join(lines) + "\n"},
+                 {"results.json": {"variables": values, "errors": errors}})
+
+
+def rate_limit(work, variant):
+    rng = random.Random(variant)
+    plans = {"free": {"capacity": rng.randint(2, 4), "refill_per_minute": rng.choice((3, 6, 7, 9))},
+             "pro": {"capacity": rng.randint(5, 9), "refill_per_minute": rng.choice((12, 18, 25, 40))},
+             "team": {"capacity": rng.randint(3, 12), "refill_per_minute": rng.choice((11, 20, 30))}}
+    people = rng.sample(("ana", "ben", "chen", "dara", "eli", "fay", "gus"), rng.randint(4, 6))
+    requests, changes = [], {}
+    for person in people:
+        moment, times = rng.randint(0, 5000), []
+        for _ in range(rng.randint(5, 10)):
+            times.append(moment)
+            moment += rng.choice((0, rng.randint(200, 20000), rng.randint(200, 20000), rng.randint(60000, 400000)))
+        requests += [[when, person, rng.choice((1, 1, 1, 2, 2, 3))] for when in times]
+        if person != people[-1]:  # the last person has no plan at all
+            first = rng.choice((times[0], max(0, times[0] - rng.randint(1, 3000)), times[1]))
+            later = rng.sample(range(times[0] + 1, times[-1] + 2), min(rng.choice((1, 1, 2, 2)), times[-1] - times[0]))
+            later += [rng.choice(times[1:])] if rng.random() < .4 else []  # takes effect at a request's moment
+            starts = sorted({first, *later})
+            changes[person] = [(start, rng.choice(sorted(plans))) for start in starts]
+    for request in rng.sample(requests, len(requests) // 6):  # ties across users: file order decides
+        request[0] = rng.choice(requests)[0]
+    shared = {"capacity": rng.randint(4, 8), "refill_per_minute": rng.choice((20, 30, 45, 60))}
+    rng.shuffle(requests)
+    rows = [f"r{index + 1:02d},{when},{person},{cost}" for index, (when, person, cost) in enumerate(requests)]
+    subscription_rows = [f"{person},{plan},{start}" for person, items in changes.items() for start, plan in items]
+    rng.shuffle(subscription_rows)
+
+    def plan_at(person, when):
+        valid = [plan for start, plan in changes[person] if start <= when]
+        return plans[valid[-1]] if valid else None
+
+    buckets, spent, rejected = {}, {person: 0 for person in changes}, []
+    pool, pool_time = Fraction(shared["capacity"]), min(when for when, _, _ in requests)
+    for row in sorted(rows, key=lambda row: int(row.split(",")[1])):
+        rid, when, person, cost = row.split(",")
+        when, cost = int(when), int(cost)
+        if person not in changes or plan_at(person, when) is None:
+            rejected.append(rid)
+            continue
+        start = changes[person][0][0]
+        tokens, last = buckets.get(person, (Fraction(plans[changes[person][0][1]]["capacity"]), start))
+        for edge in [begin for begin, _ in changes[person] if last < begin <= when] + [when]:
+            plan = plan_at(person, last)
+            tokens = min(Fraction(plan["capacity"]), tokens + Fraction((edge - last) * plan["refill_per_minute"], 60000))
+            tokens, last = min(tokens, plan_at(person, edge)["capacity"]), edge
+        pool = min(Fraction(shared["capacity"]), pool + Fraction((when - pool_time) * shared["refill_per_minute"], 60000))
+        pool_time = when
+        if tokens >= cost and pool >= cost:
+            tokens -= cost
+            pool -= cost
+            spent[person] += cost
+        else:
+            rejected.append(rid)
+        buckets[person] = (tokens, when)
+    prompt = ('Read data/plans.json (plan name to capacity and refill_per_minute), data/subscriptions.csv '
+              '(user,plan,from_ts_ms: the user is on that plan from that moment until their next row\'s from_ts_ms; '
+              'rows in no particular order) and data/requests.csv (id,ts_ms,user,cost; rows in no particular order), '
+              'and write limits.json. Requests are decided in order of ts_ms, and requests with equal ts_ms in file '
+              'order. A request is rejected if its user has no plan at its ts_ms. Each subscribed user has a bucket '
+              'of tokens, holding the capacity of their first plan at that plan\'s from_ts_ms. While a plan is in '
+              'effect, the bucket gains its refill_per_minute tokens per 60000 ms, continuously and exactly, with '
+              'no rounding, but never holds more than its capacity. When a new plan takes effect, the bucket keeps '
+              'its tokens, except that it drops to the new capacity if it holds more. A plan taking effect at a '
+              'request\'s ts_ms applies to that request. All users also share one bucket, data/shared.json (capacity and '
+              'refill_per_minute), which holds its capacity at the earliest ts_ms in requests.csv and refills the '
+              'same way. A request with a plan is accepted if both the user\'s bucket and the shared bucket then hold '
+              'at least cost tokens; both then lose cost tokens. A rejected request takes nothing from either. limits.json has '
+              '"accepted_cost_by_user", mapping every user in subscriptions.csv to the total cost of their accepted '
+              'requests, and "rejected", the ids of rejected requests in the order they were decided.')
+    return _spec(work, prompt, {
+        "data/plans.json": json.dumps(plans, indent=2) + "\n",
+        "data/shared.json": json.dumps(shared, indent=2) + "\n",
+        "data/subscriptions.csv": "\n".join(["user,plan,from_ts_ms", *subscription_rows]) + "\n",
+        "data/requests.csv": "\n".join(["id,ts_ms,user,cost", *rows]) + "\n",
+    }, {"limits.json": {"accepted_cost_by_user": spent, "rejected": rejected}})
+
+
 TRACKS = {
     "data": (
         Level("log-counts", "count log levels and error users", log_counts),
@@ -390,6 +674,9 @@ TRACKS = {
         Level("fx-ledger", "convert a multi-currency ledger with dated rates, refunds and half-even rounding", fx_ledger),
         Level("build-order", "order dependent tasks, find blocked ones and compute finish times", build_order),
         Level("dst-shifts", "total worked minutes per ISO week across daylight-saving switches", dst_shifts),
+        Level("expressions", "evaluate assignments and functions with stated precedence, truncation and line errors",
+              expressions),
+        Level("rate-limit", "decide requests with exact token buckets, plan changes and a shared bucket", rate_limit),
     ),
 }
 
