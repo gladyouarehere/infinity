@@ -1031,6 +1031,8 @@ class Lab:
             (organism.orgdir / "container.log").write_text(logs.stdout + logs.stderr, encoding="utf-8")
             docker("rm", "-f", organism.container, check=True)
             organism.created = False
+        if organism.status not in ("done", "dead"):
+            organism.status = "stopped"  # growth time ran out while it was still busy
 
     def archive_organism(self, organism):
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=self.archive_dir) as temp:
