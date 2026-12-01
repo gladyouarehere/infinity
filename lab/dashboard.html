@@ -322,8 +322,11 @@ function card(o) {
       el("span", {}, ch.path + (ch.status !== "modified" ? ` (${ch.status})` : "")), ch.core ? el("span", { class: "core" }, "CORE") : null);
     return el("div", {}, row, holder);
   });
-  if (!files.length || Object.keys(openDiff).every((k) => !k.startsWith(o.id + ":")))
+  const changeKey = JSON.stringify(o.changes || []);
+  if (c.changeKey !== changeKey && Object.keys(openDiff).every((k) => !k.startsWith(o.id + ":"))) {
+    c.changeKey = changeKey;
     c.changes.replaceChildren(files.length ? el("div", { class: "muted" }, "Changed in its body (click for the diff):") : el("span", { class: "muted" }, "No change to its body yet."), ...files);
+  }
   c.verdict.replaceChildren(verdictView(o.verdict) || "");
   return c;
 }
@@ -342,9 +345,10 @@ function renderFeed(c, data) {
   }
   if (data.typing) rows.push(el("div", { class: "say typing" }, data.typing));
   const opened = [...c.feed.querySelectorAll("details")].map((d) => d.open);
+  const top = c.feed.scrollTop;
   c.feed.replaceChildren(...rows);
   [...c.feed.querySelectorAll("details")].forEach((d, i) => { d.open = !!opened[i]; });
-  if (c.stick) c.feed.scrollTop = c.feed.scrollHeight;
+  c.feed.scrollTop = c.stick ? c.feed.scrollHeight : top;
 }
 
 async function evoPoll() {
@@ -363,10 +367,13 @@ async function evoPoll() {
     document.getElementById("evo-levels").replaceChildren(...(t.levels || []).map((lv, i) => el("span", {
       class: "level " + (t.contest && t.contest.level === lv.name ? "contest" : (t.mastered || []).includes(lv.name) ? "done" : i === t.level ? "now" : ""),
       title: lv.title }, lv.name)));
+    // Keep existing cards in place: re-inserting a node resets its scroll position and the page's.
     const ids = new Set();
     const grid = document.getElementById("evo-organisms");
     const nodes = (evo.organisms || []).map((o) => { ids.add(o.id); return card(o).node; });
-    grid.replaceChildren(...(nodes.length ? nodes : [el("div", { class: "muted" }, "No organisms yet.")]));
+    const wanted = nodes.length ? nodes : [grid.querySelector(".muted") || el("div", { class: "muted" }, "No organisms yet.")];
+    if (wanted.length !== grid.children.length || wanted.some((node, i) => grid.children[i] !== node))
+      grid.replaceChildren(...wanted);
     for (const id of Object.keys(cards)) if (!ids.has(id)) delete cards[id];
     await Promise.all((evo.organisms || []).map(async (o) => {
       const data = await (await fetch(`/api/feed?id=${o.id}`, { cache: "no-store" })).json();
