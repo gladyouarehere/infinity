@@ -276,3 +276,45 @@ Local evidence: `.lab/track-report.json`, `.lab/measure/exam-g9-a-*`. g8-a and g
 The official CLI (`codex-cli 0.172.0`, ChatGPT login) listed `gpt-6.1-terra` as the newest Terra model. Before comparing bodies, a text-only probe supplied the `sessions` and `nested-orders` inputs inline (variant 220). Low and medium each returned the exact expected JSON on both inputs; the CLI reported only agent messages. Low used 574 output tokens across the two tasks; medium used 646. This supports starting at low, not a general claim about effort or subscription pricing. Local results: `.evaluations/terra-effort-l9g4xg1h/`.
 
 The historical pilot started at g7-a, not the seed. Its seed-versus-g9-a exam measures the whole lineage, not what the four pilot generations added. The lab now records the body a lineage started from and uses it as the exam reference, so this mistake cannot repeat.
+
+### Claude subscription track run
+
+On 1 December 2026, `python3 lab/lab.py --state-dir .lab/haiku run --track data --generations 20` ran from the seed on the new default Claude backend (commit `9e383fd`). Both phases went through the body's own Claude Code transport and the host relay. Growth used `claude-haiku-5-5` at low effort, because the run started before growth moved to Sonnet. Grading also used `claude-haiku-5-5` at low effort, with five inputs of the current level, up to two per mastered level, four parallel trials, and 1 GB and one CPU per grading container. No OpenRouter, no API key. The run reached the end of the track in about 20 minutes and finished its exam after 26; patience and generation limits never triggered.
+
+| Generation | Champion | Level | Champion result | Event |
+|---:|---|---|---:|---|
+| 9 | seed | `log-counts` to `join-orders` | 5/5 each | mastered on check |
+| 9 | seed | `nested-orders` | 0/1 | the first input failed, so the check stopped; growth |
+| 10 | g10-a | `nested-orders` | 5/5 | promoted; it wrote `src/extensions/nested-orders.lisp` and a note |
+| 10 | g10-a | `sessions` to `build-order` | 5/5 each | mastered on check |
+| 10 | g10-a | `dst-shifts` | 4/5 | growth |
+| 11 | g11-b | `dst-shifts` | 5/5 | promoted; it added `src/extensions/dst-shifts.lisp`; both challengers passed, g11-b was cheaper |
+
+Final exam on fresh inputs (5 per level): the seed solved 53/55, the champion g11-b 55/55. The seed's two misses were on `csv-dirty` and `validate-users`, levels nobody grew for. On `dst-shifts` the champion took a median 12 s instead of 19 s and slightly less API-price cost. A growth turn took about 22 s and cost about $0.005 at API prices. A grading trial cost $0.001 to $0.003, and the whole exam $0.03. On the subscription, nothing was billed.
+
+What it shows:
+
+- **The data track no longer separates bodies.** With Haiku at low effort, the seed passed nine of eleven levels without growth, including `fx-ledger` and `build-order`, which were added to be hard. 53 versus 55 of 55 is within noise. Reaching the last level says little.
+- **Growth was real but narrow.** Each promotion added a dedicated solver for exactly the level that failed. The children used it: g10-a's `nested-orders` trials cost less than half of the seed's on that level. Nothing in this run tests whether such solvers transfer to other kinds of tasks.
+- **Growth turns were short.** Haiku at low effort finished each growth goal in one turn of seven or eight tool calls. Growth now defaults to `claude-sonnet-5-5` at medium effort, and failed check inputs are handed back as reproducible cases in `lab-failures/` (commit `0aa5c4d`). Neither has met a failing level yet.
+- **The subscription window, not the lab, was the limit.** The lab's own use was small. The five-hour window rose from 42% to 88% and the weekly one from 73% to 81% during the session, mostly from the interactive Opus session that built and watched the run on the same plan.
+
+Local evidence: `.lab/haiku/track-report.json`, `.lab/haiku/track.json`, `.lab/haiku/measure/`. g10-a and g11-b are in [`lab/genomes/`](lab/genomes/).
+
+### Next lab session: harder levels, then grow with Sonnet
+
+Roles in the default Claude backend: **growth** runs the organisms, Infinity bodies that change their own `src/`, with `claude-sonnet-5-5` at medium effort. **Grading** starts a fresh child from each saved body and has it solve new inputs with `claude-haiku-5-5` at low effort. Checks, promotions and exams therefore measure what a body gives a fixed, cheap model. The growth model is not part of the measurement and can change within a lineage; the grading preset cannot.
+
+1. **Make the track demand growth.** Add three or four levels to the `data` track that each add requirements that are easy to get subtly wrong, not more volume or waiting. Every trial must still finish within 60 seconds. Candidates:
+   - `expressions`: evaluate assignments and expressions with stated precedence, associativity, integer division and errors for unknown names or division by zero.
+   - `json-patch`: apply JSON Patch operations (RFC 6902 subset with JSON Pointer escapes) in order; reject invalid operations and report them.
+   - `rate-limit`: simulate a token bucket per user over timestamped requests, with fractional refill, and report accepted and rejected requests.
+   - `fifo-inventory`: value stock movements per SKU and warehouse with FIFO layers, transfers and rejected oversales.
+
+   Each level is a generator in `lab/tracks.py` that writes fresh inputs and states the exact expected result. Give each an independent reference implementation in `lab/test_tracks.py`, as the three levels added before this run have. Prompts state the result, never a method.
+2. **Calibrate before running.** Grade the champion g11-b a few times on each new level with the real grader, using single Docker trials like the acceptance check of the relay. Keep a level only if it fails at least sometimes; otherwise add a requirement. Record the calibration here.
+3. **Continue from the champion.** New levels change the measurement settings, so start a new lineage from g11-b: `python3 lab/lab.py --state-dir .lab/haiku run --track data --from-genome g11-b --generations 20`. It re-checks the earlier levels quickly, then grows with Sonnet where g11-b fails. The final exam then compares g11-b with the new champion, measuring what this lineage added.
+4. **Mind the subscription.** Start only with room in both windows. `--reserve 10` pauses at 90% of the five-hour window until its reset and stops at 90% of the weekly one. Keep interactive watching short; it draws on the same plan. Do not fall back to OpenRouter or an API key.
+5. **Record the result here.** Include the generation table, the exam, what each promotion changed in `src/`, and whether Sonnet growth produced solvers that also help on levels they were not written for.
+
+Open questions for later: whether dedicated per-level solvers generalize (a second track of another category would test transfer), and whether a full Codex generation works (its backend is verified only up to the provider answering).

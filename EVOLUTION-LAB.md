@@ -23,7 +23,7 @@ The body is the archived `src/` tree, not the model weights, the running process
 
 A track is one category of work, such as data processing, split into ordered levels. Each level adds a requirement rather than more volume or waiting: a task may still finish in seconds while asking for more. Short trials mean more generations per hour, so tracks contain no tasks that idle on slow I/O. Long-running workloads belong in a separate benchmark, not in the learning loop. Every level is a generator that writes fresh, small inputs for each trial and states the exact expected result, so holdouts never run out and nothing can be memorized.
 
-The first track, `data`, has eleven levels. The last three were added after the first pilot, where the seed passed almost everything. Their difficulty for the current model is measured by the first checks that reach them:
+The first track, `data`, has eleven levels. The last three were added after the first pilot, where the seed passed almost everything. On the Claude subscription, they still did not separate bodies: with Haiku at low effort, the seed passed `fx-ledger` and `build-order` on their first checks and `dst-shifts` four times out of five. Harder levels are the [next step](BOOTSTRAP.md#next-lab-session-harder-levels-then-grow-with-sonnet).
 
 | Level | New requirement |
 |---|---|

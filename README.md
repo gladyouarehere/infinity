@@ -236,7 +236,7 @@ python3 lab/lab.py status                            # the dashboard's data as J
 python3 lab/lab.py stop                              # remove leftover lab containers
 ```
 
-For the next benchmark session, see the [Anthropic pilot and feedback-loop plan](BOOTSTRAP.md#next-lab-session-close-the-benchmark-feedback-loop).
+For the next lab session, see [harder levels, then grow with Sonnet](BOOTSTRAP.md#next-lab-session-harder-levels-then-grow-with-sonnet) and the [Claude subscription track run](BOOTSTRAP.md#claude-subscription-track-run) it builds on. The older [Anthropic pilot and feedback-loop plan](BOOTSTRAP.md#next-lab-session-close-the-benchmark-feedback-loop) is kept for reference.
 
 Frozen bodies are indexed under [`lab/genomes/`](lab/genomes/). To restart from an archived body, use `./lab.sh --from-genome g3-a --levels 5-reuse`. See [backup and rollback](EVOLUTION-LAB.md#backup-and-rollback) for what goes into Git and when a restored body must pass a new check.
 Use `--repair ID --goals FILE` to give a draft another attempt against the unchanged champion. `--csv-holdout` adds a fresh CSV task without dropping the configured checks.
