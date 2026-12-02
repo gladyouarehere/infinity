@@ -682,8 +682,11 @@ class TrackTests(unittest.TestCase):
             for path in ("start.sh", "boot.lisp", "src/load.lisp", "tests/run.lisp", "web/index.html",
                          "desktop/client.lisp", "desktop.lisp", "infinity-live.asd"):
                 self.assertTrue((target / path).is_file(), path)
-            for path in ("README.md", "BOOTSTRAP.md", "EVOLUTION-LAB.md", "Research-Paper", "lab", "evaluation", ".env"):
+            for path in ("README.md", "BOOTSTRAP.md", "EVOLUTION-LAB.md", "Research-Paper", "lab", "evaluation", ".env", ".tickets"):
                 self.assertFalse((target / path).exists(), path)
+            suite_target = Path(temp) / "suite"
+            snapshot_base(suite_target, track=False)
+            self.assertFalse((suite_target / ".tickets").exists())
 
     def test_draft_selection_skips_zero_solve_bodies_keeps_best_across_generations_and_uses_holdout(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
