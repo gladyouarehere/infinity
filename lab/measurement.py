@@ -470,8 +470,11 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
     if required and jobs and required.get(jobs[0][0]) == counts[jobs[0][0]]:
         run_pair(0, *jobs[0])
         jobs = jobs[1:]
+    indexed = [(index + 1 if required else index, *job) for index, job in enumerate(jobs)]
+    if not required and parallel > 1:
+        indexed.reverse()  # harder tasks sit last in tracks and holdouts; starting them first shrinks the parallel tail
     pool = ThreadPoolExecutor(max_workers=parallel)
-    futures = [pool.submit(run_pair, index + 1 if required else index, *job) for index, job in enumerate(jobs)]
+    futures = [pool.submit(run_pair, *job) for job in indexed]
     try:
         for future in futures:
             future.result()

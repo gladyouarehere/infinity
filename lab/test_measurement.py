@@ -129,6 +129,37 @@ class MeasurementTests(unittest.TestCase):
                 self.compare("5-reuse", 1, backend="codex")
         self.assertFalse((self.root / "report/summary.json").exists())
 
+    def test_parallel_paired_grading_starts_later_tasks_first_while_keeping_pair_order(self):
+        started, seen, lock, gate = [], set(), threading.Lock(), threading.Barrier(2)
+
+        def run_trial(genome, files, fixture, directory, turn, expected, **settings):
+            pair = (directory.parent.parent.name, directory.parent.name)
+            wait = False
+            with lock:
+                if pair not in seen:
+                    seen.add(pair)
+                    if len(started) < 2:
+                        started.append(pair)
+                        wait = True
+            if wait:
+                gate.wait(timeout=2)
+            return {"solved": True, "seconds": 10, "usd": .01}
+
+        cases = measurement.suite_cases(["5-reuse"], 2, csv_holdout=True)
+        spec = measurement.measurement_spec(["5-reuse"], 2, csv_holdout=True)
+        with patch.object(measurement, "run_trial", return_value={"solved": True, "seconds": 10, "usd": .01}):
+            measurement.compare_genomes(*self.genomes, self.root / "seq", key="unused", cases=cases, spec=spec,
+                                        memory="256m", cpus=1, variants=[130, 131], parallel=1)
+        with patch.object(measurement, "run_trial", side_effect=run_trial):
+            measurement.compare_genomes(*self.genomes, self.root / "par", key="unused", cases=cases, spec=spec,
+                                        memory="256m", cpus=1, variants=[130, 131], parallel=2)
+        self.assertEqual({task for task, _ in started}, {"csv-totals"})
+        for task in ("reuse", "csv-totals"):
+            for trial in ("trial-01", "trial-02"):
+                seq_pair = json.loads((self.root / "seq" / task / trial / "pair.json").read_text())
+                par_pair = json.loads((self.root / "par" / task / trial / "pair.json").read_text())
+                self.assertEqual(seq_pair, par_pair)
+
     def test_single_body_check_runs_trials_in_parallel_and_keeps_each_trial_in_place(self):
         both_running = threading.Barrier(2)
 

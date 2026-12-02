@@ -679,10 +679,49 @@ class TrackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)
             snapshot_base(target, track=True)
-            for path in ("start.sh", "boot.lisp", "src/load.lisp", "tests/run.lisp", "web/index.html"):
+            for path in ("start.sh", "boot.lisp", "src/load.lisp", "tests/run.lisp", "web/index.html",
+                         "desktop/client.lisp", "desktop.lisp", "infinity-live.asd"):
                 self.assertTrue((target / path).is_file(), path)
             for path in ("README.md", "BOOTSTRAP.md", "EVOLUTION-LAB.md", "Research-Paper", "lab", "evaluation", ".env"):
                 self.assertFalse((target / path).exists(), path)
+
+    def test_draft_selection_skips_zero_solve_bodies_keeps_best_across_generations_and_uses_holdout(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lab = Lab.__new__(Lab)
+        lab.archive_dir, lab.track = root / "archive", TRACKS["data"]
+        lab.champion, lab.generation = {"id": "g1-a", "digest": "aa"}, 1
+        lab.track_state = {"mastered": ["log-counts"], "stall": 0, "history": [], "level": 1}
+        level, plan = TRACKS["data"][1], [["csv-totals", 5], ["log-counts", 2]]
+
+        def body(oid, csv_solved, log_solved=1, holdout=None):
+            entry = {"id": oid, "score": {"tasks": {
+                "csv-totals": {"solved": csv_solved, "trials": 5, "failures": []},
+                "log-counts": {"solved": log_solved, "trials": 1, "failures": []}}}}
+            if holdout is not None:
+                solved, usd = holdout
+                score = {"solved": solved, "trials": 12, "usd": usd, "seconds": 40.0,
+                         "paired": {"trials": 12, "usd": usd, "seconds": 40.0}}
+                entry["holdout"] = {"score": score, "champion": score}
+            return entry
+
+        # A broken 0-solve body is never continued as a draft.
+        lab.generation = 2
+        lab.after_generation(level, {"winner": None, "tested": [body("g2-a", 0, 0)]}, plan)
+        self.assertIsNone(lab.track_state["last_generation"]["draft"])
+
+        # Among two check-passing bodies that lost holdout, the stronger hidden-task body becomes the draft.
+        lab.generation = 3
+        lab.after_generation(level, {"winner": None, "tested": [
+            body("g3-a", 5, 1, holdout=(10, 0.008)), body("g3-b", 5, 1, holdout=(12, 0.009))]}, plan)
+        self.assertEqual(lab.track_state["last_generation"]["draft"], "g3-b")
+
+        # A weaker next generation or an empty generation preserves the stronger earlier draft.
+        lab.generation = 4
+        lab.after_generation(level, {"winner": None, "tested": [body("g4-a", 2, 1)]}, plan)
+        self.assertEqual(lab.track_state["last_generation"]["draft"], "g3-b")
+        lab.generation = 5
+        lab.after_generation(level, {"winner": None, "tested": []}, plan)
+        self.assertEqual(lab.track_state["last_generation"]["draft"], "g3-b")
 
     def test_track_grades_children_alone_feeds_back_their_failures_and_stops_on_a_plateau(self):
         directory = tempfile.TemporaryDirectory()
@@ -882,6 +921,37 @@ class TrackTests(unittest.TestCase):
             result = lab.hidden_comparison("g1-a", "g2-a", "r")
         self.assertEqual(measure.call_args_list[1].args, ("g1-a", "g2-a", "r-retry", ["ledger-cents"]))
         self.assertEqual((result["qualified"], result["retry"]["champion"]), (False, second[0]))
+
+    def test_hidden_comparison_skips_retries_that_cannot_change_the_verdict(self):
+        lab = Lab.__new__(Lab)
+        lab.measurement = {"holdout": holdout_spec(3, backend="claude", track="data-transfer")}
+        paired = {"usd": 1.0, "seconds": 10.0}
+        # Already rejected on paired latency: skip retry even though another task had a miss.
+        slow_first = (
+            {"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 2, "trials": 3}},
+             "paired": paired},
+            {"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 3, "trials": 3}},
+             "paired": paired, "repeatable": {"usd": True, "seconds": False},
+             "latency_pairs": {"sum-amounts": {"both_solved": 3, "slower": 2},
+                               "ledger-cents": {"both_solved": 2, "slower": 0}}})
+        with patch.object(Lab, "measure_holdout", return_value=slow_first) as measure:
+            result = lab.hidden_comparison("g1-a", "g2-a", "r-slow")
+        self.assertEqual(measure.call_count, 1)
+        self.assertFalse(result["qualified"])
+        self.assertIn("slower", result["reason"])
+
+        # A task where both sides already missed > 1 inputs is already failed for both and is not retried.
+        lab.measurement = {"holdout": holdout_spec(3, backend="claude")}
+        both_failed = (
+            {"tasks": {"sum-amounts": {"solved": 1, "trials": 3}, "ledger-cents": {"solved": 2, "trials": 3}},
+             "paired": paired},
+            {"tasks": {"sum-amounts": {"solved": 1, "trials": 3}, "ledger-cents": {"solved": 3, "trials": 3}},
+             "paired": paired, "repeatable": {"usd": False, "seconds": False}})
+        retry = ({"tasks": {"ledger-cents": {"solved": 3, "trials": 3}}},
+                 {"tasks": {"ledger-cents": {"solved": 3, "trials": 3}}})
+        with patch.object(Lab, "measure_holdout", side_effect=[both_failed, retry]) as measure:
+            lab.hidden_comparison("g1-a", "g2-a", "r-both-failed")
+        self.assertEqual(measure.call_args_list[1].args, ("g1-a", "g2-a", "r-both-failed-retry", ["ledger-cents"]))
 
     def test_transfer_requires_a_paired_holdout_and_describes_its_latency_threshold(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

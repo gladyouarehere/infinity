@@ -378,8 +378,8 @@ def rank_key(meta):
 
 def snapshot_base(target, *, track=False):
     """Track growth gets the runtime and its tests. Research notes describe hidden grading cases."""
-    paths = (["--", "boot.lisp", "start.sh", "stop.sh", "gui-socket.sh", "src", "web", "test", "tests",
-              "benchmark", "benchmarks"] if track else [])
+    paths = (["--", "boot.lisp", "start.sh", "stop.sh", "gui-socket.sh", "src", "web", "desktop", "desktop.lisp",
+              "infinity-live.asd", "test", "tests", "benchmark", "benchmarks"] if track else [])
     listed = subprocess.run(["git", "ls-files", "-z", *paths], cwd=ROOT, capture_output=True, check=True).stdout
     for raw in listed.split(b"\0"):
         rel = raw.decode()
@@ -579,14 +579,19 @@ class Lab:
             variants=[0] * spec["trials"], resume=True, parallel=self.args.parallel, login=self.login)
 
     def hidden_comparison(self, incumbent, candidate, report):
-        """Both bodies on the hidden tasks; every task with an unsolved input runs once more on both."""
+        """Both bodies on the hidden tasks; undecided tasks with a miss run once more on both."""
         champion, body = self.measure_holdout(incumbent, candidate, report)
-        again = [task for task in sorted(champion["tasks"]) if any(
-            side["tasks"][task]["solved"] < side["tasks"][task]["trials"] for side in (champion, body))]
+        max_slowdown = self.measurement["holdout"].get("max_slowdown_percent")
+        already_slow = max_slowdown is not None and any(
+            body["latency_pairs"][task]["slower"] >= max(2, champion["tasks"][task]["trials"] // 2 + 1)
+            for task in champion["tasks"])
+        again = [] if already_slow else [
+            task for task in sorted(champion["tasks"])
+            if any(side["tasks"][task]["solved"] < side["tasks"][task]["trials"] for side in (champion, body))
+            and not all(side["tasks"][task]["trials"] - side["tasks"][task]["solved"] > 1 for side in (champion, body))]
         retry = self.measure_holdout(incumbent, candidate, f"{report}-retry", again) if again else None
         return {"champion": champion, "score": body, **({"retry": {"champion": retry[0], "score": retry[1]}} if retry else {}),
-                **hidden_verdict(champion, body, retry,
-                                 max_slowdown_percent=self.measurement["holdout"].get("max_slowdown_percent"))}
+                **hidden_verdict(champion, body, retry, max_slowdown_percent=max_slowdown)}
 
     def measure_generation(self, plan=None, pending=None):
         """Grade this generation's distinct bodies. Suite mode pairs each with the champion; a track grades each
@@ -950,13 +955,34 @@ class Lab:
             return
         state["stall"] += 1
         tested = result["tested"]
+        required = self.required(plan)
 
         def progress(meta):
             tasks = meta["score"]["tasks"]
-            return (tasks[level.name]["solved"], sum(tasks[name]["solved"] > 0 for name, _ in plan[1:]))
+            holdout = meta.get("holdout")
+            if holdout:
+                hscore = holdout["score"]
+                paired = hscore["paired"]
+                used = paired.get(efficiency_metric(hscore))
+                hkey = (hscore["solved"], 1 if used is not None else 0, -(used or 0), -paired["seconds"])
+            else:
+                hkey = (-1, 0, 0, 0)
+            return [int(meets(meta["score"], required)), tasks[level.name]["solved"],
+                    sum(tasks[name]["solved"] > 0 for name, _ in plan[1:]), *hkey]
 
-        # One slot can build on unfinished source. The champion is still the grading opponent.
-        drafts = [meta for meta in tested if meta.get("status") not in ("dead", "hung")]
+        # One slot can continue unfinished source that solved at least one input; keep the best draft across attempts.
+        drafts = [meta for meta in tested
+                  if meta.get("status") not in ("dead", "hung") and meta["score"]["tasks"][level.name]["solved"] > 0]
+        previous = state.get("last_generation")
+        best_draft, best_rank = (
+            (previous.get("draft"), previous["draft_rank"])
+            if previous and previous["champion"] == self.champion["id"] and previous["level"] == level.name
+            and previous.get("draft") and previous.get("draft_rank") else (None, None))
+        if drafts:
+            picked = max(drafts, key=progress)
+            rank = progress(picked)
+            if best_rank is None or rank >= best_rank:
+                best_draft, best_rank = picked["id"], rank
         # Facts for the next goal: what this champion's children already tried, not how to do better.
         state["last_generation"] = {
             "generation": self.generation, "champion": self.champion["id"], "level": level.name, "bodies": len(tested),
@@ -965,7 +991,8 @@ class Lab:
                          for name, stats in meta["score"]["tasks"].items() for note in stats["failures"]][:6],
             "cases": [case for meta in tested for case in self.failed_cases(meta.get("report"))][:FAILURE_CASES],
             "holdout": [_hidden_entry(meta["holdout"]) for meta in tested if meta.get("holdout")],
-            "draft": max(drafts, key=progress)["id"] if drafts else None,
+            "draft": best_draft,
+            **({"draft_rank": best_rank} if best_rank is not None else {}),
         }
         state["history"].append({"generation": self.generation, "level": level.name, "bodies": len(tested),
                                  "event": "no winner" if tested else "no distinct body"})
