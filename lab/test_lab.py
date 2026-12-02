@@ -12,6 +12,7 @@ from genome import copy_genome, export_genome, import_genome
 from claude_relay import ClaudeQuotaError, ClaudeRelayError
 from codex_relay import CodexQuotaError
 from lab import hidden_verdict, CodexRelayError, Lab, QUOTA_FALLBACK_SECONDS, Organism, improves, main, prepare_state, quota_block, rank_key
+from lab import snapshot_base
 from tracks import HOLDOUT_TASKS, TRACKS, holdout_spec, track_spec
 
 
@@ -276,6 +277,27 @@ class SelectionTests(unittest.TestCase):
         archived = next(meta for meta in self.lab.archive() if meta["id"] == body["id"])
         self.assertEqual(archived["duplicate_of"], "seed")
         self.assertNotIn("score", archived)
+
+    def test_short_growth_continues_one_draft_and_skips_an_unchanged_repair(self):
+        lab = self.lab
+        draft = self.archive("g1-a", 1, "partial")
+        lab.track = TRACKS["data"]
+        lab.level = lab.track[0]
+        lab.generation = 2
+        lab.backend = "opencode"
+        lab.args.population = 2
+        lab.track_state = {"last_generation": {"champion": "seed", "level": lab.level.name, "draft": draft["id"]}}
+        with patch.object(lab, "spawn") as spawn, patch.object(lab, "grow"):
+            lab.grow_generation("seed")
+        self.assertEqual([call.args[:2] for call in spawn.call_args_list], [(0, "seed"), (1, "g1-a")])
+        unchanged = self.archive("g2-b", 2, "partial")
+        lab.save_meta({**unchanged, "parent": "g1-a"})
+        with patch.object(lab, "measure", side_effect=AssertionError("unchanged draft graded again")):
+            result = lab.measure_generation([[lab.level.name, 5]])
+        self.assertIsNone(result["winner"])
+        self.assertEqual(lab.archived_genome("g2-b")["duplicate_of"], "g1-a")
+        lab.level = lab.track[1]
+        self.assertIsNone(lab.repair_parent())
 
     def test_restore_from_git_backup_requires_current_correctness_but_not_a_speed_win(self):
         lab = self.lab
@@ -653,13 +675,22 @@ class BackendTests(unittest.TestCase):
 
 
 class TrackTests(unittest.TestCase):
+    def test_growth_workspace_excludes_reports_that_name_hidden_tasks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp)
+            snapshot_base(target, track=True)
+            for path in ("start.sh", "boot.lisp", "src/load.lisp", "tests/run.lisp", "web/index.html"):
+                self.assertTrue((target / path).is_file(), path)
+            for path in ("README.md", "BOOTSTRAP.md", "EVOLUTION-LAB.md", "Research-Paper", "lab", "evaluation", ".env"):
+                self.assertFalse((target / path).exists(), path)
+
     def test_track_grades_children_alone_feeds_back_their_failures_and_stops_on_a_plateau(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         lab = Lab.__new__(Lab)
         lab.archive_dir = Path(directory.name) / "archive"
-        lab.args = SimpleNamespace(track="data", trials=5, patience=2, generations=0, exam=True,
-                                   from_seed=True, from_genome=None, population=2)
+        lab.args = SimpleNamespace(track="data", trials=5, patience=2, generations=0, exam=None,
+                                   from_seed=True, from_genome=None, population=2, minutes=5)
         lab.track, lab.measurement = TRACKS["data"], track_spec("data", 5, backend="codex")
         lab.model, lab.effort = "gpt-6-luna", "max"
         lab.champion, lab.generation, lab.track_state, lab.level = {"id": "g1-a", "digest": "aa"}, 1, None, None
@@ -676,9 +707,9 @@ class TrackTests(unittest.TestCase):
         ])
         generations = iter([
             {"winner": None, "baseline": None, "tested": [
-                {"score": {"tasks": {"csv-totals": task(3, ["wrong or missing totals.json"], trials=4, skipped=1),
+                {"id": "g2-a", "score": {"tasks": {"csv-totals": task(3, ["wrong or missing totals.json"], trials=4, skipped=1),
                                      "log-counts": task(0, trials=0, skipped=2)}}},
-                {"score": {"tasks": {"csv-totals": task(1, ["ran out of time"], trials=2, skipped=3),
+                {"id": "g2-b", "score": {"tasks": {"csv-totals": task(1, ["ran out of time"], trials=2, skipped=3),
                                      "log-counts": task(0, trials=0, skipped=2)}}}]},
             {"winner": None, "baseline": None, "tested": []},
         ])
@@ -705,16 +736,17 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(plans, [[["csv-totals", 5], ["log-counts", 2]]] * 2)
         first, second = (goal for _, goal in goals)
         self.assertIn(f"level 2 of {len(TRACKS['data'])}", first)
-        self.assertIn("This generation grows 2 organisms, you among them, from the same body with the same model "
-                      "(gpt-6-luna at max effort)", first)
+        self.assertIn("all start from the champion", first)
+        self.assertIn("growth window is 5 minutes", first)
+        self.assertIn("one starts from the measured draft g2-a", second)
         self.assertIn("with gpt-6.2-sol at high effort, the same for every body", first)
         self.assertNotIn("hidden tasks", first)
         self.assertIn("up to 2 new inputs of each mastered level (log-counts)", first)
         self.assertIn("5 of 5 inputs solved, median 5 s and 1,600 tokens", first)
         self.assertIn("Regressions on mastered levels: log-counts: 0 of 2 solved", first)
         self.assertNotIn("Previous generation", first)
-        self.assertIn("Previous generation: 2 changed bodies grown from this body took the same check and none "
-                      "passed; the best solved 3 of the 5 inputs", second)
+        self.assertIn("Previous generation: 2 changed bodies took the same check and none "
+                      "qualified for promotion; the best solved 3 of the 5 inputs", second)
         self.assertIn("csv-totals: wrong or missing totals.json; csv-totals: ran out of time", second)
         self.assertEqual([parent for parent, _ in goals], ["g1-a", "g1-a"])
         self.assertEqual(exams, [(None, "g1-a", [[level.name, 5] for level in TRACKS["data"]], None)])
@@ -730,7 +762,7 @@ class TrackTests(unittest.TestCase):
             lab = Lab.__new__(Lab)
             lab.archive_dir, lab.track, lab.bred, lab.generation = Path(temp) / "archive", TRACKS["data"], 0, 11
             lab.publish = lambda: None
-            lab.args = SimpleNamespace(track="data", patience=5, generations=20, exam=True, from_seed=False, from_genome=None)
+            lab.args = SimpleNamespace(track="data", patience=5, generations=20, exam=None, from_seed=False, from_genome=None)
             lab.champion = {"id": "g11-b", "digest": "d11"}
             Path(temp, "track.json").write_text(json.dumps({"track": "data", "start": "seed", "level": len(TRACKS["data"]), "mastered": [],
                 "report": None, "stall": 0, "history": [{"event": "stopped", "reason": "track complete"}]}))
@@ -743,11 +775,35 @@ class TrackTests(unittest.TestCase):
                 lab.run_track(None)
             exam.assert_called_once_with("track complete")
 
+    def test_generation_limit_defers_exam_unless_requested_and_resumes_a_pending_exam(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lab = Lab.__new__(Lab)
+            lab.archive_dir, lab.track = Path(temp) / "archive", TRACKS["data"]
+            lab.bred, lab.generation, lab.champion = 1, 7, {"id": "g7-a", "digest": "abc"}
+            lab.args = SimpleNamespace(track="data", patience=5, generations=1, exam=None,
+                                       from_seed=False, from_genome=None)
+            lab.track_state = {"track": "data", "level": 1, "stall": 0, "history": []}
+            lab.save_track_state()
+            with patch.object(lab, "final_exam") as exam:
+                lab.run_track(None)
+                exam.assert_not_called()
+                reason = "generation limit of this run"
+                self.assertEqual(lab.track_state["history"][-1]["reason"], reason)
+                lab.args.exam = True
+                lab.run_track(None)
+                exam.assert_called_once_with(reason)
+                exam.reset_mock()
+                lab.track_state["pending_measurement"] = {"report": "exam-seed-g7-a-123"}
+                lab.save_track_state()
+                lab.args.exam, lab.bred = False, 0
+                lab.run_track(None)
+                exam.assert_called_once_with(reason)
+
     def test_a_track_promotion_needs_a_repeatable_win_over_the_champion_on_hidden_tasks(self):
         with tempfile.TemporaryDirectory() as temp:
             lab = Lab.__new__(Lab)
             lab.archive_dir = Path(temp) / "archive"
-            lab.args = SimpleNamespace(track="data", trials=5, population=2, patience=5)
+            lab.args = SimpleNamespace(track="data", trials=5, population=2, patience=5, minutes=5)
             lab.track, lab.level, lab.model, lab.effort = TRACKS["data"], TRACKS["data"][0], "gpt-6-luna", "max"
             lab.measurement = {**track_spec("data", 5, backend="codex"), "holdout": holdout_spec(3, backend="codex")}
             lab.champion, lab.generation, lab.publish = {"id": "g1-a", "digest": "aa"}, 2, lambda: None
@@ -815,6 +871,7 @@ class TrackTests(unittest.TestCase):
 
     def test_the_hidden_comparison_repeats_only_tasks_with_a_miss(self):
         lab = Lab.__new__(Lab)
+        lab.measurement = {"holdout": holdout_spec(3, backend="claude")}
         paired = {"usd": 1.0, "seconds": 10.0}
         first = ({"tasks": {"sum-amounts": {"solved": 3, "trials": 3}, "ledger-cents": {"solved": 2, "trials": 3}},
                   "paired": paired},
@@ -826,19 +883,40 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(measure.call_args_list[1].args, ("g1-a", "g2-a", "r-retry", ["ledger-cents"]))
         self.assertEqual((result["qualified"], result["retry"]["champion"]), (False, second[0]))
 
-    def test_a_level_the_champion_passes_alone_is_still_contested_on_hidden_tasks(self):
+    def test_transfer_requires_a_paired_holdout_and_describes_its_latency_threshold(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = SimpleNamespace(track="data-transfer", levels="", trials=3, backend="codex", model=None,
+                               effort=None, state_dir=root, minutes=5, population=1, holdout=False, holdout_trials=2)
+        with self.assertRaisesRegex(ValueError, "requires --holdout"):
+            Lab(args)
+        args.holdout, args.holdout_trials = True, 1
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            Lab(args)
+        args.holdout_trials = 2
+        lab = Lab(args)
+        self.assertEqual(lab.measurement["holdout"]["max_slowdown_percent"], 10)
+        self.assertNotIn("max_slowdown_percent", holdout_spec(2, backend="codex"))
+        facts = " ".join(lab.competition_facts())
+        self.assertIn("needs 2 first-round pairs solved by both bodies", facts)
+        self.assertIn("more than 10% longer on 2 such pairs", facts)
+
+    def test_mastered_levels_advance_immediately_unless_contests_are_requested(self):
         with tempfile.TemporaryDirectory() as temp:
             lab = Lab.__new__(Lab)
             lab.archive_dir, lab.generation = Path(temp) / "archive", 3
-            lab.args = SimpleNamespace(track="data", trials=5, population=2)
+            lab.args = SimpleNamespace(track="data", trials=5, population=2, contest_mastered=False, minutes=5)
             lab.track, lab.model, lab.effort = TRACKS["data"], "gpt-6-luna", "max"
             lab.measurement = {**track_spec("data", 5, backend="codex"), "holdout": holdout_spec(3, backend="codex")}
             lab.champion = {"id": "g2-a", "digest": "aa"}
-            lab.track_state = {"mastered": ["log-counts"], "stall": 0, "history": [], "level": 1, "report": None}
             plan = [["csv-totals", 5], ["log-counts", 2]]
             score = {"tasks": {"csv-totals": {"solved": 5, "trials": 5, "total_tokens": 700, "seconds": 9.0, "failures": []},
                                "log-counts": {"solved": 1, "trials": 1, "total_tokens": 500, "seconds": 4.0, "failures": []}}}
-            lab.note(TRACKS["data"][1], score, "check", plan)
+            for contest_mastered in (False, True):
+                lab.args.contest_mastered = contest_mastered
+                lab.track_state = {"mastered": ["log-counts"], "stall": 0, "history": [], "level": 1, "report": None}
+                lab.note(TRACKS["data"][1], score, "check", plan)
+                self.assertEqual("contest" in lab.track_state, contest_mastered)
+                self.assertEqual(lab.track_state["mastered"], ["log-counts", "csv-totals"])
             contest = lab.track_state["contest"]
             self.assertEqual((lab.track_state["level"], contest["level"], contest["plan"]), (2, "csv-totals", plan))
             goal = lab.contest_goal(TRACKS["data"][1], "Read data/sales.csv ...", contest)
@@ -858,7 +936,7 @@ class TrackTests(unittest.TestCase):
             root = Path(temp)
             lab = Lab.__new__(Lab)
             lab.archive_dir, lab.track, lab.level = root / "archive", TRACKS["data"], TRACKS["data"][4]
-            lab.champion, lab.args = {"id": "seed"}, SimpleNamespace(track="data", trials=5, population=2)
+            lab.champion, lab.args = {"id": "seed"}, SimpleNamespace(track="data", trials=5, population=2, minutes=5)
             lab.measurement, lab.model, lab.effort = {"timeout": 60, "model": "m", "reasoning": "low"}, "g", "max"
             report = root / "measure" / "check-seed-nested-orders-1" / "nested-orders"
             for number, solved in ((1, False), (2, True)):
@@ -894,6 +972,28 @@ class TrackTests(unittest.TestCase):
             goal = lab.track_goal(lab.level, "Read data/orders.json ...")
             self.assertIn("lab-failures/ in this workspace holds 1 of these unsolved inputs", goal)
             self.assertIn("The expected results are not given.", goal)
+
+    def test_transfer_failure_replay_keeps_the_trial_paths_alongside_a_fresh_growth_example(self):
+        lab = Lab.__new__(Lab)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lab.archive_dir, lab.track = root / "archive", TRACKS["data-transfer"]
+        level = lab.track[3]  # join-orders, with two inputs and a repeated filename in the prompt
+        training = root / "growth"
+        growth_spec = level.make(training, "growth-18")
+        failed = level.make(root / "failed", 123)
+        output = next(iter(failed["expected"]))
+        artifacts = root / "outputs"
+        artifacts.mkdir()
+        (artifacts / output).write_text("{}")
+        lab.failure_cases = lambda: [{"task": level.name, "variant": 123, "note": f"{output}: missing keys",
+                                      "outputs": "outputs"}]
+        lab.write_failures(training)
+        replay = training / "lab-failures" / f"1-{level.name}"
+        self.assertIn(failed["prompt"], (replay / "lab-failure.txt").read_text())
+        self.assertEqual((replay / "body-output" / output).read_text(), "{}")
+        for name, contents in failed["files"].items():
+            self.assertEqual((replay / name).read_bytes(), contents.encode("utf-8"))
+            self.assertNotIn(name, growth_spec["files"])
 
     def test_track_generation_grades_children_alone_and_prefers_the_leaner_qualifier(self):
         directory = tempfile.TemporaryDirectory()

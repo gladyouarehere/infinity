@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "watcher"))
 from claude_relay import GROWTH_LIMITS, SUBSCRIPTION, ClaudeLogin, ClaudeQuotaError, ClaudeRelayError, claude_socket
 from codex_relay import CodexQuotaError, CodexRelayError, codex_socket, quota_reset
 from sandbox import GROWTH_RELAY, RELAY_SOCKET, _relay as provider_relay
-from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record
+from genome import checked_id, copy_genome, copy_verified, export_genome, import_genome, read_record, snapshot_workspace
 from measurement import (compare_genomes, csv_fixture, failure_note, measurement_spec, meets, seed_growth_goal,
                          suite_cases)
 from track_measure import measure_track
@@ -55,6 +55,7 @@ QUOTA_TEXT = re.compile(r"usage limit|rate limit|limit reached|hit your limit|ou
 QUOTA_FALLBACK_SECONDS = 900
 MAX_QUOTA_WAIT_MINUTES = 300  # sleep through the short subscription window; a longer one belongs to the user too
 TRACK_TRIALS = 5              # inputs of the current level; failures end a check early, so passing is the costly case
+TRACK_MINUTES = 5             # active growth time shared by the cohort, independent of the level
 REGRESSION_TRIALS = 2         # inputs of each mastered level; one must pass, the second only runs after a failure
 INHERITANCE_FACT = "In this lab your children inherit only your src/ tree. They start with a fresh workspace and journal."
 CLAUDE_GROWTH = ("claude-sonnet-5-5", "medium")  # organisms change the body; grading keeps the measured preset
@@ -261,7 +262,7 @@ class Organism:
     def usage(self):
         if self.relay is None:
             return self.view.usage
-        if hasattr(self.relay, "spent"):  # Claude: the body's own counts, with the relay's trusted cost
+        if hasattr(self.relay, "spent"):  # Claude and OpenCode report growth cost in dollars.
             return {**self.view.usage, "cost": self.relay.spent()}
         return {"total_tokens": self.relay.metrics()[0]}
 
@@ -310,7 +311,7 @@ def improves(candidate, baseline):
             and candidate["seconds"] <= 0.9 * baseline["seconds"] and used <= old)
 
 
-def hidden_verdict(champion, body, retry=None):
+def hidden_verdict(champion, body, retry=None, *, max_slowdown_percent=None):
     """Decide a paired comparison on the hidden tasks. A task where either side left an input unsolved ran a second
     time (RETRY: champion and body scores of that round). A side fails a task only if it left more than one of all
     its inputs unsolved, so a single flaky miss decides nothing. The body qualifies if it fails no task the champion
@@ -327,6 +328,19 @@ def hidden_verdict(champion, body, retry=None):
     won = [task for task in tasks if failed(champion, retry_champion, task) and not failed(body, retry_body, task)]
     if lost:
         return {"qualified": False, "reason": "fails " + ", ".join(lost)}
+    if max_slowdown_percent is not None:
+        for task in tasks:
+            threshold = max(2, champion["tasks"][task]["trials"] // 2 + 1)
+            pairs = body["latency_pairs"][task]
+            if pairs["slower"] >= threshold:
+                return {"qualified": False, "reason": f"more than {max_slowdown_percent}% slower on "
+                        f"{pairs['slower']} pairs of {task}",
+                        "timing_feedback": f"over {max_slowdown_percent}% slower on {pairs['slower']} "
+                                           "paired inputs of one hidden task"}
+            if pairs["both_solved"] < threshold and not failed(champion, retry_champion, task):
+                return {"qualified": False, "reason": f"insufficient paired solves on {task} for timing",
+                        "timing_feedback": f"only {pairs['both_solved']} of {threshold} needed timing pairs "
+                                           "on one hidden task"}
     if won:
         return {"qualified": True, "reason": "passes " + ", ".join(won) + ", which the champion fails"}
     metric = efficiency_metric(body)
@@ -351,7 +365,8 @@ def _hidden_entry(holdout):
     paired, previous = score["paired"], champion["paired"]
     return {"solved": score["solved"], "trials": score["trials"], "metric": metric, "used": paired[metric],
             "seconds": paired["seconds"], "champion_solved": champion["solved"], "champion_used": previous[metric],
-            "champion_seconds": previous["seconds"], "paired_trials": paired["trials"]}
+            "champion_seconds": previous["seconds"], "paired_trials": paired["trials"],
+            **({"timing_feedback": holdout["timing_feedback"]} if "timing_feedback" in holdout else {})}
 
 
 def rank_key(meta):
@@ -361,9 +376,11 @@ def rank_key(meta):
     return -score["solved"], used if used is not None else float("inf"), score["seconds"]
 
 
-def snapshot_base(target):
-    """The tracked files as they are in the working tree, without the grader and the lab."""
-    listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
+def snapshot_base(target, *, track=False):
+    """Track growth gets the runtime and its tests. Research notes describe hidden grading cases."""
+    paths = (["--", "boot.lisp", "start.sh", "stop.sh", "gui-socket.sh", "src", "web", "test", "tests",
+              "benchmark", "benchmarks"] if track else [])
+    listed = subprocess.run(["git", "ls-files", "-z", *paths], cwd=ROOT, capture_output=True, check=True).stdout
     for raw in listed.split(b"\0"):
         rel = raw.decode()
         if not rel or rel.split("/", 1)[0] in NOT_INHERITED:
@@ -401,10 +418,12 @@ class Lab:
         if self.track:
             self.goals = []  # each generation's goal is written from the last measurement
             self.measurement = track_spec(args.track, args.trials, backend=self.backend)
+            if args.track == "data-transfer" and not getattr(args, "holdout", False):
+                raise ValueError("data-transfer requires --holdout for its paired response-time check")
             if getattr(args, "holdout", False):
                 if self.backend == "openrouter":
-                    raise ValueError("hidden-task comparisons run only on the Claude or Codex subscription")
-                self.measurement["holdout"] = holdout_spec(args.holdout_trials, backend=self.backend)
+                    raise ValueError("hidden-task comparisons require a subscription backend")
+                self.measurement["holdout"] = holdout_spec(args.holdout_trials, backend=self.backend, track=args.track)
         else:
             self.goals = [line.strip() for line in Path(args.goals).read_text(encoding="utf-8").splitlines()
                           if line.strip() and not line.lstrip().startswith("#")]
@@ -566,7 +585,8 @@ class Lab:
             side["tasks"][task]["solved"] < side["tasks"][task]["trials"] for side in (champion, body))]
         retry = self.measure_holdout(incumbent, candidate, f"{report}-retry", again) if again else None
         return {"champion": champion, "score": body, **({"retry": {"champion": retry[0], "score": retry[1]}} if retry else {}),
-                **hidden_verdict(champion, body, retry)}
+                **hidden_verdict(champion, body, retry,
+                                 max_slowdown_percent=self.measurement["holdout"].get("max_slowdown_percent"))}
 
     def measure_generation(self, plan=None, pending=None):
         """Grade this generation's distinct bodies. Suite mode pairs each with the champion; a track grades each
@@ -594,6 +614,10 @@ class Lab:
         if any(meta["digest"] != pending["bodies"][meta["id"]] for meta in cohort):
             raise ValueError("archived body changed during pending grading")
         seen = {champion["digest"]: incumbent}
+        # A repair must change its draft before it gets another draw of grading inputs.
+        if self.track:
+            for parent in {meta["parent"] for meta in cohort if meta.get("parent") not in (None, incumbent)}:
+                seen[self.archived_genome(parent)["digest"]] = parent
         eligible, champion_score, tested = [], None, []
         required = self.required(pending["cases"])
         opponent = None if required else incumbent
@@ -723,9 +747,7 @@ class Lab:
                                  "regressions": regressions,
                                  "event": "mastered" if mastered else "not yet"})
         if mastered:
-            if source == "check" and self.measurement.get("holdout"):
-                # The champion keeps its place only until a sibling body passes the same check and beats it on the
-                # hidden tasks: one contest generation per level it masters without growth.
+            if source == "check" and self.measurement.get("holdout") and self.args.contest_mastered:
                 state["contest"] = {"level": level.name, "plan": plan, "solved": task["solved"], "trials": task["trials"],
                                     "seconds": task["seconds"], "metric": metric, "used": task[metric]}
             state["mastered"].append(level.name)
@@ -749,8 +771,8 @@ class Lab:
         last = state.get("last_generation")
         if last and last["level"] == level.name and last["champion"] == self.champion["id"]:
             lines.append(
-                f"Previous generation: {last['bodies']} changed bodies grown from this body took the same check and "
-                f"none passed; the best solved {last['best']} of the {self.args.trials} inputs of this level before its "
+                f"Previous generation: {last['bodies']} changed bodies took the same check and "
+                f"none qualified for promotion; the best solved {last['best']} of the {self.args.trials} inputs of this level before its "
                 "check was decided." + (" Their unsolved inputs: " + "; ".join(last["failures"]) + "."
                                         if last["failures"] else "")
                 if last["bodies"] else "Previous generation: no grown body differed from this one.")
@@ -773,6 +795,7 @@ class Lab:
                              f"{entry['champion_seconds']:.0f} s"
                              + (f" (budget and time on {entry['paired_trials']} inputs both solved)"
                                 if "paired_trials" in entry and entry["paired_trials"] < entry["trials"] else "")
+                             + (f", {entry['timing_feedback']}" if "timing_feedback" in entry else "")
                              for entry in last["holdout"]) + ".")
         return "\n".join(lines + self.competition_facts())
 
@@ -796,10 +819,16 @@ class Lab:
 
     def competition_facts(self):
         hidden, lines = self.measurement.get("holdout"), []
+        draft = self.repair_parent()
+        parents = "all start from the champion"
+        if draft:
+            parents = f"one starts from the measured draft {draft}"
+            if self.args.population > 1:
+                parents += ", the others from the champion"
         lines.append(
-            f"This generation grows {self.args.population} organisms, you among them, from the same body with the same "
-            f"model ({self.model} at {self.effort} effort). At most one of the bodies they leave behind becomes the next "
-            "champion. Only the champion's src/ is grown from again; the other bodies are not continued. Checks run "
+            f"This generation grows {self.args.population} organisms; {parents}. "
+            f"The growth model is {self.model} at {self.effort} effort. The growth window is "
+            f"{self.args.minutes:g} minutes. At most one of their saved bodies becomes the next champion. Checks run "
             f"fresh instances of a saved body with {self.measurement['model']} at {self.measurement['reasoning']} "
             "effort, the same for every body.")
         if hidden:
@@ -813,10 +842,22 @@ class Lab:
                 "budget. Efficiency uses first-round inputs both bodies solved, with the gain repeated on most inputs "
                 "of one task. Qualifying bodies rank by first-round solves, then model budget, then time. If none qualifies, the "
                 "champion stays.")
+            if "max_slowdown_percent" in hidden:
+                needed = max(2, hidden["trials"] // 2 + 1)
+                lines.append(f"The time comparison needs {needed} first-round pairs solved by both bodies on each "
+                             f"hidden task the champion passes. Taking more than {hidden['max_slowdown_percent']}% "
+                             f"longer on {needed} such pairs of any one hidden task prevents promotion.")
             lines.append("Leave behind a body that passes the next check and wins this comparison.")
         else:
             lines.append("Leave behind a body that passes the next check with as little time and model budget as possible.")
         return lines
+
+    def repair_parent(self):
+        state = self.track_state or {}
+        last = state.get("last_generation")
+        if (last and not state.get("contest") and last["champion"] == self.champion["id"]
+                and last["level"] == self.level.name):
+            return last.get("draft")
 
     def after_contest(self, level, result):
         state = self.track_state
@@ -879,15 +920,16 @@ class Lab:
             self.goals = [f"{INHERITANCE_FACT}\n\n{self.track_goal(level, example)}"]
             self.grow_generation(self.champion["id"])
             self.grade_track_generation(level, plan)
-        reason = ("track complete" if state["level"] >= len(self.track) else
-                  f"no progress for {state['stall']} generations" if state["stall"] >= self.args.patience else
-                  "generation limit of this run")
+        complete = state["level"] >= len(self.track) and not state.get("contest")
+        plateau = state["stall"] >= self.args.patience
+        reason = ("track complete" if complete else f"no progress for {state['stall']} generations" if plateau
+                  else "generation limit of this run")
         if not self.bred and self.examined(reason):
             self.phase = f"{reason}; the exam of champion {self.champion['id']} is in track-report.json"
             return  # nothing changed since the last stop: no second exam of the same body
         state["history"].append({"generation": self.generation, "event": "stopped", "reason": reason})
         self.save_track_state()
-        if self.args.exam:
+        if self.args.exam is True or (self.args.exam is None and (complete or plateau)):
             self.final_exam(reason)
 
     def examined(self, reason):
@@ -908,6 +950,13 @@ class Lab:
             return
         state["stall"] += 1
         tested = result["tested"]
+
+        def progress(meta):
+            tasks = meta["score"]["tasks"]
+            return (tasks[level.name]["solved"], sum(tasks[name]["solved"] > 0 for name, _ in plan[1:]))
+
+        # One slot can build on unfinished source. The champion is still the grading opponent.
+        drafts = [meta for meta in tested if meta.get("status") not in ("dead", "hung")]
         # Facts for the next goal: what this champion's children already tried, not how to do better.
         state["last_generation"] = {
             "generation": self.generation, "champion": self.champion["id"], "level": level.name, "bodies": len(tested),
@@ -916,6 +965,7 @@ class Lab:
                          for name, stats in meta["score"]["tasks"].items() for note in stats["failures"]][:6],
             "cases": [case for meta in tested for case in self.failed_cases(meta.get("report"))][:FAILURE_CASES],
             "holdout": [_hidden_entry(meta["holdout"]) for meta in tested if meta.get("holdout")],
+            "draft": max(drafts, key=progress)["id"] if drafts else None,
         }
         state["history"].append({"generation": self.generation, "level": level.name, "bodies": len(tested),
                                  "event": "no winner" if tested else "no distinct body"})
@@ -981,9 +1031,12 @@ class Lab:
             self.publish()
             self.login.token(self.args.minutes * 60 + 300)  # one access token outlasts the whole growth phase
         self.organisms = []
+        draft = self.repair_parent() if self.track else None
+        if draft:
+            self.archived_genome(draft)
         with ExitStack() as stack:
             for i in range(self.args.population):
-                self.spawn(i, parent, stack)
+                self.spawn(i, draft if draft and i == self.args.population - 1 else parent, stack)
             self.grow()
             self.phase = "retiring"
             self.publish()
@@ -1230,7 +1283,7 @@ class Lab:
         base = self.state_dir / "base"
         if base.exists():
             shutil.rmtree(base)
-        snapshot_base(base)
+        snapshot_base(base, track=bool(self.track))
         if not (self.archive_dir / "seed").exists() and (self.backups / "seed.json").exists():
             import_genome(self.backups, self.archive_dir, "seed")
         if not (self.archive_dir / "seed").exists():
@@ -1295,7 +1348,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="grow, measure and select generation after generation")
     run.add_argument("--population", type=int, default=2)
-    run.add_argument("--minutes", type=float, default=30, help="growing time per generation, paused while the subscription refuses work")
+    run.add_argument("--minutes", type=float, help=f"active growth minutes per generation (track: {TRACK_MINUTES}, manual suite: 30)")
     run.add_argument("--generations", type=int, default=1, help="default: one generation; 0 runs until stopped")
     source = run.add_mutually_exclusive_group()
     source.add_argument("--from-seed", action="store_true", help="start a new lineage from the frozen seed without deleting the archive")
@@ -1306,9 +1359,11 @@ def main():
     run.add_argument("--patience", type=int, default=5, help="track mode: stop after this many generations without progress")
     run.add_argument("--holdout", action=argparse.BooleanOptionalAction, default=True,
                      help="track mode: a body that passes a check must also beat the champion on hidden tasks of other kinds")
-    run.add_argument("--holdout-trials", type=int, default=3, help="paired trials per hidden task (default 3)")
-    run.add_argument("--exam", action=argparse.BooleanOptionalAction, default=True,
-                     help="track mode: end with an exam of the lineage's first body against its final champion")
+    run.add_argument("--holdout-trials", type=int, default=3, help="paired trials per hidden task (minimum 2, default 3)")
+    run.add_argument("--contest-mastered", action="store_true",
+                     help="track mode: grow a challenger generation on each level the champion already passes")
+    run.add_argument("--exam", action=argparse.BooleanOptionalAction,
+                     help="track mode: take the exam even at a generation limit; default: on completion or plateau")
     run.add_argument("--backend", choices=("claude", "codex", "opencode", "openrouter"), default="claude",
                      help="Claude subscription for both phases (default), the Codex subscription, the OpenCode Go "
                           "subscription (deepseek-v4.1-flash at max for both phases), or legacy Claude growth with "
@@ -1338,13 +1393,25 @@ def main():
     commands.add_parser("stop", help="remove leftover lab containers")
     archive = commands.add_parser("archive", help="export selected local genomes for review and Git backup")
     archive.add_argument("genomes", metavar="ID", nargs="+")
+    snapshot = commands.add_parser("snapshot", help="copy the current champion or a Git backup into a new runnable workspace")
+    snapshot.add_argument("destination", type=Path, help="a new directory for the personal harness")
+    snapshot.add_argument("--genome", metavar="ID", help="use this Git-backed genome from lab/genomes")
     args = parser.parse_args()
     args.state_dir = args.state_dir.expanduser().resolve()
+    if args.command == "run" and args.minutes is None:
+        args.minutes = TRACK_MINUTES if args.track else 30
     if args.command == "run" and args.trials is None:
         args.trials = TRACK_TRIALS if args.track else 3
     if args.command == "status":
         path = args.state_dir / "state.json"
         print(path.read_text(encoding="utf-8") if path.exists() else "{}")
+        return
+    if args.command == "snapshot":
+        try:
+            record = snapshot_workspace(ROOT, args.state_dir, args.destination, args.genome)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        print(f"{record['id']} ({record['digest']}) in {args.destination}")
         return
     if args.command == "view":  # needs no lock: it only reads what the lab writes
         live.serve(args.state_dir, args.port, lambda: live._read_json(args.state_dir / "state.json", {}) or {})
@@ -1361,6 +1428,8 @@ def main():
         parser.error("--repair needs exactly one generation")
     if args.command == "run" and args.track and (args.repair or args.levels or args.csv_holdout):
         parser.error("--track chooses its own tasks; do not combine it with --repair, --levels or --csv-holdout")
+    if args.command == "run" and args.contest_mastered and not (args.track and args.holdout):
+        parser.error("--contest-mastered requires --track and --holdout")
 
     try:
         prepare_state(args.state_dir)

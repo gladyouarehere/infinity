@@ -6,15 +6,17 @@ A level is a generator `make(work, variant)` that writes small input files into 
 from collections import namedtuple
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
+from functools import partial
 import heapq
 import json
+from pathlib import PurePosixPath
 import random
 from zoneinfo import ZoneInfo
 
 if __package__:
-    from .measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn, stage_fixture
+    from .measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn, stage_fixture, stage_spec
 else:
-    from measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn, stage_fixture
+    from measurement import LOG_GOAL, csv_fixture, grading_settings, log_fixture, spec_turn, stage_fixture, stage_spec
 
 TRACK_TIMEOUT = 60  # seconds per trial: levels grow in complexity, not in waiting time
 # Hidden tasks of other kinds than any track: an answer, a config edit, a bug fix and a bug hunt in a small repo.
@@ -26,10 +28,7 @@ Level = namedtuple("Level", "name title make")
 
 
 def _spec(work, prompt, files, expected):
-    for relative, text in files.items():
-        (work / relative).parent.mkdir(parents=True, exist_ok=True)
-        (work / relative).write_bytes(text.encode("utf-8"))
-    return {"prompt": prompt + UNCHANGED, "files": files, "expected": expected}
+    return stage_spec(work, {"prompt": prompt + UNCHANGED, "files": files, "expected": expected})
 
 
 def log_counts(work, variant):
@@ -665,6 +664,25 @@ def rate_limit(work, variant):
     }, {"limits.json": {"accepted_cost_by_user": spent, "rejected": rejected}})
 
 
+def transfer_fixture(level, work, variant):
+    """Keep the original data and answer while varying the locations named in this trial."""
+    spec = level.make(None, variant)
+    rng = random.Random(f"data-transfer/{level.name}/{variant}")
+    folder = f"batch-{rng.getrandbits(24):06x}"
+    names = {}
+    prompt = spec["prompt"]
+    for name in (*spec["files"], *spec["expected"]):
+        path = PurePosixPath(name)
+        filename = f"{path.stem}-{rng.getrandbits(24):06x}{path.suffix}"
+        names[name] = f"{folder}/{filename}" if name in spec["files"] else filename
+        # Some tasks refer to an input again by basename after introducing its full path.
+        prompt = prompt.replace(name, names[name]).replace(path.name, filename)
+    return stage_spec(work, {
+        "prompt": prompt, "files": {names[name]: data for name, data in spec["files"].items()},
+        "expected": {names[name]: value for name, value in spec["expected"].items()},
+    })
+
+
 TRACKS = {
     "data": (
         Level("log-counts", "count log levels and error users", log_counts),
@@ -683,6 +701,7 @@ TRACKS = {
         Level("rate-limit", "decide requests with exact token buckets, plan changes and a shared bucket", rate_limit),
     ),
 }
+TRACKS["data-transfer"] = tuple(level._replace(make=partial(transfer_fixture, level)) for level in TRACKS["data"])
 
 
 def track_spec(track, trials, *, backend="openrouter"):
@@ -699,13 +718,13 @@ def track_stages(track):
             for level in TRACKS[track]}
 
 
-def holdout_spec(trials, *, backend):
+def holdout_spec(trials, *, backend, track="data"):
     """Settings of the paired comparison on hidden tasks; part of a track lineage's measurement."""
     if trials < 2:
         raise ValueError("a repeatable gain needs at least two paired trials per hidden task")
     # v2: a single miss is rechecked before it decides.
     return {"protocol": "holdout-v2", "tasks": list(HOLDOUT_TASKS), "trials": trials, "timeout": HOLDOUT_TIMEOUT,
-            **grading_settings(backend)}
+            **({"max_slowdown_percent": 10} if track == "data-transfer" else {}), **grading_settings(backend)}
 
 
 def holdout_cases(trials):

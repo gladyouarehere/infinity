@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 import csv
+from decimal import Decimal
 from functools import partial
 import io
 import json
@@ -104,6 +105,16 @@ def measurement_spec(levels, trials, *, csv_holdout=False, backend="openrouter")
             **({"csv_holdout": True, "csv_format": "quoted-shuffled-v1"} if csv_holdout else {})}
 
 
+def stage_spec(work, spec):
+    """Write the declared input bytes. A generator can pass None to build a spec before choosing its paths."""
+    if work is not None:
+        for name, contents in spec["files"].items():
+            path = work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents.encode("utf-8"))
+    return spec
+
+
 def csv_fixture(work, variant):
     rng = random.Random(variant)
     relative = "data/sales.csv"
@@ -123,9 +134,7 @@ def csv_fixture(work, variant):
         total["units"] += units
         total["revenue_cents"] += units * price
     data = text.getvalue()
-    (work / relative).parent.mkdir(parents=True, exist_ok=True)
-    (work / relative).write_bytes(data.encode("utf-8"))
-    return {**TASKS["csv-totals"], "files": {relative: data}, "expected": {"totals.json": totals}}
+    return stage_spec(work, {**TASKS["csv-totals"], "files": {relative: data}, "expected": {"totals.json": totals}})
 
 
 def trial_trace(work):
@@ -476,8 +485,10 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
         # so check for repeated gains within individual pairs too.
         repeated = {metric: False, "seconds": False}
         matched = {role: {task: [] for task, _, _ in cases} for role in genomes}
+        max_slowdown = spec.get("max_slowdown_percent")
+        latency_pairs = {}
         for task, count, _ in cases:
-            usage_wins = time_wins = 0
+            usage_wins = time_wins = slower = 0
             for left, right in zip(results["incumbent"][task], results["candidate"][task]):
                 if left["solved"] and right["solved"]:
                     matched["incumbent"][task].append(left)
@@ -485,9 +496,16 @@ def compare_genomes(incumbent, candidate: Path, output: Path, *, key: str | None
                     usage_wins += 0 < left[metric] and right[metric] <= .9 * left[metric]
                     time_wins += (0 < left["seconds"] and right["seconds"] <= .9 * left["seconds"]
                                   and right[metric] <= left[metric])
+                    if max_slowdown is not None:
+                        slower += (100 * Decimal(str(right["seconds"])) >
+                                   (100 + max_slowdown) * Decimal(str(left["seconds"])))
+            if max_slowdown is not None:
+                latency_pairs[task] = {"both_solved": len(matched["candidate"][task]), "slower": slower}
             repeated[metric] |= usage_wins >= max(2, count // 2 + 1)
             repeated["seconds"] |= time_wins >= max(2, count // 2 + 1)
         summary["candidate"]["repeatable"] = repeated
+        if latency_pairs:
+            summary["candidate"]["latency_pairs"] = latency_pairs
         for role, trials in matched.items():
             paired = score(trials, metric)
             summary[role]["paired"] = {key: paired[key] for key in ("trials", metric, "seconds")}

@@ -377,3 +377,25 @@ From 06:06 on 1 December 2026, `python3 lab/lab.py --state-dir .lab/opencode run
 - Generation 15 contested `log-counts`. One organism stopped at the relay's 8,192-token output cap after 7,306 reasoning tokens (now 65,536 for OpenCode). The other read its own core, then exhausted its file descriptors with its own `opendir` loop; afterwards it could not start `curl` and lost its model. A body can still disable itself this way without its recovery noticing.
 - Generation 16 grew on `csv-totals`, which g14-b failed 3 of 5 times under DeepSeek. Both organisms wrote a solver. g16-a also added economy rules to `notes.md`. g16-b changed its core: it removed the command help that `body.lisp` repeated in both system prompts next to the native tool schemas, and shortened the definition lines from `ecosystem.lisp`. Both passed the check. On the hidden tasks g16-b was repeatably 15 to 25% cheaper on the easy tasks but missed one of three `ledger-cents` inputs and was rejected; g16-a was promoted only because the champion missed one `ledger-cents` input in its comparison, without a repeatable gain.
 - That single flaky miss decided both verdicts, so the rule changed (commit `7dd7c02`, protocol `holdout-v2`): every hidden task with an unsolved input runs once more on both bodies, and a body fails a task only if it misses more than one input. Under it, g16-a would not have qualified. The lineage restarted from g14-b at 07:00.
+
+### Short growth windows and reuse
+
+In the December 1 OpenCode lineage, generation 17 was on the first of thirteen levels, `log-counts`. Its two organisms ran for about 30 minutes. The promoted child `g17-b` made 165 tool calls. The median duration of the winning body's five graded turns was 14.1 seconds. Across generations 17–36, twelve of the twenty growth phases had journal activity spanning at least 29 minutes 50 seconds. The final exam compared `g14-b` (30/65) with `g33-b` (55/65); both solved 12/12 hidden trials.
+
+A December 2 replay tested whether the first saved change was already usable. Revision `g17-b/r2`, activated after 160 seconds, added the evolved log solver. Its other Lisp files matched the parent's and it inherited the parent's notes. Five fresh instances of this intermediate body ran in the original grading image on the original five promotion inputs with OpenCode Go at the original model and effort. All five independently called the solver and produced the correct output. Median time was 21.7 seconds. This replay covered the log task only. The later body was faster on that task, and several other eventual champions first activated source after the five-minute mark.
+
+The autonomous tracks now default to five active minutes per growth phase and can continue a measured draft on the next attempt. This gives early improvements a chance to enter grading while longer changes can span attempts. The manual suite retains its multi-goal budget.
+
+### Five-minute transfer pilot
+
+One organism grew from the Git-backed `g14-b` on `data-transfer` using OpenCode Go with the same model and effort for growth and grading. The starting body passed all five log inputs and three of five CSV inputs with unfamiliar paths. The two CSV failures reached the 60-second limit. The lab advanced past the log level and spent one five-minute growth window on CSV. The child wrote a CSV aggregation function and added its calling convention to its inherited notes. The pilot used the earlier growth workspace, which still included the project README.
+
+| Fresh check | Parent `g14-b` | Child `g15-a` |
+| --- | ---: | ---: |
+| CSV transfer inputs solved | 3/5 | 5/5 |
+| Median seconds on solved CSV inputs | 31.9 | 10.2 |
+| Log regression after growth | — | 1/1 |
+
+The parent and child drew different fresh CSV inputs. The separate hidden comparison used matched inputs under the same conditions. A provider interruption left seven complete pairs. The final evaluation verified and reused those seven and completed the remaining five. The parent solved 11/12 and the child 12/12. Both solved 3/3 in the repeated task family. On the eleven first-round pairs both solved, the sum of per-task median list costs fell from $0.009532 to $0.008413, and the sum of per-task median times fell from 83.1 to 69.6 seconds. No hidden task had two pairs with a slowdown over 10%. The new selection rule qualified the child on repeatable cost improvement. These four hidden fixtures measure a limited set of tasks. Whether the lineage sustains this rate of improvement over many levels remains open.
+
+The [archived child](lab/genomes/g15-a.json) can be used from a fresh checkout. Its source differs from its parent in `src/extensions/csv-totals.lisp` and `src/notes.md`. The [lab guide](EVOLUTION-LAB.md#backup-and-rollback) describes taking a personal snapshot and merging later changes.

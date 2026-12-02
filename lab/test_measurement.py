@@ -16,6 +16,7 @@ else:
 
 from codex_relay import CodexQuotaError
 from lab import hidden_verdict
+from tracks import holdout_cases, holdout_spec
 
 
 class MeasurementTests(unittest.TestCase):
@@ -189,6 +190,38 @@ class MeasurementTests(unittest.TestCase):
         self.assertFalse(hidden_verdict(champion, candidate, retry)["qualified"])
         self.assertEqual(champion["paired"], {"trials": 5, "usd": .030, "seconds": 20})
         self.assertEqual(candidate["paired"], {"trials": 5, "usd": .028, "seconds": 20})
+
+    def test_transfer_time_gate_uses_unrounded_times_and_only_joint_first_round_solves(self):
+        spec = holdout_spec(3, backend="claude", track="data-transfer")
+        for scenario, times, misses, qualified in (
+                ("one outlier", (.33, .33, .6), (None, None), True),
+                ("two regressions", (.33, .33000001, .33000001), (None, None), False),
+                ("newly solved task", (.33, .33000001, .33000001), (None, None), False),
+                ("disjoint misses", (.33, .33, .33), (0, 1), False)):
+            with self.subTest(scenario=scenario):
+                def trial(genome, files, fixture, directory, turn, expected, **settings):
+                    candidate = genome == self.genomes[1]
+                    index = int(directory.parent.name.removeprefix("trial-")) - 1
+                    solved = index != (misses[1] if candidate else misses[0])
+                    if scenario == "newly solved task" and directory.parent.parent.name == "set-port":
+                        solved = candidate or index == 0
+                    return {"solved": solved, "seconds": times[index] if candidate else .3,
+                            "usd": .01 if candidate else .02}
+
+                with patch.object(measurement, "run_trial", side_effect=trial):
+                    old, new = measurement.compare_genomes(
+                        *self.genomes, self.root / scenario, cases=holdout_cases(3)[:2], spec=spec, memory="256m", cpus=1)
+                retry = ({"tasks": {task: {"trials": 3, "solved": 3} for task in old["tasks"]}},) * 2
+                result = hidden_verdict(old, new, retry, max_slowdown_percent=spec["max_slowdown_percent"])
+                self.assertEqual(result["qualified"], qualified)
+                if scenario == "two regressions":
+                    self.assertTrue(hidden_verdict(old, new, retry)["qualified"])
+                    self.assertEqual(new["latency_pairs"]["sum-amounts"], {"both_solved": 3, "slower": 2})
+                elif scenario == "newly solved task":
+                    self.assertIn("passes set-port", hidden_verdict(old, new, retry)["reason"])
+                    self.assertIn("slower", result["reason"])
+                elif scenario == "disjoint misses":
+                    self.assertIn("insufficient paired solves", result["reason"])
 
     def test_resume_reuses_complete_pairs_and_repeats_both_sides_of_a_partial_pair(self):
         calls = []

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from tracks import TRACKS, track_spec, track_stages
+from measurement import observe_task
 
 
 def level(name):
@@ -46,6 +47,41 @@ class TrackTests(unittest.TestCase):
         self.assertNotIn("pin", spec)
         self.assertNotIn("max_usd", spec)
         self.assertIn("max_usd", legacy)
+
+    def test_transfer_changes_the_paths_in_every_task_and_grades_the_named_output(self):
+        baseline = track_spec("data", 5)
+        self.assertEqual(track_spec("data-transfer", 5), {**baseline, "track": "data-transfer"})
+        stages = track_stages("data-transfer")
+        for original, transfer in zip(TRACKS["data"], TRACKS["data-transfer"], strict=True):
+            with self.subTest(level=original.name):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                work = root / "trial"
+                turn, expected = stages[original.name](work, 17)
+                spec = expected["spec"]
+                self.assertEqual(transfer.make(root / "replay", 17), spec)
+                self.assertEqual(turn, ("single", spec["prompt"], next(iter(spec["expected"])), next(iter(spec["files"]))))
+                canonical = original.make(root / "original", 17)
+                self.assertEqual(list(spec["expected"].values()), list(canonical["expected"].values()))
+                self.assertEqual(list(spec["files"].values()), list(canonical["files"].values()))
+                declared = set(spec["files"])
+                self.assertEqual(declared, {path.relative_to(work).as_posix() for path in work.rglob("*") if path.is_file()})
+                for name, contents in spec["files"].items():
+                    self.assertEqual((work / name).read_bytes(), contents.encode("utf-8"))
+                for name in (*spec["files"], *spec["expected"]):
+                    self.assertIn(name, spec["prompt"])
+                for name in (*canonical["files"], *canonical["expected"]):
+                    self.assertNotIn(Path(name).name, spec["prompt"])
+                growth = transfer.make(root / "growth", "growth-17")
+                self.assertEqual(transfer.make(None, "growth-17")["prompt"], growth["prompt"])
+                self.assertTrue(set(growth["files"]).isdisjoint(declared))
+                self.assertTrue(set(growth["expected"]).isdisjoint(spec["expected"]))
+                old_output = work / next(iter(canonical["expected"]))
+                old_output.write_text(json.dumps(next(iter(spec["expected"].values()))))
+                failed = observe_task(work, root / "wrong", spec)
+                self.assertEqual(failed["wrong_outputs"], list(spec["expected"]))
+                self.assertEqual(failed["unexpected_changes"], [old_output.name])
+                old_output.rename(work / turn[2])
+                self.assertTrue(all(observe_task(work, root / "good", spec)["checks"].values()))
 
     def test_dirty_csv_answer_follows_its_prompt(self):
         digits = re.compile(r"[0-9]+")

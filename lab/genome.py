@@ -1,10 +1,13 @@
 """Read, verify and back up regular archived source trees."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -130,4 +133,53 @@ def import_genome(backups, archive, name):
             json.dumps({**record, "status": "seed" if name == "seed" else "restored"}, indent=2) + "\n",
             encoding="utf-8")
         pending.rename(dest)
+    return record
+
+
+def snapshot_workspace(repo, state, destination, genome=None):
+    """Package the published champion or a named Git backup with committed runtime files."""
+    destination = destination.expanduser().absolute()
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"snapshot destination already exists: {destination}")
+    for protected in (state, repo / "src", repo / ".git", repo / "lab/genomes"):
+        if destination.resolve().is_relative_to(protected.resolve()):
+            raise ValueError(f"choose a snapshot destination outside {protected}")
+
+    if genome is None:
+        pointer = state / "champion.json"
+        if pointer.is_symlink() or (state / "archive").is_symlink():
+            raise ValueError("linked champion pointer or archive")
+        # Promotion replaces this pointer atomically. Keep that identity throughout the export.
+        champion = json.loads(pointer.read_text(encoding="utf-8"))
+        name = checked_id(champion.get("id") if isinstance(champion, dict) else None)
+        body = state / "archive" / name
+        meta = read_record(body / "meta.json", name)
+        if meta["digest"] != champion.get("digest"):
+            raise ValueError(f"champion digest differs from the archive record for {name}")
+    else:
+        name = checked_id(genome)
+        backups = repo / "lab/genomes"
+        meta = read_record(backups / f"{name}.json", name)
+        body = backups / meta["digest"]
+
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    runtime = [".gitignore", "start.sh", "stop.sh", "gui-socket.sh", "boot.lisp", "watcher/watcher.py",
+               "web", "GUI.sh", "desktop.lisp", "desktop", "infinity-live.asd", "benchmark", "benchmarks",
+               "evaluation", "workbench", "test", "tests", "README.md"]
+    record = {key: meta.get(key) for key in ("id", "digest", "parent", "generation")}
+    record["runtime_commit"] = commit
+    with TemporaryDirectory(prefix=".snapshot-", dir=destination.parent) as temp:
+        staged = Path(temp) / "harness"
+        staged.mkdir(mode=0o700)
+        copy_verified(body / "src", meta, staged / "src")
+        # git archive reads the pinned commit, so local journals and credentials never enter the package.
+        assets = subprocess.check_output(["git", "archive", "--format=tar", commit, "--", *runtime], cwd=repo)
+        with tarfile.open(fileobj=io.BytesIO(assets)) as archive:
+            if any(not (entry.isdir() or entry.isreg()) for entry in archive):
+                raise ValueError("runtime archive contains a link or special file")
+            archive.extractall(staged, filter="data")
+        (staged / "snapshot.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        # Reserve even an empty destination against concurrent exports before publishing the finished tree.
+        destination.mkdir(mode=0o700)
+        staged.replace(destination)
     return record

@@ -319,6 +319,11 @@ class _Relay(socketserver.UnixStreamServer):
         with self.lock:
             return None if self.unknown or self.pending else self.usd, self.provider_error
 
+    def spent(self):
+        """Known provider cost for the live growth display, including only completed calls."""
+        with self.lock:
+            return self.usd
+
     def forward(self, body, send, start):
         # Direct HTTPS: HTTPConnection neither reads proxy settings nor follows redirects.
         opencode = self.upstream == "opencode"

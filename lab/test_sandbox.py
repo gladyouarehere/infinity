@@ -86,6 +86,15 @@ class RelayTests(unittest.TestCase):
                 relay.finish(None, True)
                 self.assertEqual(relay.metrics(), (None, True))
 
+    def test_growth_spend_keeps_completed_dollars_visible_during_another_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with sandbox._Relay(Path(directory) / "socket", "host-key", "model", None, 2,
+                                upstream="opencode", limits=sandbox.GROWTH_RELAY) as relay:
+                self.assertTrue(relay.reserve(100))
+                relay.finish(.002, False)
+                self.assertTrue(relay.reserve(100))
+                self.assertEqual(relay.spent(), .002)
+                self.assertEqual(relay.metrics(), (None, False))
 
     def test_opencode_requests_carry_no_routing_and_streams_must_bill_the_go_subscription(self):
         body = json.dumps({"model": "other", "messages": [{"role": "user", "content": "hi"}], "session_id": "s",
